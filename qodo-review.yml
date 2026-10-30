@@ -1,0 +1,21 @@
+name: Qodo AI Code Review with Gemini
+
+on:
+  pull_request:
+    types: [opened, synchronize]
+
+jobs:
+  ai_review:
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+      pull_requests: write
+      contents: read
+
+    steps:
+      - name: Run Qodo (PR-Agent)
+        uses: Codium-ai/pr-agent@main
+        env:
+          OPENAI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          OPENAI_DEFAULT_MODEL: "gemini-1.5-pro"
+          CONFIG.AI_PROVIDER: "google"
