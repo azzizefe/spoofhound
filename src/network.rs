@@ -477,13 +477,19 @@ pub fn parse_coinbase_ws_message(
             // Coinbase match: "side" alanı maker emrinin yönünü belirtir ("buy" -> maker alıcıdır)
             let side = root.get("side").and_then(Value::as_str).unwrap_or("buy");
             let is_buyer_maker = side.eq_ignore_ascii_case("buy");
+            let timestamp_ms = root
+                .get("time")
+                .and_then(Value::as_str)
+                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                .map(|dt| dt.timestamp_millis().max(0) as u64)
+                .unwrap_or_else(|| chrono::Utc::now().timestamp_millis().max(0) as u64);
 
             events.push(MarketEvent::Trade {
                 symbol: canonical_symbol.to_string(),
                 price,
                 quantity,
                 is_buyer_maker,
-                timestamp_ms: 0,
+                timestamp_ms,
             });
         }
         _ => {}
