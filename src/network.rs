@@ -217,10 +217,11 @@ pub fn filter_buffered_deltas(
 
                 match prev_final_update_id {
                     None => {
-                        if *first_update_id > target_next_id {
+                        if *first_update_id > target_next_id || *final_update_id < target_next_id {
                             anyhow::bail!(
-                                "L2 Snapshot senkronizasyon boşluğu (sequence gap): ilk delta U={} > lastUpdateId+1 ({})",
+                                "L2 Snapshot senkronizasyon boşluğu (sequence gap): ilk delta U={}..u={} hedef ID ({}) aralığını kapsamıyor",
                                 first_update_id,
+                                final_update_id,
                                 target_next_id
                             );
                         }
