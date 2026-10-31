@@ -1,4 +1,4 @@
-name: Qodo AI Code Review with Gemini
+name: SpoofHound AI Code Review (CodeRabbit Pro Modu)
 
 on:
   pull_request:
@@ -8,21 +8,20 @@ on:
 
 jobs:
   ai_review:
+    name: CodeRabbit Tarzı Gemini PR İncelemesi
     runs-on: ubuntu-latest
+    if: ${{ github.event_name == 'pull_request' || (github.event.issue.pull_request && contains(github.event.comment.body, '/review')) }}
     permissions:
       issues: write
       pull-requests: write
       contents: read
 
     steps:
-      - name: Run Qodo (PR-Agent)
-        uses: Codium-ai/pr-agent@main
+      - name: Repo Kodlarını Çek
+        uses: actions/checkout@v4
+
+      - name: Gemini ile Detaylı PR ve Satır İçi (Inline) Kod İncelemesi Çalıştır
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GOOGLE_AI_STUDIO.GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-          config.model: "gemini/gemini-3.8-flash"
-          config.fallback_models: '["gemini/gemini-2.5-pro"]'
-          config.custom_model_max_tokens: "1048576"
-          github_action_config.auto_review: "true"
-          github_action_config.auto_describe: "true"
-          github_action_config.auto_improve: "true"
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: python3 .github/scripts/ai_pr_reviewer.py
