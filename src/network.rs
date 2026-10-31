@@ -4,9 +4,12 @@ use anyhow::{Context, Result};
 use futures_util::{SinkExt, StreamExt};
 use reqwest::Client;
 use serde::Deserialize;
+use serde_json::Value;
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 use tokio_tungstenite::{connect_async, tungstenite::protocol::Message};
+
+use crate::config::{Exchange, StreamTarget};
 
 /// Binance birleşik WebSocket uç noktaları (birincil ve yedek)
 const WS_ENDPOINTS: &[&str] = &[
@@ -19,6 +22,16 @@ const REST_ENDPOINTS: &[&str] = &[
     "https://api.binance.com/api/v3/depth",
     "https://data-api.binance.vision/api/v3/depth",
 ];
+
+/// Bybit Spot V5 Public WebSocket uç noktası (Sıfır API Anahtarı)
+const BYBIT_WS_ENDPOINT: &str = "wss://stream.bybit.com/v5/public/spot";
+
+/// OKX V5 Public WebSocket uç noktası (Sıfır API Anahtarı)
+const OKX_WS_ENDPOINT: &str = "wss://ws.okx.com:8443/ws/v5/public";
+
+/// Coinbase Exchange Public WebSocket ve REST uç noktaları (Sıfır API Anahtarı)
+const COINBASE_WS_ENDPOINT: &str = "wss://ws-feed.exchange.coinbase.com";
+const COINBASE_REST_ENDPOINT: &str = "https://api.exchange.coinbase.com/products";
 
 /// Başlangıç REST Snapshot derinlik limiti
 const SNAPSHOT_LIMIT: u16 = 1000;
@@ -128,6 +141,22 @@ pub fn parse_price_levels(raw: &[[String; 2]]) -> Vec<(f64, f64)> {
         .collect()
 }
 
+/// Çok elemanlı dizilerden (`["fiyat", "miktar", ...]`) `(f64, f64)` çiftlerini ayrıştırır (OKX / Coinbase için).
+fn parse_flexible_levels(arr: &[Value]) -> Vec<(f64, f64)> {
+    arr.iter()
+        .filter_map(|row| {
+            let items = row.as_array()?;
+            let price = items.first()?.as_str()?.parse::<f64>().ok()?;
+            let qty = items.get(1)?.as_str()?.parse::<f64>().ok()?;
+            if price.is_finite() && price > 0.0 && qty.is_finite() && qty >= 0.0 {
+                Some((price, qty))
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
 /// WebSocket üzerinden gelen birleşik zarf veya doğrudan olay mesajını temsil eden
 /// tip güvenli (untagged) enum.
 #[derive(Debug, Deserialize)]
@@ -137,7 +166,7 @@ enum WsIncomingMessage {
     Direct(WsStreamPayload),
 }
 
-/// Ham WebSocket JSON metnini ayrıştırıp `MarketEvent` üretir.
+/// Ham Binance WebSocket JSON metnini ayrıştırıp `MarketEvent` üretir.
 pub fn parse_ws_message(text: &str) -> Result<Option<MarketEvent>> {
     let incoming: WsIncomingMessage = match serde_json::from_str(text) {
         Ok(msg) => msg,
@@ -182,16 +211,289 @@ pub fn parse_ws_message(text: &str) -> Result<Option<MarketEvent>> {
     }
 }
 
+/// **Bybit V5 Public WebSocket** (`orderbook.50.<SYM>` ve `publicTrade.<SYM>`) mesajlarını ayrıştırır.
+pub fn parse_bybit_ws_message(
+    text: &str,
+    canonical_symbol: &str,
+    seq_id: &mut u64,
+) -> Result<Vec<MarketEvent>> {
+    let root: Value = match serde_json::from_str(text) {
+        Ok(v) => v,
+        Err(_) => return Ok(Vec::new()),
+    };
+
+    let Some(topic) = root.get("topic").and_then(Value::as_str) else {
+        return Ok(Vec::new());
+    };
+    let msg_type = root.get("type").and_then(Value::as_str).unwrap_or("");
+    let Some(data) = root.get("data") else {
+        return Ok(Vec::new());
+    };
+
+    let mut events = Vec::new();
+
+    if topic.starts_with("orderbook.") {
+        let bids = data
+            .get("b")
+            .and_then(Value::as_array)
+            .map(|a| parse_flexible_levels(a))
+            .unwrap_or_default();
+        let asks = data
+            .get("a")
+            .and_then(Value::as_array)
+            .map(|a| parse_flexible_levels(a))
+            .unwrap_or_default();
+
+        if msg_type == "snapshot" || *seq_id == 0 {
+            *seq_id = 1;
+            events.push(MarketEvent::DepthSnapshot {
+                symbol: canonical_symbol.to_string(),
+                last_update_id: *seq_id,
+                bids,
+                asks,
+            });
+        } else {
+            *seq_id = seq_id.saturating_add(1);
+            events.push(MarketEvent::DepthDelta {
+                symbol: canonical_symbol.to_string(),
+                first_update_id: *seq_id,
+                final_update_id: *seq_id,
+                bids,
+                asks,
+            });
+        }
+    } else if topic.starts_with("publicTrade.") {
+        if let Some(trades) = data.as_array() {
+            for t in trades {
+                let Some(price) = t.get("p").and_then(Value::as_str).and_then(|s| s.parse::<f64>().ok()) else {
+                    continue;
+                };
+                let Some(quantity) = t.get("v").and_then(Value::as_str).and_then(|s| s.parse::<f64>().ok()) else {
+                    continue;
+                };
+                if !price.is_finite() || price <= 0.0 || !quantity.is_finite() || quantity <= 0.0 {
+                    continue;
+                }
+                let side = t.get("S").and_then(Value::as_str).unwrap_or("Buy");
+                // Bybit: S == "Sell" -> Taker satış emri, tahtada bekleyen Bid (Alıcı) emrine çarptı
+                let is_buyer_maker = side.eq_ignore_ascii_case("Sell");
+                let timestamp_ms = t.get("T").and_then(Value::as_u64).unwrap_or(0);
+
+                events.push(MarketEvent::Trade {
+                    symbol: canonical_symbol.to_string(),
+                    price,
+                    quantity,
+                    is_buyer_maker,
+                    timestamp_ms,
+                });
+            }
+        }
+    }
+
+    Ok(events)
+}
+
+/// **OKX V5 Public WebSocket** (`books` / `books5` ve `trades`) mesajlarını ayrıştırır.
+pub fn parse_okx_ws_message(
+    text: &str,
+    canonical_symbol: &str,
+    seq_id: &mut u64,
+) -> Result<Vec<MarketEvent>> {
+    let root: Value = match serde_json::from_str(text) {
+        Ok(v) => v,
+        Err(_) => return Ok(Vec::new()),
+    };
+
+    let Some(channel) = root
+        .get("arg")
+        .and_then(|a| a.get("channel"))
+        .and_then(Value::as_str)
+    else {
+        return Ok(Vec::new());
+    };
+    let Some(data_arr) = root.get("data").and_then(Value::as_array) else {
+        return Ok(Vec::new());
+    };
+    let action = root.get("action").and_then(Value::as_str).unwrap_or("snapshot");
+
+    let mut events = Vec::new();
+
+    if channel.starts_with("books") {
+        for book in data_arr {
+            let bids = book
+                .get("bids")
+                .and_then(Value::as_array)
+                .map(|a| parse_flexible_levels(a))
+                .unwrap_or_default();
+            let asks = book
+                .get("asks")
+                .and_then(Value::as_array)
+                .map(|a| parse_flexible_levels(a))
+                .unwrap_or_default();
+
+            if action == "snapshot" || *seq_id == 0 {
+                *seq_id = 1;
+                events.push(MarketEvent::DepthSnapshot {
+                    symbol: canonical_symbol.to_string(),
+                    last_update_id: *seq_id,
+                    bids,
+                    asks,
+                });
+            } else {
+                *seq_id = seq_id.saturating_add(1);
+                events.push(MarketEvent::DepthDelta {
+                    symbol: canonical_symbol.to_string(),
+                    first_update_id: *seq_id,
+                    final_update_id: *seq_id,
+                    bids,
+                    asks,
+                });
+            }
+        }
+    } else if channel == "trades" {
+        for t in data_arr {
+            let Some(price) = t.get("px").and_then(Value::as_str).and_then(|s| s.parse::<f64>().ok()) else {
+                continue;
+            };
+            let Some(quantity) = t.get("sz").and_then(Value::as_str).and_then(|s| s.parse::<f64>().ok()) else {
+                continue;
+            };
+            if !price.is_finite() || price <= 0.0 || !quantity.is_finite() || quantity <= 0.0 {
+                continue;
+            }
+            let side = t.get("side").and_then(Value::as_str).unwrap_or("buy");
+            // OKX: side == "sell" -> Taker satış emri, tahtada bekleyen Bid emrine çarptı
+            let is_buyer_maker = side.eq_ignore_ascii_case("sell");
+            let timestamp_ms = t
+                .get("ts")
+                .and_then(Value::as_str)
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(0);
+
+            events.push(MarketEvent::Trade {
+                symbol: canonical_symbol.to_string(),
+                price,
+                quantity,
+                is_buyer_maker,
+                timestamp_ms,
+            });
+        }
+    }
+
+    Ok(events)
+}
+
+/// **Coinbase Exchange Public WebSocket** (`snapshot`, `l2update`, `match` / `last_match`) mesajlarını ayrıştırır.
+pub fn parse_coinbase_ws_message(
+    text: &str,
+    canonical_symbol: &str,
+    seq_id: &mut u64,
+) -> Result<Vec<MarketEvent>> {
+    let root: Value = match serde_json::from_str(text) {
+        Ok(v) => v,
+        Err(_) => return Ok(Vec::new()),
+    };
+
+    let Some(msg_type) = root.get("type").and_then(Value::as_str) else {
+        return Ok(Vec::new());
+    };
+
+    let mut events = Vec::new();
+
+    match msg_type {
+        "snapshot" => {
+            let bids = root
+                .get("bids")
+                .and_then(Value::as_array)
+                .map(|a| parse_flexible_levels(a))
+                .unwrap_or_default();
+            let asks = root
+                .get("asks")
+                .and_then(Value::as_array)
+                .map(|a| parse_flexible_levels(a))
+                .unwrap_or_default();
+
+            *seq_id = 1;
+            events.push(MarketEvent::DepthSnapshot {
+                symbol: canonical_symbol.to_string(),
+                last_update_id: *seq_id,
+                bids,
+                asks,
+            });
+        }
+        "l2update" => {
+            if *seq_id == 0 {
+                return Ok(events);
+            }
+            let mut bids = Vec::new();
+            let mut asks = Vec::new();
+
+            if let Some(changes) = root.get("changes").and_then(Value::as_array) {
+                for change in changes {
+                    let Some(arr) = change.as_array() else {
+                        continue;
+                    };
+                    let Some(side) = arr.first().and_then(Value::as_str) else {
+                        continue;
+                    };
+                    let Some(price) = arr.get(1).and_then(Value::as_str).and_then(|s| s.parse::<f64>().ok()) else {
+                        continue;
+                    };
+                    let Some(qty) = arr.get(2).and_then(Value::as_str).and_then(|s| s.parse::<f64>().ok()) else {
+                        continue;
+                    };
+                    if !price.is_finite() || price <= 0.0 || !qty.is_finite() || qty < 0.0 {
+                        continue;
+                    }
+                    if side.eq_ignore_ascii_case("buy") {
+                        bids.push((price, qty));
+                    } else {
+                        asks.push((price, qty));
+                    }
+                }
+            }
+
+            if !bids.is_empty() || !asks.is_empty() {
+                *seq_id = seq_id.saturating_add(1);
+                events.push(MarketEvent::DepthDelta {
+                    symbol: canonical_symbol.to_string(),
+                    first_update_id: *seq_id,
+                    final_update_id: *seq_id,
+                    bids,
+                    asks,
+                });
+            }
+        }
+        "match" | "last_match" => {
+            let Some(price) = root.get("price").and_then(Value::as_str).and_then(|s| s.parse::<f64>().ok()) else {
+                return Ok(events);
+            };
+            let Some(quantity) = root.get("size").and_then(Value::as_str).and_then(|s| s.parse::<f64>().ok()) else {
+                return Ok(events);
+            };
+            if !price.is_finite() || price <= 0.0 || !quantity.is_finite() || quantity <= 0.0 {
+                return Ok(events);
+            }
+            // Coinbase match: "side" alanı maker emrinin yönünü belirtir ("buy" -> maker alıcıdır)
+            let side = root.get("side").and_then(Value::as_str).unwrap_or("buy");
+            let is_buyer_maker = side.eq_ignore_ascii_case("buy");
+
+            events.push(MarketEvent::Trade {
+                symbol: canonical_symbol.to_string(),
+                price,
+                quantity,
+                is_buyer_maker,
+                timestamp_ms: 0,
+            });
+        }
+        _ => {}
+    }
+
+    Ok(events)
+}
+
 /// Snapshot senkronizasyonu sırasında tamponlanan delta paketlerinden yalnızca
 /// `final_update_id > snapshot_last_update_id` olan geçerli güncellemeleri filtreler.
-///
-/// Binance resmi L2 senkronizasyon protokolüne göre:
-/// - `final_update_id <= snapshot_last_update_id` olan eski paketler atılır.
-/// - Snapshot sonrası işlenen **ilk** `DepthDelta` paketi mutlaka
-///   `first_update_id <= snapshot_last_update_id + 1` ve
-///   `final_update_id >= snapshot_last_update_id + 1` koşulunu sağlamalıdır.
-/// - Eğer `first_update_id > snapshot_last_update_id + 1` ise paket kaybı (sequence gap)
-///   oluşmuştur; `Err` döndürülerek üst katmanın Snapshot'ı yeniden çekmesi sağlanır.
 pub fn filter_buffered_deltas(
     buffered: Vec<MarketEvent>,
     snapshot_last_update_id: u64,
@@ -244,7 +546,7 @@ pub fn filter_buffered_deltas(
     Ok(valid_events)
 }
 
-/// REST API üzerinden başlangıç L2 Emir Defteri Snapshot verisini çeker (yedek uç nokta destekli).
+/// Binance REST API üzerinden başlangıç L2 Emir Defteri Snapshot verisini çeker (yedek uç nokta destekli).
 pub async fn fetch_depth_snapshot(client: &Client, symbol: &str) -> Result<MarketEvent> {
     let symbol_upper = symbol.to_uppercase();
     let mut last_err = None;
@@ -285,16 +587,54 @@ pub async fn fetch_depth_snapshot(client: &Client, symbol: &str) -> Result<Marke
     Err(last_err.unwrap_or_else(|| anyhow::anyhow!("Hiçbir REST uç noktasına ulaşılamadı")))
 }
 
-/// Borsa WebSocket ve REST veri akışını yöneten ana asenkron görev döngüsü.
-///
-/// - `symbol_rx`: Kullanıcı `[s]` tuşuyla parite değiştirdiğinde anında yeni sembole geçiş yapar.
-/// - `event_tx`: Yakalanan `MarketEvent` paketlerini emir defteri ve IDS motoruna iletir.
+/// Coinbase Exchange açık REST API üzerinden başlangıç L2 Emir Defteri Snapshot verisini çeker.
+async fn fetch_coinbase_depth_snapshot(
+    client: &Client,
+    product_id: &str,
+    canonical_symbol: &str,
+) -> Result<MarketEvent> {
+    let url = format!("{COINBASE_REST_ENDPOINT}/{product_id}/book?level=2");
+    let resp = client
+        .get(&url)
+        .timeout(Duration::from_secs(8))
+        .send()
+        .await
+        .context("Coinbase REST snapshot bağlantı hatası")?;
+
+    if !resp.status().is_success() {
+        anyhow::bail!("Coinbase REST HTTP hatası: {}", resp.status());
+    }
+
+    let root: Value = resp
+        .json()
+        .await
+        .context("Coinbase REST JSON ayrıştırılamadı")?;
+    let bids = root
+        .get("bids")
+        .and_then(Value::as_array)
+        .map(|a| parse_flexible_levels(a))
+        .unwrap_or_default();
+    let asks = root
+        .get("asks")
+        .and_then(Value::as_array)
+        .map(|a| parse_flexible_levels(a))
+        .unwrap_or_default();
+
+    Ok(MarketEvent::DepthSnapshot {
+        symbol: canonical_symbol.to_string(),
+        last_update_id: 1,
+        bids,
+        asks,
+    })
+}
+
+/// Çoklu Borsa (`Binance`, `Bybit`, `OKX`, `Coinbase`) WebSocket ve REST veri akışını yöneten ana asenkron görev döngüsü.
 pub async fn run_market_stream(
-    mut symbol_rx: watch::Receiver<String>,
+    mut target_rx: watch::Receiver<StreamTarget>,
     event_tx: mpsc::Sender<MarketEvent>,
 ) {
     let http_client = Client::builder()
-        .user_agent("SpoofHound/0.1.0")
+        .user_agent("SpoofHound/0.2.0")
         .build()
         .unwrap_or_else(|_| Client::new());
 
@@ -302,42 +642,56 @@ pub async fn run_market_stream(
     let mut backoff_ms = 500u64;
 
     loop {
-        let current_symbol = symbol_rx.borrow_and_update().clone();
-        let symbol_lower = current_symbol.to_lowercase();
-        let ws_base = WS_ENDPOINTS[endpoint_idx % WS_ENDPOINTS.len()];
-        let ws_url = format!(
-            "{ws_base}?streams={symbol_lower}@depth@100ms/{symbol_lower}@aggTrade"
-        );
+        let target = target_rx.borrow_and_update().clone();
+        let ex_name = target.exchange.as_str();
+        let current_symbol = target.symbol.clone();
 
         let _ = event_tx
             .send(MarketEvent::Status(format!(
-                "{current_symbol} akışına bağlanılıyor..."
+                "[{ex_name}] {current_symbol} akışına bağlanılıyor..."
             )))
             .await;
 
-        let stream_result = stream_single_symbol(
-            &http_client,
-            &current_symbol,
-            &ws_url,
-            &mut symbol_rx,
-            &event_tx,
-        )
-        .await;
+        let stream_result = match target.exchange {
+            Exchange::Binance => {
+                let symbol_lower = current_symbol.to_lowercase();
+                let ws_base = WS_ENDPOINTS[endpoint_idx % WS_ENDPOINTS.len()];
+                let ws_url = format!(
+                    "{ws_base}?streams={symbol_lower}@depth@100ms/{symbol_lower}@aggTrade"
+                );
+                stream_binance_symbol(
+                    &http_client,
+                    &current_symbol,
+                    &ws_url,
+                    &mut target_rx,
+                    &event_tx,
+                )
+                .await
+            }
+            Exchange::Bybit | Exchange::Okx | Exchange::Coinbase => {
+                stream_multi_exchange_symbol(
+                    &http_client,
+                    target.exchange,
+                    &current_symbol,
+                    &mut target_rx,
+                    &event_tx,
+                )
+                .await
+            }
+        };
 
         match stream_result {
-            Ok(StreamExitReason::SymbolChanged) => {
-                // Kullanıcı parite değiştirdi, beklemeden yeni sembole bağlan
+            Ok(StreamExitReason::TargetChanged) => {
                 backoff_ms = 500;
                 continue;
             }
             Ok(StreamExitReason::ReceiverClosed) => {
-                // Uygulama kapatıldı
                 break;
             }
             Err(err) => {
                 let _ = event_tx
                     .send(MarketEvent::Status(format!(
-                        "Bağlantı koptu ({err}). {backoff_ms}ms sonra yeniden bağlanılıyor..."
+                        "[{ex_name}] Bağlantı koptu ({err}). {backoff_ms}ms sonra yeniden bağlanılıyor..."
                     )))
                     .await;
 
@@ -347,7 +701,7 @@ pub async fn run_market_stream(
                     _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {
                         backoff_ms = (backoff_ms * 2).min(5_000);
                     }
-                    changed = symbol_rx.changed() => {
+                    changed = target_rx.changed() => {
                         if changed.is_err() {
                             break;
                         }
@@ -361,17 +715,16 @@ pub async fn run_market_stream(
 
 #[derive(Debug, PartialEq, Eq)]
 enum StreamExitReason {
-    SymbolChanged,
+    TargetChanged,
     ReceiverClosed,
 }
 
-/// Tek bir sembol için WebSocket bağlantısını kurar, başlangıç REST Snapshot senkronizasyonunu
-/// gerçekleştirir ve 100ms delta + aggTrade mesajlarını aktarır.
-async fn stream_single_symbol(
+/// Binance için WebSocket + REST Snapshot senkronizasyonlu akış döngüsü.
+async fn stream_binance_symbol(
     http_client: &Client,
     symbol: &str,
     ws_url: &str,
-    symbol_rx: &mut watch::Receiver<String>,
+    target_rx: &mut watch::Receiver<StreamTarget>,
     event_tx: &mpsc::Sender<MarketEvent>,
 ) -> Result<StreamExitReason> {
     let (ws_stream, _) = tokio::time::timeout(Duration::from_secs(10), connect_async(ws_url))
@@ -381,8 +734,6 @@ async fn stream_single_symbol(
 
     let (mut ws_write, mut ws_read) = ws_stream.split();
 
-    // 1. Adım: REST Snapshot çekilirken gelen ilk WebSocket delta mesajlarını kaçırmamak için
-    // paralel olarak REST Snapshot görevini başlatıyoruz.
     let http_clone = http_client.clone();
     let symbol_owned = symbol.to_string();
     let mut snapshot_fut =
@@ -416,17 +767,16 @@ async fn stream_single_symbol(
                     _ => {}
                 }
             }
-            changed = symbol_rx.changed() => {
+            changed = target_rx.changed() => {
                 if changed.is_err() {
                     return Ok(StreamExitReason::ReceiverClosed);
                 }
                 let _ = ws_write.send(Message::Close(None)).await;
-                return Ok(StreamExitReason::SymbolChanged);
+                return Ok(StreamExitReason::TargetChanged);
             }
         }
     }
 
-    // 2. Adım: Snapshot'ı gönder ve tamponlanan delta paketlerini `last_update_id` ile filtrele.
     let snapshot = snapshot_event.expect("snapshot_event yukarıdaki döngüde dolduruldu");
     let snapshot_last_id = match &snapshot {
         MarketEvent::DepthSnapshot { last_update_id, .. } => *last_update_id,
@@ -447,23 +797,22 @@ async fn stream_single_symbol(
 
     let _ = event_tx
         .send(MarketEvent::Status(format!(
-            "{symbol} canlı L2 akışı senkronize edildi (100ms)"
+            "[BINANCE] {symbol} canlı L2 akışı senkronize edildi (100ms)"
         )))
         .await;
 
-    // 3. Adım: Sürekli canlı WebSocket akışı ve Ping/Pong yönetimi
     let mut last_activity = Instant::now();
     let mut ping_interval = tokio::time::interval(Duration::from_secs(10));
-    ping_interval.tick().await; // İlk anlık tick'i atla
+    ping_interval.tick().await;
 
     loop {
         tokio::select! {
-            changed = symbol_rx.changed() => {
+            changed = target_rx.changed() => {
                 if changed.is_err() {
                     return Ok(StreamExitReason::ReceiverClosed);
                 }
                 let _ = ws_write.send(Message::Close(None)).await;
-                return Ok(StreamExitReason::SymbolChanged);
+                return Ok(StreamExitReason::TargetChanged);
             }
             _ = ping_interval.tick() => {
                 if last_activity.elapsed() > WS_READ_TIMEOUT {
@@ -481,6 +830,153 @@ async fn stream_single_symbol(
                         if let Ok(Some(event)) = parse_ws_message(&text) {
                             if event_tx.send(event).await.is_err() {
                                 return Ok(StreamExitReason::ReceiverClosed);
+                            }
+                        }
+                    }
+                    Some(Ok(Message::Ping(payload))) => {
+                        last_activity = Instant::now();
+                        ws_write
+                            .send(Message::Pong(payload))
+                            .await
+                            .context("WebSocket Pong gönderilemedi")?;
+                    }
+                    Some(Ok(Message::Pong(_))) => {
+                        last_activity = Instant::now();
+                    }
+                    Some(Ok(Message::Close(_))) | None => {
+                        anyhow::bail!("Borsa WebSocket bağlantıyı kapattı");
+                    }
+                    Some(Err(err)) => {
+                        return Err(err).context("WebSocket akış hatası");
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+/// Bybit, OKX ve Coinbase için WebSocket abonelik ve canlı veri akışı döngüsü.
+async fn stream_multi_exchange_symbol(
+    http_client: &Client,
+    exchange: Exchange,
+    canonical_symbol: &str,
+    target_rx: &mut watch::Receiver<StreamTarget>,
+    event_tx: &mpsc::Sender<MarketEvent>,
+) -> Result<StreamExitReason> {
+    let formatted_sym = exchange.format_symbol(canonical_symbol);
+    let (ws_url, subscribe_payload) = match exchange {
+        Exchange::Bybit => (
+            BYBIT_WS_ENDPOINT,
+            serde_json::json!({
+                "op": "subscribe",
+                "args": [
+                    format!("orderbook.50.{formatted_sym}"),
+                    format!("publicTrade.{formatted_sym}")
+                ]
+            })
+            .to_string(),
+        ),
+        Exchange::Okx => (
+            OKX_WS_ENDPOINT,
+            serde_json::json!({
+                "op": "subscribe",
+                "args": [
+                    {"channel": "books", "instId": formatted_sym},
+                    {"channel": "trades", "instId": formatted_sym}
+                ]
+            })
+            .to_string(),
+        ),
+        Exchange::Coinbase => (
+            COINBASE_WS_ENDPOINT,
+            serde_json::json!({
+                "type": "subscribe",
+                "product_ids": [formatted_sym],
+                "channels": ["level2_batch", "matches"]
+            })
+            .to_string(),
+        ),
+        Exchange::Binance => unreachable!(),
+    };
+
+    let (ws_stream, _) = tokio::time::timeout(Duration::from_secs(10), connect_async(ws_url))
+        .await
+        .context("WebSocket bağlantı zaman aşımı")?
+        .context("WebSocket bağlantısı kurulamadı")?;
+
+    let (mut ws_write, mut ws_read) = ws_stream.split();
+
+    ws_write
+        .send(Message::Text(subscribe_payload.into()))
+        .await
+        .context("WebSocket abonelik mesajı gönderilemedi")?;
+
+    let mut seq_id: u64 = 0;
+
+    // Coinbase için başlangıç L2 emir defterini açık REST API üzerinden hemen yükle
+    if exchange == Exchange::Coinbase {
+        if let Ok(snap) =
+            fetch_coinbase_depth_snapshot(http_client, &formatted_sym, canonical_symbol).await
+        {
+            seq_id = 1;
+            if event_tx.send(snap).await.is_err() {
+                return Ok(StreamExitReason::ReceiverClosed);
+            }
+        }
+    }
+
+    let _ = event_tx
+        .send(MarketEvent::Status(format!(
+            "[{}] {} ({}) canlı akışı aktif",
+            exchange.as_str(),
+            canonical_symbol,
+            formatted_sym
+        )))
+        .await;
+
+    let mut last_activity = Instant::now();
+    let mut ping_interval = tokio::time::interval(Duration::from_secs(10));
+    ping_interval.tick().await;
+
+    loop {
+        tokio::select! {
+            changed = target_rx.changed() => {
+                if changed.is_err() {
+                    return Ok(StreamExitReason::ReceiverClosed);
+                }
+                let _ = ws_write.send(Message::Close(None)).await;
+                return Ok(StreamExitReason::TargetChanged);
+            }
+            _ = ping_interval.tick() => {
+                if last_activity.elapsed() > WS_READ_TIMEOUT {
+                    anyhow::bail!("WebSocket okuma zaman aşımı ({:?})", WS_READ_TIMEOUT);
+                }
+                let ping_msg = match exchange {
+                    Exchange::Bybit => Message::Text(r#"{"op":"ping"}"#.into()),
+                    Exchange::Okx => Message::Text("ping".into()),
+                    _ => Message::Ping(Vec::new().into()),
+                };
+                ws_write
+                    .send(ping_msg)
+                    .await
+                    .context("WebSocket Ping gönderilemedi")?;
+            }
+            ws_msg = ws_read.next() => {
+                match ws_msg {
+                    Some(Ok(Message::Text(text))) => {
+                        last_activity = Instant::now();
+                        let parsed = match exchange {
+                            Exchange::Bybit => parse_bybit_ws_message(&text, canonical_symbol, &mut seq_id),
+                            Exchange::Okx => parse_okx_ws_message(&text, canonical_symbol, &mut seq_id),
+                            Exchange::Coinbase => parse_coinbase_ws_message(&text, canonical_symbol, &mut seq_id),
+                            Exchange::Binance => Ok(Vec::new()),
+                        };
+                        if let Ok(events) = parsed {
+                            for ev in events {
+                                if event_tx.send(ev).await.is_err() {
+                                    return Ok(StreamExitReason::ReceiverClosed);
+                                }
                             }
                         }
                     }
@@ -624,7 +1120,7 @@ mod tests {
     fn test_filter_buffered_deltas_detects_sequence_gap() {
         let buffered = vec![MarketEvent::DepthDelta {
             symbol: "BTCUSDT".to_string(),
-            first_update_id: 105, // 100 + 1 = 101 olmalıydı, arada boşluk (gap) var!
+            first_update_id: 105,
             final_update_id: 110,
             bids: vec![(68400.0, 2.0)],
             asks: vec![],
@@ -649,7 +1145,7 @@ mod tests {
             },
             MarketEvent::DepthDelta {
                 symbol: "BTCUSDT".to_string(),
-                first_update_id: 108, // 105 + 1 = 106 olmalıydı, ardışık deltalar arasında boşluk var!
+                first_update_id: 108,
                 final_update_id: 112,
                 bids: vec![(68401.0, 2.0)],
                 asks: vec![],
@@ -689,8 +1185,89 @@ mod tests {
             }
         );
 
-        // Bilinmeyen / abonelik onay mesajları tek geçişte None dönmeli
         let ack_msg = r#"{"result":null,"id":1}"#;
         assert_eq!(parse_ws_message(ack_msg).unwrap(), None);
+    }
+
+    #[test]
+    fn test_parse_bybit_snapshot_delta_and_trade() {
+        let mut seq_id = 0;
+
+        let snap_raw = r#"{
+            "topic": "orderbook.50.BTCUSDT",
+            "type": "snapshot",
+            "ts": 1700000000000,
+            "data": {
+                "s": "BTCUSDT",
+                "b": [["68439.50", "6.20"]],
+                "a": [["68440.00", "4.10"]]
+            }
+        }"#;
+        let evs = parse_bybit_ws_message(snap_raw, "BTCUSDT", &mut seq_id).unwrap();
+        assert_eq!(evs.len(), 1);
+        assert_eq!(seq_id, 1);
+
+        let delta_raw = r#"{
+            "topic": "orderbook.50.BTCUSDT",
+            "type": "delta",
+            "ts": 1700000000100,
+            "data": {
+                "s": "BTCUSDT",
+                "b": [],
+                "a": [["68445.00", "145.80"]]
+            }
+        }"#;
+        let evs = parse_bybit_ws_message(delta_raw, "BTCUSDT", &mut seq_id).unwrap();
+        assert_eq!(evs.len(), 1);
+        assert_eq!(seq_id, 2);
+
+        let trade_raw = r#"{
+            "topic": "publicTrade.BTCUSDT",
+            "type": "snapshot",
+            "data": [{
+                "T": 1700000000200,
+                "s": "BTCUSDT",
+                "S": "Sell",
+                "v": "15.5",
+                "p": "68439.50"
+            }]
+        }"#;
+        let evs = parse_bybit_ws_message(trade_raw, "BTCUSDT", &mut seq_id).unwrap();
+        assert_eq!(
+            evs[0],
+            MarketEvent::Trade {
+                symbol: "BTCUSDT".to_string(),
+                price: 68439.50,
+                quantity: 15.5,
+                is_buyer_maker: true,
+                timestamp_ms: 1700000000200,
+            }
+        );
+    }
+
+    #[test]
+    fn test_parse_okx_and_coinbase_messages() {
+        let mut okx_seq = 0;
+        let okx_snap = r#"{
+            "arg": {"channel": "books", "instId": "BTC-USDT"},
+            "action": "snapshot",
+            "data": [{
+                "bids": [["68439.50", "6.20", "0", "2"]],
+                "asks": [["68440.00", "4.10", "0", "1"]]
+            }]
+        }"#;
+        let evs = parse_okx_ws_message(okx_snap, "BTCUSDT", &mut okx_seq).unwrap();
+        assert_eq!(evs.len(), 1);
+        assert_eq!(okx_seq, 1);
+
+        let mut cb_seq = 1;
+        let cb_delta = r#"{
+            "type": "l2update",
+            "product_id": "BTC-USD",
+            "changes": [["buy", "68439.50", "12.00"], ["sell", "68445.00", "0.00"]]
+        }"#;
+        let evs = parse_coinbase_ws_message(cb_delta, "BTCUSDT", &mut cb_seq).unwrap();
+        assert_eq!(evs.len(), 1);
+        assert_eq!(cb_seq, 2);
     }
 }

@@ -16,7 +16,7 @@ use ratatui::{backend::CrosstermBackend, Terminal};
 use tokio::sync::{mpsc, watch};
 
 use crate::{
-    config::AppConfig,
+    config::{AppConfig, StreamTarget},
     detector::AnomalyDetector,
     network::MarketEvent,
     ui::{current_epoch_ms, render_ui, AppState},
@@ -56,15 +56,15 @@ async fn main() -> Result<()> {
     let config = AppConfig::default();
     let mut app = AppState::new(config);
 
-    // Parite değişimi (`[s]`) ve yeniden senkronizasyon için watch kanalı
-    let (symbol_tx, symbol_rx) = watch::channel(app.config.symbol.clone());
+    // Borsa (`[e]`), parite değişimi (`[s]/[p]/[/]`) ve yeniden senkronizasyon için watch kanalı
+    let (target_tx, target_rx) = watch::channel(app.config.stream_target());
 
     // Borsa WebSocket + REST akışından gelen olaylar için mpsc kanalı
     let (event_tx, mut event_rx) = mpsc::channel::<MarketEvent>(2_048);
 
-    // Arka planda kesintisiz borsa veri akışı görevini başlat
+    // Arka planda kesintisiz çoklu borsa veri akışı görevini başlat
     let stream_handle = tokio::spawn(async move {
-        network::run_market_stream(symbol_rx, event_tx).await;
+        network::run_market_stream(target_rx, event_tx).await;
     });
 
     // Terminal arayüzünü (Ratatui + Crossterm) başlat
@@ -77,7 +77,7 @@ async fn main() -> Result<()> {
     let mut terminal = Terminal::new(backend)?;
     terminal.clear()?;
 
-    let loop_result = run_app_loop(&mut terminal, &mut app, &mut event_rx, &symbol_tx);
+    let loop_result = run_app_loop(&mut terminal, &mut app, &mut event_rx, &target_tx);
 
     // Çıkışta arka plan görevini sonlandır ve imleci göster (`_cleanup_guard` terminali geri yükler)
     stream_handle.abort();
@@ -91,7 +91,7 @@ fn run_app_loop(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     app: &mut AppState,
     event_rx: &mut mpsc::Receiver<MarketEvent>,
-    symbol_tx: &watch::Sender<String>,
+    target_tx: &watch::Sender<StreamTarget>,
 ) -> Result<()> {
     loop {
         // 1. Kuyrukta bekleyen borsa olaylarını (`DepthSnapshot`, `DepthDelta`, `Trade`) işle
@@ -109,17 +109,17 @@ fn run_app_loop(
         // Sıra boşluğu (sequence gap) tespit edildiyse akışı yeniden senkronize et
         if app.resync_requested {
             app.resync_requested = false;
-            let _ = symbol_tx.send(app.config.symbol.clone());
+            let _ = target_tx.send(app.config.stream_target());
         }
 
         // 2. Güncel emir defteri ve IDS radar durumunu terminale çiz
         terminal.draw(|frame| render_ui(frame, app))?;
 
-        // 3. Klavye girdilerini (`[q]`, `[s]`, `[f]`, `[c]`) yokla
+        // 3. Klavye girdilerini (`[q]`, `[e]`, `[s]`, `[p]`, `[/]`, `[f]`, `[c]`) yokla
         if event::poll(UI_TICK_RATE)? {
             if let Event::Key(key) = event::read()? {
-                if let Some(new_symbol) = app.handle_key_event(key) {
-                    let _ = symbol_tx.send(new_symbol);
+                if app.handle_key_event(key).is_some() {
+                    let _ = target_tx.send(app.config.stream_target());
                 }
             }
         }

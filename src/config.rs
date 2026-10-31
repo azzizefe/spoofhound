@@ -37,9 +37,95 @@ pub const DEFAULT_POPULAR_SYMBOLS: &[&str] = &[
 /// Bilinen karşıt varlık (quote asset) sonekleri.
 const KNOWN_QUOTE_SUFFIXES: &[&str] = &["USDT", "USDC", "FDUSD", "BUSD"];
 
+/// Desteklenen canlı kripto para borsaları (Sıfır API Anahtarı).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Exchange {
+    Binance,
+    Bybit,
+    Okx,
+    Coinbase,
+}
+
+impl Exchange {
+    /// Desteklenen tüm borsaların sıralı listesi.
+    pub const ALL: &'static [Exchange] = &[
+        Exchange::Binance,
+        Exchange::Bybit,
+        Exchange::Okx,
+        Exchange::Coinbase,
+    ];
+
+    /// Borsa adını büyük harfli etiket olarak döndürür.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Exchange::Binance => "BINANCE",
+            Exchange::Bybit => "BYBIT",
+            Exchange::Okx => "OKX",
+            Exchange::Coinbase => "COINBASE",
+        }
+    }
+
+    /// `[e]` tuşuna basıldığında sıradaki borsaya geçer.
+    pub fn next(self) -> Self {
+        match self {
+            Exchange::Binance => Exchange::Bybit,
+            Exchange::Bybit => Exchange::Okx,
+            Exchange::Okx => Exchange::Coinbase,
+            Exchange::Coinbase => Exchange::Binance,
+        }
+    }
+
+    /// Kanonik sembol adını (örn. `"BTCUSDT"`) ilgili borsanın yerel sembol formatına dönüştürür:
+    /// - **Binance / Bybit:** `"BTCUSDT"`
+    /// - **OKX:** `"BTC-USDT"`
+    /// - **Coinbase:** `"BTC-USD"`
+    pub fn format_symbol(&self, canonical_symbol: &str) -> String {
+        let upper = canonical_symbol.trim().to_ascii_uppercase();
+        let (base, quote) = split_base_quote(&upper);
+        match self {
+            Exchange::Binance | Exchange::Bybit => format!("{base}{quote}"),
+            Exchange::Okx => format!("{base}-{quote}"),
+            Exchange::Coinbase => {
+                let cb_quote = if quote == "USDT" || quote == "FDUSD" || quote == "BUSD" {
+                    "USD"
+                } else {
+                    quote
+                };
+                format!("{base}-{cb_quote}")
+            }
+        }
+    }
+}
+
+/// Birleşik sembolü (`"BTCUSDT"`) baz (`"BTC"`) ve karşıt (`"USDT"`) varlık olarak ikiye ayırır.
+pub fn split_base_quote(symbol: &str) -> (&str, &str) {
+    for suffix in KNOWN_QUOTE_SUFFIXES {
+        if let Some(base) = symbol.strip_suffix(suffix) {
+            if !base.is_empty() {
+                return (base, suffix);
+            }
+        }
+    }
+    if let Some((base, quote)) = symbol.split_once('-') {
+        if !base.is_empty() && !quote.is_empty() {
+            return (base, quote);
+        }
+    }
+    (symbol, "USDT")
+}
+
+/// Ağ katmanının (`network.rs`) dinleyeceği aktif borsa ve sembol hedefi.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamTarget {
+    pub exchange: Exchange,
+    pub symbol: String,
+}
+
 /// Çalışma zamanı yapılandırması ve varsayılan eşik değerleri.
 #[derive(Debug, Clone)]
 pub struct AppConfig {
+    /// Aktif borsa (`Binance`, `Bybit`, `Okx`, `Coinbase`)
+    pub exchange: Exchange,
     /// Aktif izlenen işlem çifti (örn. "BTCUSDT")
     pub symbol: String,
     /// Desteklenen hızlı geçiş pariteleri (`[s]`, `[p]` ve `[/]` arama için)
@@ -67,6 +153,7 @@ impl Default for AppConfig {
         let available_thresholds = vec![100_000.0, 250_000.0, 500_000.0, 1_000_000.0, 5_000_000.0];
 
         Self {
+            exchange: Exchange::Binance,
             symbol: available_symbols[0].clone(),
             available_symbols,
             symbol_index: 0,
@@ -80,6 +167,20 @@ impl Default for AppConfig {
 }
 
 impl AppConfig {
+    /// Aktif borsa ve sembol bilgisini `StreamTarget` olarak döndürür.
+    pub fn stream_target(&self) -> StreamTarget {
+        StreamTarget {
+            exchange: self.exchange,
+            symbol: self.symbol.clone(),
+        }
+    }
+
+    /// `[e]` tuşuna basıldığında sıradaki borsaya (`BINANCE -> BYBIT -> OKX -> COINBASE`) geçer.
+    pub fn next_exchange(&mut self) -> Exchange {
+        self.exchange = self.exchange.next();
+        self.exchange
+    }
+
     /// `[s]` tuşuna basıldığında sıradaki işlem çiftine geçer.
     pub fn next_symbol(&mut self) -> &str {
         if self.available_symbols.is_empty() {
@@ -238,5 +339,23 @@ mod tests {
         let selected = cfg.set_symbol("ena").expect("ENAUSDT seçilebilmeli");
         assert_eq!(selected, "ENAUSDT");
         assert_eq!(cfg.symbol, "ENAUSDT");
+    }
+
+    #[test]
+    fn test_exchange_cycle_and_symbol_formatting() {
+        let mut cfg = AppConfig::default();
+        assert_eq!(cfg.exchange, Exchange::Binance);
+        assert_eq!(cfg.exchange.format_symbol("BTCUSDT"), "BTCUSDT");
+
+        assert_eq!(cfg.next_exchange(), Exchange::Bybit);
+        assert_eq!(cfg.exchange.format_symbol("BTCUSDT"), "BTCUSDT");
+
+        assert_eq!(cfg.next_exchange(), Exchange::Okx);
+        assert_eq!(cfg.exchange.format_symbol("BTCUSDT"), "BTC-USDT");
+
+        assert_eq!(cfg.next_exchange(), Exchange::Coinbase);
+        assert_eq!(cfg.exchange.format_symbol("BTCUSDT"), "BTC-USD");
+
+        assert_eq!(cfg.next_exchange(), Exchange::Binance);
     }
 }

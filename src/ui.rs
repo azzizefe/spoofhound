@@ -40,7 +40,11 @@ pub struct AppState {
 
 impl AppState {
     pub fn new(config: AppConfig) -> Self {
-        let initial_status = format!("{} akışına bağlanılıyor...", config.symbol);
+        let initial_status = format!(
+            "[{}] {} akışına bağlanılıyor...",
+            config.exchange.as_str(),
+            config.symbol
+        );
         Self {
             config,
             orderbook: OrderBook::new(),
@@ -93,7 +97,10 @@ impl AppState {
                     self.config.threshold_usd,
                     now_ms,
                 );
-                self.status_message = format!("Canlı L2 akışı aktif ({symbol})");
+                self.status_message = format!(
+                    "[{}] Canlı L2 akışı aktif ({symbol})",
+                    self.config.exchange.as_str()
+                );
             }
             MarketEvent::DepthDelta {
                 symbol,
@@ -166,9 +173,9 @@ impl AppState {
         }
     }
 
-    /// Klavye kısayollarını (`[q]`, `[s]`, `[p]`, `[/]`, `[f]`, `[c]`) ve sembol arama penceresini işler.
+    /// Klavye kısayollarını (`[q]`, `[e]`, `[s]`, `[p]`, `[/]`, `[f]`, `[c]`) ve sembol arama penceresini işler.
     ///
-    /// Eğer yeni bir işlem çiftine geçildiyse `Some(yeni_sembol)` döndürür.
+    /// Eğer yeni bir işlem çiftine veya borsaya geçildiyse `Some(aktif_sembol)` döndürür.
     pub fn handle_key_event(&mut self, key: KeyEvent) -> Option<String> {
         // Windows crossterm hem Press hem Release ürettiği için yalnızca Press olaylarını işle
         if key.kind != KeyEventKind::Press {
@@ -198,6 +205,17 @@ impl AppState {
                 self.search_query.clear();
                 self.search_selected_idx = 0;
                 None
+            }
+            KeyCode::Char('e') | KeyCode::Char('E') => {
+                let next_ex = self.config.next_exchange();
+                self.orderbook.clear();
+                self.detector.reset_all();
+                self.status_message = format!(
+                    "Borsa değiştirildi: {} ({}) — Bağlanılıyor...",
+                    next_ex.as_str(),
+                    self.config.symbol
+                );
+                Some(self.config.symbol.clone())
             }
             KeyCode::Char('s') => {
                 let new_symbol = self.config.next_symbol().to_string();
@@ -289,7 +307,10 @@ impl AppState {
     fn apply_symbol_switch(&mut self, new_symbol: String) -> Option<String> {
         self.orderbook.clear();
         self.detector.reset_all();
-        self.status_message = format!("Parite değiştirildi: {new_symbol} (Snapshot bekleniyor...)");
+        self.status_message = format!(
+            "[{}] Parite değiştirildi: {new_symbol} (Snapshot bekleniyor...)",
+            self.config.exchange.as_str()
+        );
         Some(new_symbol)
     }
 }
@@ -375,6 +396,13 @@ pub fn render_ui(frame: &mut Frame, app: &AppState) {
         ),
         Span::raw("── "),
         Span::styled(
+            format!("[ Borsa: {} ]", app.config.exchange.as_str()),
+            Style::default()
+                .fg(Color::LightYellow)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::raw(" ── "),
+        Span::styled(
             format!("[ Sembol: {} ]", app.config.symbol),
             Style::default()
                 .fg(Color::White)
@@ -396,8 +424,10 @@ pub fn render_ui(frame: &mut Frame, app: &AppState) {
         Span::raw("─ "),
         Span::styled("[q]", Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
         Span::raw(" Çıkış ── "),
+        Span::styled("[e]", Style::default().fg(Color::LightYellow).add_modifier(Modifier::BOLD)),
+        Span::raw(" Borsa ── "),
         Span::styled("[s/p]", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
-        Span::raw(" Çift Değiştir ── "),
+        Span::raw(" Çift ── "),
         Span::styled("[/]", Style::default().fg(Color::LightCyan).add_modifier(Modifier::BOLD)),
         Span::raw(" Sembol Ara ── "),
         Span::styled("[f]", Style::default().fg(Color::Magenta).add_modifier(Modifier::BOLD)),
@@ -406,7 +436,7 @@ pub fn render_ui(frame: &mut Frame, app: &AppState) {
             app.config.formatted_threshold()
         )),
         Span::styled("[c]", Style::default().fg(Color::Green).add_modifier(Modifier::BOLD)),
-        Span::raw(" Kayıtları Temizle ─"),
+        Span::raw(" Temizle ─"),
     ]);
 
     let outer_block = Block::default()
@@ -768,6 +798,17 @@ mod tests {
         assert_eq!(prev_sym.as_deref(), Some("BTCUSDT"));
         assert_eq!(app.config.symbol, "BTCUSDT");
 
+        // [e] tuşuyla borsalar arası geçiş (BINANCE -> BYBIT -> OKX -> COINBASE)
+        let press_e = KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE);
+        app.handle_key_event(press_e);
+        assert_eq!(app.config.exchange.as_str(), "BYBIT");
+        app.handle_key_event(press_e);
+        assert_eq!(app.config.exchange.as_str(), "OKX");
+        app.handle_key_event(press_e);
+        assert_eq!(app.config.exchange.as_str(), "COINBASE");
+        app.handle_key_event(press_e);
+        assert_eq!(app.config.exchange.as_str(), "BINANCE");
+
         // [f] tuşuyla balina filtre eşiği değişimi ($500k -> $1M)
         let press_f = KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE);
         app.handle_key_event(press_f);
@@ -864,7 +905,7 @@ mod tests {
         assert!(!app.detector.logs.is_empty());
 
         // 4. Ratatui TestBackend üzerinde TUI ekranını çiz ve içeriği doğrula
-        let backend = TestBackend::new(110, 20);
+        let backend = TestBackend::new(115, 20);
         let mut terminal = Terminal::new(backend).expect("Test terminal oluşturulmalı");
         terminal
             .draw(|frame| render_ui(frame, &app))
@@ -880,6 +921,7 @@ mod tests {
         }
 
         assert!(rendered_text.contains("SpoofHound v0.1.0"));
+        assert!(rendered_text.contains("Borsa: BINANCE"));
         assert!(rendered_text.contains("Sembol: BTCUSDT"));
         assert!(rendered_text.contains("CANLI L2 EMİR DEFTERİ"));
         assert!(rendered_text.contains("MANİPÜLASYON & ANOMALİ RADARI"));
