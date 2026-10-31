@@ -128,29 +128,25 @@ pub fn parse_price_levels(raw: &[[String; 2]]) -> Vec<(f64, f64)> {
         .collect()
 }
 
-/// Ham WebSocket JSON metnini ayrıştırıp `MarketEvent` üretir.
-///
-/// Yüksek frekanslı mesajlarda çift JSON ayrıştırma maliyetini önlemek için
-/// önce yükün yapısını (`"data"` zarfı vs doğrudan `"e"` olayı) kontrol eder ve
-/// tek geçişte (single-pass) seriden çıkarır.
-pub fn parse_ws_message(text: &str) -> Result<Option<MarketEvent>> {
-    let trimmed = text.trim_start();
-    if !trimmed.starts_with('{') {
-        return Ok(None);
-    }
+/// WebSocket üzerinden gelen birleşik zarf veya doğrudan olay mesajını temsil eden
+/// tip güvenli (untagged) enum.
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum WsIncomingMessage {
+    Combined(CombinedStreamEnvelope),
+    Direct(WsStreamPayload),
+}
 
-    let payload = if trimmed.starts_with(r#"{"stream""#) || trimmed.contains(r#""data":"#) {
-        match serde_json::from_str::<CombinedStreamEnvelope>(trimmed) {
-            Ok(envelope) => envelope.data,
-            Err(_) => return Ok(None),
-        }
-    } else if trimmed.contains(r#""e""#) {
-        match serde_json::from_str::<WsStreamPayload>(trimmed) {
-            Ok(direct) => direct,
-            Err(_) => return Ok(None),
-        }
-    } else {
-        return Ok(None);
+/// Ham WebSocket JSON metnini ayrıştırıp `MarketEvent` üretir.
+pub fn parse_ws_message(text: &str) -> Result<Option<MarketEvent>> {
+    let incoming: WsIncomingMessage = match serde_json::from_str(text) {
+        Ok(msg) => msg,
+        Err(_) => return Ok(None),
+    };
+
+    let payload = match incoming {
+        WsIncomingMessage::Combined(envelope) => envelope.data,
+        WsIncomingMessage::Direct(direct) => direct,
     };
 
     match payload {
