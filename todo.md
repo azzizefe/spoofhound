@@ -86,16 +86,16 @@ Aşağıdaki 4 yeni faz, **SpoofHound**'u sadece 4 parite izleyen tek borsalı b
 ---
 
 ## 🌐 Faz 8: Çoklu Borsa Desteği (Binance + Bybit + OKX + Coinbase)
-- [ ] **8.1. Çoklu Borsa Mimarisinin Kurulması (`config.rs` & `network.rs`):**
+- [x] **8.1. Çoklu Borsa Mimarisinin Kurulması (`config.rs` & `network.rs`):**
   - `Exchange` enum yapısının tanımlanması:
     1. **`Binance`** (Spot L2 Depth `100ms` + `aggTrade`)
     2. **`Bybit`** (Spot V5 Public WebSocket `orderbook.50.<SYMBOL>` + `publicTrade.<SYMBOL>`)
     3. **`Okx`** (Public WebSocket V5 `books5` / `books` + `trades`, örn. `BTC-USDT`)
     4. **`Coinbase`** (Exchange Public WebSocket `level2_batch` / `ticker` + `matches`, örn. `BTC-USD`)
-  - Sembol format dönüştürücüsü (`normalize_symbol_for_exchange`): Kullanıcı `BTCUSDT` seçtiğinde bunu Binance/Bybit için `BTCUSDT`, OKX için `BTC-USDT`, Coinbase için `BTC-USD` formatına otomatik çevirme.
-- [ ] **8.2. Borsa WebSocket Adaptörleri (Sıfır API Anahtarı):**
+  - Sembol format dönüştürücüsü (`format_symbol`): Kullanıcı `BTCUSDT` seçtiğinde bunu Binance/Bybit için `BTCUSDT`, OKX için `BTC-USDT`, Coinbase için `BTC-USD` formatına otomatik çevirme.
+- [x] **8.2. Borsa WebSocket Adaptörleri (Sıfır API Anahtarı):**
   - Her borsanın kendine özgü JSON paket yapısını (`Bybit snapshot/delta`, `OKX action: snapshot/update`, `Coinbase snapshot/l2update`) ortak `MarketEvent` (`DepthSnapshot`, `DepthDelta`, `Trade`) diline çeviren yüksek hızlı ayrıştırıcılar (parsers).
-- [ ] **8.3. `[e]` Kısayolu ile Canlı Borsa Değiştirme (`ui.rs`):**
+- [x] **8.3. `[e]` Kısayolu ile Canlı Borsa Değiştirme (`ui.rs`):**
   - Üst çubuğa aktif borsa göstergesi ekleme: `[ Borsa: BINANCE ]`, `[ Borsa: BYBIT ]`, `[ Borsa: OKX ]`, `[ Borsa: COINBASE ]`.
   - Kullanıcı **`[e]`** tuşuna bastığında uygulamayı kapatmadan anında bir sonraki borsanın WebSocket akışına geçme ve emir defterini sıfırlayıp yeni borsanın tahtasını çizme.
 
@@ -136,7 +136,7 @@ Aşağıdaki 4 yeni faz, **SpoofHound**'u sadece 4 parite izleyen tek borsalı b
 ---
 
 ## 🧪 Faz 10: Çoklu Borsa, Sembol Arama ve Replay Simülasyon Testleri
-- [ ] **10.1. Çoklu Borsa Ayrıştırıcı (Parser) Testleri:**
+- [x] **10.1. Çoklu Borsa Ayrıştırıcı (Parser) Testleri:**
   - Bybit, OKX ve Coinbase WebSocket JSON mesajlarının `MarketEvent` yapısına sıfır hatayla dönüştürüldüğünü doğrulayan `cargo test` senaryoları.
 - [ ] **10.2. Sembol Arama (`[/]`) ve Kayıt/Replay (`recorder.rs`) Testleri:**
   - `[/]` arama kutusunda harf yazma, filtreleme, otomatik `USDT` tamamlama ve `Enter`/`Esc` davranışlarının test edilmesi.
@@ -151,8 +151,8 @@ Aşağıdaki 4 yeni faz, **SpoofHound**'u sadece 4 parite izleyen tek borsalı b
 
 | Faz / Özellik | Şu Anki Durum (v0.1.0) | Yapıldığında Ne Olacak? (v0.2.0) | Sana Sağlayacağı En Büyük Fayda |
 | :--- | :--- | :--- | :--- |
-| **Faz 7: 30+ Coin & `[/]` Arama** | Sadece 4 sabit parite (`BTC`, `ETH`, `SOL`, `BNB`) var. | 30+ hazır popüler coin + **`[/]`** tuşuyla istediğin her coini yazarak canlı arama. | Manipülasyonun en yoğun olduğu altcoin tahtalarını (`PEPE`, `SUI`, `WIF`, `XRP`, `DOGE`) anında açıp balina avlayabilirsin. |
-| **Faz 8: Çoklu Borsa (`[e]`)** | Sadece **Binance** var. | **Binance + Bybit + OKX + Coinbase** arasında **`[e]`** tuşuyla canlı geçiş. | Balinaların hangi borsada sahte duvar koyup hangi borsada gerçek işlem yaptığını karşılaştırabilirsin. |
+| **Faz 7: 30+ Coin & `[/]` Arama** ✅ | Sadece 4 sabit parite (`BTC`, `ETH`, `SOL`, `BNB`) var. | 30+ hazır popüler coin + **`[/]`** tuşuyla istediğin her coini yazarak canlı arama. | Manipülasyonun en yoğun olduğu altcoin tahtalarını (`PEPE`, `SUI`, `WIF`, `XRP`, `DOGE`) anında açıp balina avlayabilirsin. |
+| **Faz 8: Çoklu Borsa (`[e]`)** ✅ | Sadece **Binance** var. | **Binance + Bybit + OKX + Coinbase** arasında **`[e]`** tuşuyla canlı geçiş. | Balinaların hangi borsada sahte duvar koyup hangi borsada gerçek işlem yaptığını karşılaştırabilirsin. |
 | **Faz 9: CSV/JSONL Kayıt & Replay** | Uygulamayı kapatınca yakalanan alarmlar siliniyor. | Tüm anomaliler otomatik `logs/anomalies.csv` & `.jsonl` dosyasına kaydedilir ve **`[r]`** ile geri yüklenir. | Bilgisayar başında değilken bile saatlerce balina hareketlerini kaydedip gün sonunda hangi fiyatta ne döndüğünü inceleyebilirsin. |
 | **Faz 10: Simülasyon Testleri** | 20 birim testi mevcut. | 30+ kapsamlı çoklu borsa, arama ve Replay birim testi. | Sıfır çökme (panic-free) ve kurumsal kalitede güvenilirlik. |
 
@@ -168,10 +168,9 @@ Aşağıdaki 4 yeni faz, **SpoofHound**'u sadece 4 parite izleyen tek borsalı b
 | **PR #4** | `feat/phase3-orderbook-obi` | `src/orderbook.rs`, `todo.md` | ✅ Merge Edildi |
 | **PR #5** | `feat/phase4-ids-detector` | `src/detector.rs`, `todo.md` | ✅ Merge Edildi |
 | **PR #6** | `feat/phase5-ratatui-tui` | `src/ui.rs`, `src/main.rs`, `todo.md` | ✅ Merge Edildi |
-| **PR #7** | `feat/phase7-symbol-search` | `src/config.rs`, `src/ui.rs`, `todo.md` (30+ Parite & `[/]` Canlı Sembol Arama) | 🚀 Açıldı |
-| **PR #8** | `feat/phase8-multi-exchange` | `src/config.rs`, `src/network.rs`, `src/ui.rs`, `todo.md` (Bybit, OKX, Coinbase & `[e]` Geçişi) | ⏳ Planlandı |
-| **PR #9** | `feat/phase9-recorder-replay` | `src/recorder.rs`, `src/ui.rs`, `src/main.rs`, `todo.md` (CSV/JSONL Kayıt, İstatistik & Replay) | ⏳ Planlandı |
+| **PR #7** | `feat/phase7-symbol-search` | `src/config.rs`, `src/ui.rs`, `todo.md` (30+ Parite & `[/]` Canlı Sembol Arama) | ✅ Merge Edildi |
+| **PR #8** | `feat/phase8-multi-exchange` | `src/config.rs`, `src/network.rs`, `src/ui.rs`, `src/main.rs`, `todo.md` (Bybit, OKX, Coinbase & `[e]` Geçişi) | 🚀 Açıldı |
+| **PR #9** | `feat/phase9-recorder-replay` | `src/recorder.rs`, `src/ui.rs`, `src/main.rs`, `todo.md` (CSV/JSONL Kayıt, İstatistik & Replay) | ⏳ Sıradaki |
 
 > **🛡️ Altın Kural (Sıfır Çakışma):**
 > Yeni bir faza geçmeden önce her zaman `git checkout main && git pull origin main` çalıştırılır ve yeni branch güncel `main` üzerinden (`git checkout -b <yeni-branch>`) açılır.
-
