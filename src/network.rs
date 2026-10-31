@@ -201,7 +201,7 @@ pub fn filter_buffered_deltas(
     snapshot_last_update_id: u64,
 ) -> Result<Vec<MarketEvent>> {
     let mut valid_events = Vec::with_capacity(buffered.len());
-    let mut seen_first_valid_delta = false;
+    let mut prev_final_update_id: Option<u64> = None;
     let target_next_id = snapshot_last_update_id.saturating_add(1);
 
     for event in buffered {
@@ -215,17 +215,29 @@ pub fn filter_buffered_deltas(
                     continue;
                 }
 
-                if !seen_first_valid_delta {
-                    if *first_update_id > target_next_id {
-                        anyhow::bail!(
-                            "L2 Snapshot senkronizasyon boşluğu (sequence gap): ilk delta U={} > lastUpdateId+1 ({})",
-                            first_update_id,
-                            target_next_id
-                        );
+                match prev_final_update_id {
+                    None => {
+                        if *first_update_id > target_next_id {
+                            anyhow::bail!(
+                                "L2 Snapshot senkronizasyon boşluğu (sequence gap): ilk delta U={} > lastUpdateId+1 ({})",
+                                first_update_id,
+                                target_next_id
+                            );
+                        }
                     }
-                    seen_first_valid_delta = true;
+                    Some(prev_u) => {
+                        let expected_u = prev_u.saturating_add(1);
+                        if *first_update_id != expected_u {
+                            anyhow::bail!(
+                                "Tamponlanan L2 deltalar arasında sıra boşluğu (sequence gap): beklenen U={}, gelen U={}",
+                                expected_u,
+                                first_update_id
+                            );
+                        }
+                    }
                 }
 
+                prev_final_update_id = Some(*final_update_id);
                 valid_events.push(event);
             }
             _ => valid_events.push(event),
@@ -625,6 +637,32 @@ mod tests {
         assert!(
             result.is_err(),
             "first_update_id > snapshot_last_update_id + 1 durumunda sequence gap hatası dönmeli"
+        );
+    }
+
+    #[test]
+    fn test_filter_buffered_deltas_detects_consecutive_gap() {
+        let buffered = vec![
+            MarketEvent::DepthDelta {
+                symbol: "BTCUSDT".to_string(),
+                first_update_id: 100,
+                final_update_id: 105,
+                bids: vec![(68400.0, 1.0)],
+                asks: vec![],
+            },
+            MarketEvent::DepthDelta {
+                symbol: "BTCUSDT".to_string(),
+                first_update_id: 108, // 105 + 1 = 106 olmalıydı, ardışık deltalar arasında boşluk var!
+                final_update_id: 112,
+                bids: vec![(68401.0, 2.0)],
+                asks: vec![],
+            },
+        ];
+
+        let result = filter_buffered_deltas(buffered, 100);
+        assert!(
+            result.is_err(),
+            "Ardışık DepthDelta paketleri arasında U != prev_u + 1 olduğunda hata dönmeli"
         );
     }
 
