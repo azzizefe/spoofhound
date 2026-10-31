@@ -68,8 +68,8 @@ pub struct RestDepthSnapshot {
 /// Binance birleşik akış (`/stream?streams=...`) zarf modeli
 #[derive(Debug, Deserialize)]
 struct CombinedStreamEnvelope {
-    #[allow(dead_code)]
-    stream: String,
+    #[serde(rename = "stream", default)]
+    _stream: serde::de::IgnoredAny,
     data: WsStreamPayload,
 }
 
@@ -129,12 +129,26 @@ pub fn parse_price_levels(raw: &[[String; 2]]) -> Vec<(f64, f64)> {
 }
 
 /// Ham WebSocket JSON metnini ayrıştırıp `MarketEvent` üretir.
+///
+/// Yüksek frekanslı mesajlarda çift JSON ayrıştırma maliyetini önlemek için
+/// önce yükün yapısını (`"data"` zarfı vs doğrudan `"e"` olayı) kontrol eder ve
+/// tek geçişte (single-pass) seriden çıkarır.
 pub fn parse_ws_message(text: &str) -> Result<Option<MarketEvent>> {
-    // Birleşik akış zarfı (`{"stream": "...", "data": {...}}`) veya doğrudan olay kontrolü
-    let payload = if let Ok(envelope) = serde_json::from_str::<CombinedStreamEnvelope>(text) {
-        envelope.data
-    } else if let Ok(direct) = serde_json::from_str::<WsStreamPayload>(text) {
-        direct
+    let trimmed = text.trim_start();
+    if !trimmed.starts_with('{') {
+        return Ok(None);
+    }
+
+    let payload = if trimmed.starts_with(r#"{"stream""#) || trimmed.contains(r#""data":"#) || trimmed.contains(r#""data": {"#) {
+        match serde_json::from_str::<CombinedStreamEnvelope>(trimmed) {
+            Ok(envelope) => envelope.data,
+            Err(_) => return Ok(None),
+        }
+    } else if trimmed.contains(r#""e""#) {
+        match serde_json::from_str::<WsStreamPayload>(trimmed) {
+            Ok(direct) => direct,
+            Err(_) => return Ok(None),
+        }
     } else {
         return Ok(None);
     };
@@ -611,5 +625,36 @@ mod tests {
             result.is_err(),
             "first_update_id > snapshot_last_update_id + 1 durumunda sequence gap hatası dönmeli"
         );
+    }
+
+    #[test]
+    fn test_parse_ws_direct_payload_single_pass() {
+        let raw_direct = r#"{
+            "e": "aggTrade",
+            "s": "ETHUSDT",
+            "p": "3450.25",
+            "q": "12.50",
+            "T": 1700000000999,
+            "m": false
+        }"#;
+
+        let event = parse_ws_message(raw_direct)
+            .expect("Doğrudan JSON ayrıştırma başarılı olmalı")
+            .expect("MarketEvent üretilmeli");
+
+        assert_eq!(
+            event,
+            MarketEvent::Trade {
+                symbol: "ETHUSDT".to_string(),
+                price: 3450.25,
+                quantity: 12.50,
+                is_buyer_maker: false,
+                timestamp_ms: 1700000000999,
+            }
+        );
+
+        // Bilinmeyen / abonelik onay mesajları tek geçişte None dönmeli
+        let ack_msg = r#"{"result":null,"id":1}"#;
+        assert_eq!(parse_ws_message(ack_msg).unwrap(), None);
     }
 }
