@@ -1,8 +1,17 @@
 # 🐕‍🦺 SpoofHound — Sıfırdan İleri Seviyeye Geliştirme Yol Haritası (`todo.md`)
 
-Bu doküman, [README.md](file:///c:/Users/efe/Desktop/spoofhound/spoofhound/README.md) içerisinde tanımlanan **Gerçek Zamanlı L2 Emir Defteri Anomalisi, Balina Spoofing ve Piyasa Manipülasyonu Tespit TUI** sisteminin tamamlanan çekirdek fazlarını (**v0.1.0 — Faz 1..6**), çoklu borsa ve kayıt fazlarını (**v0.2.0 — Faz 7..10**) ve sistemi bozmadan kafa karışıklığı yaratmadan bir üst lige taşıyan **Akıllı Kalibrasyon, CVD Emir Akışı ve Terminal Kullanılabilirlik** fazlarını (**v0.3.0 — Faz 11..14**) içerir.
+Bu doküman, [README.md](file:///c:/Users/efe/Desktop/spoofhound/spoofhound/README.md) içerisinde tanımlanan **Gerçek Zamanlı L2 Emir Defteri Anomalisi, Balina Spoofing ve Piyasa Manipülasyonu Tespit TUI** sisteminin:
+- Tamamlanan çekirdek fazlarını (**v0.1.0 — Faz 1..6**),
+- Tamamlanan çoklu borsa ve kayıt fazlarını (**v0.2.0 — Faz 7..10**),
+- **Düşük Gecikmeli (Low-Latency) ve Misyon-Kritik Ticaret Altyapısı** ilkelerine dayalı, sistemi hiç bozmadan ve kafa karışıklığı yaratmadan eklenen **Kuant/Trader Düzeyinde Akıllı Kalibrasyon, CVD Emir Akışı, Gecikme Metrikleri ve Operasyonel Titizlik** fazlarını (**v0.3.0 — Faz 11..15**) içerir.
 
-Her fazın altında **o adımın tam olarak ne işe yaradığı**, **tamamlandığında sana ve sisteme ne katacağı**, **teknik olarak nasıl çalışacağı** ve **sonrasında hangi adıma geçileceği** detaylıca açıklanmıştır.
+---
+
+### 🏛️ Misyon-Kritik ve Düşük Gecikmeli Ticaret İlkelerimiz:
+1. **Düşük Gecikmeli (Low-Latency) ve Sıfır Kilitlenme:** Ağ akışı (WebSocket), veri modeli (L2 Orderbook/CVD) ve TUI çizimi asenkron kanallarla (`tokio::sync::mpsc`) tamamen ayrık çalışır; hiçbir hesaplama ağ paketlerini geciktirmez.
+2. **Kuantlar, Trader'lar ve Mühendisler İçin Ortak Dil:** Matematiksel OBI dengesizliği, Kümülatif Hacim Deltası (CVD), mikro-saniyelik olay gecikmeleri ve kalıcı denetim (audit) logları ile kurumsal seviye şeffaflık.
+3. **Gecikmeye Duyarlı İş Yükleri (Latency-Sensitive Telemetry):** Borsa paket zaman damgası ile sistem işleme zaman damgası arasındaki mikrosaniye farkını (Event-to-Action Latency) anlık ölçümleme.
+4. **Operasyonel Titizlik ve Dayanıklılık (Operational Rigor):** Sıfır çökme (panic-free), dinamik otomatik kurtarma (failover reconnect), veri bütünlüğü doğrulama ve geriye dönük hatasız simülasyon testleri.
 
 ---
 
@@ -75,13 +84,6 @@ Aşağıdaki 4 faz, **SpoofHound**'u sadece 4 parite izleyen tek borsalı bir ar
 
 > **💡 Bu Faz Ne İşe Yarar?**
 > Seni sadece 4 coine mahkum olmaktan kurtarır. Piyasada o gün hangi altcoin hareketliyse (örneğin `PEPE`, `SUI`, `WIF`, `DOGE` veya yeni listelenen herhangi bir coin), kodu değiştirmeden doğrudan terminal ekranında **`/`** tuşuna basıp adını yazarak saniyesinde o coinin tahtasındaki balina duvarlarını ve spoofing hareketlerini izlemeni sağlar.
->
-> **🚀 Bunu Yaparsak Ne İşe Yarayacak? (Sana Ne Kazandıracak?)**
-> - **Altcoin Balina Avı:** Balina manipülasyonları (özellikle Spoofing ve sahte duvarlar) düşük/orta derinlikli altcoin tahtalarında (`PEPE`, `SUI`, `WIF`, `ARB`, `FET`) Bitcoin'e göre çok daha sık ve agresif yapılır. İstediğin altcoini anında açıp izleyebileceksin.
-> - **Akıllı Tamamlama:** Sadece `sol` veya `pepe` yazıp `Enter`'a bastığında sistem otomatik olarak bunu `SOLUSDT` / `PEPEUSDT` formatına çevirip canlı WebSocket akışını başlatacak.
->
-> **⏭️ Sonrasında Ne Yapmalıyız?**
-> İstediğimiz her sembolü arayabildiğimize göre **Faz 8**'e geçip sadece Binance'i değil, dünyanın en büyük diğer 3 borsasını (**Bybit, OKX, Coinbase**) da sisteme bağlamalıyız.
 
 ---
 
@@ -101,49 +103,27 @@ Aşağıdaki 4 faz, **SpoofHound**'u sadece 4 parite izleyen tek borsalı bir ar
 
 > **💡 Bu Faz Ne İşe Yarar?**
 > Kripto piyasası tek bir borsadan ibaret değildir. Bazen bir balina **Binance**'te sahte satış duvarı koyarken asıl alımını **Bybit**, **OKX** veya kurumsal ABD borsası olan **Coinbase** üzerinden yapar. Bu faz, tüm bu borsaların kendi dillerini (farklı WebSocket protokollerini) tek bir ortak çatı altında toplar.
->
-> **🚀 Bunu Yaparsak Ne İşe Yarayacak? (Sana Ne Kazandıracak?)**
-> - **Borsalar Arası Karşılaştırma:** Tek bir **`[e]`** tuşuyla `BTC` veya `SOL` tahtasına önce Binance'te, 1 saniye sonra Bybit'te, 1 saniye sonra OKX veya Coinbase'de bakabileceksin.
-> - **Kesintisiz Erişim:** Bir borsanın WebSocket sunucusunda bakım veya bölgesel erişim kısıtlaması olduğunda tek tuşla diğer borsaya geçip analize devam edebileceksin.
-> - **Mühendislik Seviyesi:** 4 farklı küresel borsanın gerçek zamanlı L2 WebSocket protokolünü tek bir Rust binary'sinde sıfır API anahtarıyla çalıştırmak CV ve GitHub için üst düzey bir "Multi-Exchange Market Data Engine" referansıdır.
->
-> **⏭️ Sonrasında Ne Yapmalıyız?**
-> 4 borsadan ve yüzlerce pariteden akan anomalileri yakaladığımıza göre, **Faz 9**'a geçerek bu yakalanan balina hareketlerini bilgisayarımıza kalıcı olarak kaydetmeli (`CSV` / `JSONL`) ve istediğimiz zaman geri sarıp izleyebilmeliyiz (`Replay Mode`).
 
 ---
 
 ## 💾 Faz 9: Kalıcı Veri Kaydı (CSV / JSONL) ve Geri Sarma (Replay & İstatistik Modu)
 - [x] **9.1. Gerçek Zamanlı Anomali Kaydedici (`recorder.rs`):**
   - Yakalanan her `👻 SPOOF`, `🧊 ICEBERG` ve `⚖️ OBI KAYMASI` olayını anında diske yazan modül:
-    - **CSV Çıktısı (`logs/anomalies.csv`):** Excel, Python veya Pandas ile doğrudan açılıp analiz edilebilen tablo formatı (`timestamp,exchange,symbol,anomaly_type,side,price,primary_qty,secondary_qty,notional_usd,duration_ms,fill_rate_pct,headline`).
+    - **CSV Çıktısı (`logs/anomalies.csv`):** Excel, Python veya Pandas ile doğrudan açılıp analiz edilebilen tablo formatı.
     - **JSONL Çıktısı (`logs/anomalies.jsonl`):** Geri sarma (Replay) motorunun milisaniyesi milisaniyesine tekrar oynatabilmesi için yapılandırılmış olay kaydı.
   - **`[w]` Kısayolu:** Canlı kaydı açıp kapatma (`💾 Kayıt: AKTİF / KAPALI`).
 - [x] **9.2. Geri Sarma (Replay Mode) ve Canlı İstatistik Paneli (`[r]` Kısayolu & `--replay`):**
-  - Kaydedilmiş geçmiş anomalileri `logs/anomalies.jsonl` dosyasından okuyup IDS radarında yeniden yükleme (`[r]` tuşu ile geçmiş kayıtları ekrana getirme veya komut satırından `cargo run -- --replay logs/anomalies.jsonl` ile başlatma).
+  - Kaydedilmiş geçmiş anomalileri `logs/anomalies.jsonl` dosyasından okuyup IDS radarında yeniden yükleme (`[r]` tuşu veya komut satırından `--replay`).
   - **Canlı Oturum İstatistik Özeti:** Sağ panelin üstünde o ana kadar yakalanan toplam **👻 Spoof Sayısı ve Dolar Hacmi**, **🧊 Iceberg Sayısı** ve **⚖️ OBI Kayması Sayısı** sayaçlarını gösterme.
 
 > **💡 Bu Faz Ne İşe Yarar?**
-> Sen bilgisayar başında değilken veya başka bir işle uğraşırken **SpoofHound** arka planda saatlerce açık kalabilir. Bu faz sayesinde yakalanan hiçbir balina tuzağı uçup gitmez; hepsi saniyesi saniyesine diske (`logs/anomalies.csv` ve `logs/anomalies.jsonl`) kaydedilir.
->
-> **🚀 Bunu Yaparsak Ne İşe Yarayacak? (Sana Ne Kazandıracak?)**
-> - **Kanıt ve Veri Analizi:** Gün sonunda `logs/anomalies.csv` dosyasını açıp *"Bugün BTCUSDT tahtasında hangi fiyat seviyesinde kaç milyon dolarlık sahte duvar çekilmiş, nerede gizli Iceberg alıcıları birikim yapmış?"* sorusunun tam listesini görebileceksin.
-> - **Geri Sarma (Replay):** Geçmişte kaydedilen olayları tek tuşla (`[r]`) veya `--replay` komutuyla tekrar ekrana yükleyip inceleyebileceksin.
-> - **Oturum İstatistikleri:** Ekranda anlık olarak *"👻 Spoof: 12 ($48.5M) │ 🧊 Iceberg: 4 │ ⚖️ OBI: 7"* gibi kümülatif özet metrikleri görebileceksin.
->
-> **⏭️ Sonrasında Ne Yapmalıyız?**
-> Tüm bu yeni özellikleri **Faz 10** ile kapsamlı birim ve entegrasyon testlerinden geçirip dokümantasyonu tamamlamalıyız.
+> Sen bilgisayar başında değilken veya başka bir işle uğraşırken **SpoofHound** arka planda saatlerce açık kalabilir. Bu faz sayesinde yakalanan hiçbir balina tuzağı uçup gitmez; hepsi saniyesi saniyesine diske kaydedilir.
 
 ---
 
 ## 🧪 Faz 10: Çoklu Borsa, Sembol Arama ve Replay Simülasyon Testleri
-- [x] **10.1. Çoklu Borsa Ayrıştırıcı (Parser) Testleri:**
-  - Bybit, OKX ve Coinbase WebSocket JSON mesajlarının `MarketEvent` yapısına sıfır hatayla dönüştürüldüğünü doğrulayan `cargo test` senaryoları.
-- [x] **10.2. Sembol Arama (`[/]`) ve Kayıt/Replay (`recorder.rs`) Testleri:**
-  - `[/]` arama kutusunda harf yazma, filtreleme, otomatik `USDT` tamamlama ve `Enter`/`Esc` davranışlarının test edilmesi.
-  - Geçici dosya üzerinde CSV ve JSONL yazma/okuma (Replay) döngüsünün uçtan uca test edilmesi.
-
-> **💡 Bu Faz Ne İşe Yarar?**
-> Eklediğimiz 4 borsanın mesaj formatlarının, sembol arama penceresinin ve disk kayıt/replay sisteminin her koşulda hatasız çalıştığını matematiksel olarak garanti altına alır.
+- [x] **10.1. Çoklu Borsa Ayrıştırıcı (Parser) Testleri:** Bybit, OKX ve Coinbase WebSocket JSON mesajlarının `MarketEvent` yapısına sıfır hatayla dönüştürüldüğünü doğrulayan testler.
+- [x] **10.2. Sembol Arama (`[/]`) ve Kayıt/Replay (`recorder.rs`) Testleri:** Canlı arama modalı, otomatik USDT tamamlama ve CSV/JSONL kayıt-replay döngüsünün uçtan uca testleri (29/29 test başarıyla geçti).
 
 ---
 
@@ -151,107 +131,100 @@ Aşağıdaki 4 faz, **SpoofHound**'u sadece 4 parite izleyen tek borsalı bir ar
 
 | Faz / Özellik | Önceki Durum (v0.1.0) | Tamamlanan Durum (v0.2.0) | Sana Sağladığı En Büyük Fayda |
 | :--- | :--- | :--- | :--- |
-| **Faz 7: 30+ Coin & `[/]` Arama** ✅ | Sadece 4 sabit parite (`BTC`, `ETH`, `SOL`, `BNB`) vardı. | 30+ hazır popüler coin + **`[/]`** tuşuyla istediğin her coini yazarak canlı arama. | Manipülasyonun en yoğun olduğu altcoin tahtalarını (`PEPE`, `SUI`, `WIF`, `XRP`, `DOGE`) anında açıp balina avlayabilirsin. |
-| **Faz 8: Çoklu Borsa (`[e]`)** ✅ | Sadece **Binance** vardı. | **Binance + Bybit + OKX + Coinbase** arasında **`[e]`** tuşuyla canlı geçiş. | Balinaların hangi borsada sahte duvar koyup hangi borsada gerçek işlem yaptığını karşılaştırabilirsin. |
-| **Faz 9: CSV/JSONL Kayıt & Replay** ✅ | Uygulamayı kapatınca yakalanan alarmlar siliniyordu. | Tüm anomaliler otomatik `logs/anomalies.csv` & `.jsonl` dosyasına kaydedilir ve **`[r]`** ile geri yüklenir. | Bilgisayar başında değilken bile saatlerce balina hareketlerini kaydedip gün sonunda hangi fiyatta ne döndüğünü inceleyebilirsin. |
-| **Faz 10: Simülasyon Testleri** ✅ | 20 birim testi mevcuttu. | 29 kapsamlı çoklu borsa, arama ve Replay birim testi. | Sıfır çökme (panic-free) ve kurumsal kalitede güvenilirlik. |
+| **Faz 7: 30+ Coin & `[/]` Arama** ✅ | Sadece 4 sabit parite vardı. | 30+ hazır popüler coin + **`[/]`** ile serbest arama. | Manipülasyonun yoğun olduğu altcoinleri (`PEPE`, `SUI`, `WIF`) saniyesinde izleyebilirsin. |
+| **Faz 8: Çoklu Borsa (`[e]`)** ✅ | Sadece Binance vardı. | Binance + Bybit + OKX + Coinbase arasında **`[e]`** geçişi. | Farklı borsalardaki balina tuzaklarını anında karşılaştırabilirsin. |
+| **Faz 9: CSV/JSONL Kayıt & Replay** ✅ | Kapatınca alarmlar siliniyordu. | Diske otomatik kayıt ve **`[r]`** ile geçmişi ekranda oynatma. | Bilgisayar başında değilken bile hiçbir anomaliyi kaçırmazsın. |
+| **Faz 10: Simülasyon Testleri** ✅ | 20 test vardı. | 29 kapsamlı birim ve simülasyon testi. | Sıfır çökme (panic-free) kurumsal dayanıklılık. |
 
 ---
 ---
 
-# 🧠 BÖLÜM 3: Akıllı Kalibrasyon, CVD Emir Akışı ve Terminal Kullanılabilirlik (v0.3.0 — Faz 11..14)
+# ⚡ BÖLÜM 3: Düşük Gecikmeli Ticaret, Kuant Metrikleri ve Operasyonel Titizlik (v0.3.0 — Faz 11..15)
 
-Aşağıdaki 4 yeni faz (**Faz 11 – Faz 14**), mevcut çalışan sistemi **hiç bozmadan** ve ekranı hiç karmaşıklaştırmadan **SpoofHound**'u bir üst lige taşır:
-1. Farklı fiyatlı coinlere (`BTC` vs `PEPE` / `SOL`) geçildiğinde balina eşiğini **Dolar ($ USD) ve tahta derinliğine göre otomatik ayarlar (`[a]`)**,
-2. Sadece bekleyen limit emirleri değil, tahtaya anlık vuran **Piyasa Alıcı/Satıcı Baskısını (CVD & Agresif Market Sweep)** ölçer (`[d]`),
-3. Tahtadaki **En Güçlü Alış (Destek) ve Satış (Direnç) Kalelerini** tek satırda özetler,
-4. Akan ekranı **`[Space]` ile dondurma (Pause)**, **`[?]` ile Türkçe Yardım Rehberi** ve **v0.3.0 Doğrulama Testlerini** sunar.
-
----
-
-## 🎯 Faz 11: Otomatik Dinamik Balina Eşiği (USD & Derinlik Kalibrasyonu — `[a]` Kısayolu)
-- [ ] **11.1. Dolar Bazlı (USD Notional) ve İstatistiksel Otomatik Kalibrasyon (`orderbook.rs` & `config.rs`):**
-  - Mevcut sistemde sabit adet (`50.0`) olan balina eşiğinin yanına **Otomatik Dinamik Mod (`Auto-Calibrate`)** eklenmesi.
-  - Otomatik mod açıkken sistemin anlık coinin fiyatına (`mid_price`) ve tahtadaki ilk 20 kademenin ortalama derinliğine bakarak o coin için gerçekçi balina duvarı eşiğini (örneğin hedef `$100,000 USD` karşılığı adet veya kademe ortalamasının $4\times$ katı) otomatik hesaplaması.
-- [ ] **11.2. `[a]` Kısayolu ve USD Karşılığı Gösterimi (`ui.rs`):**
-  - Kullanıcı **`[a]`** tuşuna bastığında `🤖 Otomatik Eşik (OTO)` ile `🖐️ Manuel Eşik` arasında tek tuşla geçiş yapabilmesi; **`[f]`** tuşuna bastığında ise eşik çarpanları / hedef USD büyüklükleri arasında gezinebilmesi.
-  - Üst bilgi çubuğunda aktif balina eşiğinin hem **adet** hem de **yaklaşık Dolar ($)** karşılığının gösterilmesi (Örn: `Eşik: ≥1.50 BTC (~$102K) [OTO]`).
-
-> **💡 Bu Faz Ne İşe Yarar?**
-> Şu an `50.0` adet eşiği Bitcoin (`BTCUSDT`) için **~3.4 Milyon Dolar** demekken, `PEPE` veya `DOGE` açtığında **1 Dolar bile etmez** (bu yüzden ucuz bir altcoin açtığında ekrandaki her küçük emir balina gibi görünür). Bu faz sayesinde hangi coini açarsan aç (`BTC`, `SOL`, `PEPE`, `XRP`), sistem o coinin fiyatına ve tahta derinliğine göre **"Bu tahtada gerçek balina kaç adetten başlar?"** sorusunu kendi kendine hesaplar!
->
-> **🚀 Bunu Yaparsak Ne İşe Yarayacak? (Sana Ne Kazandıracak?)**
-> - **Sıfır Ayar Zahmeti:** `[/]` ile `BTC`'den `PEPE`'ye veya `SUI`'ye geçtiğin anda `[f]` tuşuyla uğraşmana gerek kalmaz; sistem otomatik olarak o coine uygun balina filtresini devreye sokar.
-> - **Dolar Bazlı Netlik:** Emirlerin sadece kaç adet olduğunu değil, kaç bin/milyon dolarlık (`$100K`, `$1.2M`) güç taşıdığını anında görürsün.
->
-> **⏭️ Sonrasında Ne Yapmalıyız?**
-> Bekleyen pasif duvarları her coinde kusursuz filtrelediğimize göre, **Faz 12**'ye geçip tahtaya aktif olarak vuran piyasa alıcılarını ve satıcılarını (**CVD — Kümülatif Hacim Deltası**) ölçmeliyiz.
+Aşağıdaki 5 yeni faz (**Faz 11 – Faz 15**), mevcut çalışan sistemi **hiç bozmadan**, hiçbir harici bağımlılık dayatmadan ve ekranı karmaşıklaştırmadan **SpoofHound**'u profesyonel bir HFT/Kuant ticaret masasının gereksinimlerine göre optimize eder:
+1. **Kuant Kalibrasyonu:** Her varlık için otomatik dolar ve derinlik bazlı balina tespiti (`[a]`),
+2. **Trader Emir Akışı:** Kümülatif Hacim Deltası (**CVD**) ve kademe süpüren agresif market sweep tespiti (`[d]`),
+3. **Piyasa Yapısı:** Tahtadaki en güçlü kurumsal destek ve direnç kalelerinin (`🛡️ / ⚔️`) mikro özetlenmesi,
+4. **Gecikmeye Duyarlı Telemetri & Titizlik:** Ağdan ekrana mikrosaniyelik gecikme (Latency Tracker), kuyruk doluluk oranı ve otomatik sağlık monitörü (`[l]`),
+5. **Operasyonel Kontrol & Güven:** Ekranı dondurma (`[Space]`), tek tuşla dahili Türkçe rehber (`[?]`) ve geriye dönük doğrulama simülasyonları.
 
 ---
 
-## ⚡ Faz 12: Canlı CVD (Kümülatif Hacim Deltası) & Agresif Piyasa Baskını (Market Sweep) Tespiti
-- [ ] **12.1. Canlı CVD ve Agresif Alış/Satış Motoru (`orderbook.rs` & `detector.rs`):**
-  - Borsadan akan her gerçek işlemde (`TradeEvent`) işlemin yönüne göre (`is_buyer_maker == false` ise **Agresif Piyasa Alımı**, `true` ise **Agresif Piyasa Satışı**) kümülatif hacim farkını (**CVD = Market Buy USD - Market Sell USD**) hesaplama.
-  - Gerçekleşen işlemlerdeki **Alıcı / Satıcı Hakimiyet Oranını (`% Alıcı vs % Satıcı`)** canlı takip etme.
-- [ ] **12.2. 💥 Agresif Balina Baskını (Whale Market Sweep) Tespiti (`detector.rs`):**
-  - Kısa süre içinde (örn. `1500ms` pencerede) tek yönde balina eşiğini aşan devasa piyasa emirleri (tahtadaki kademeleri süpüren Market Buy / Market Sell bombardımanı) geldiğinde IDS radarında **`💥 AGRESİF ALIM BASKINI`** veya **`💥 AGRESİF SATIŞ BASKINI`** uyarısı üretme.
-- [ ] **12.3. CVD Göstergesi ve `[d]` Sıfırlama Kısayolu (`ui.rs`):**
-  - Üst bilgi çubuğuna veya emir defteri başlığına yalın bir **Canlı CVD & Alıcı/Satıcı Yüzdesi** göstergesi ekleme (`CVD: +$1.4M (%68 Alıcı)`).
-  - **`[d]`** tuşu ile CVD sayacını istediğin an sıfırlama.
+## 🎯 Faz 11: Kuant Düzeyinde Dinamik Balina Eşiği (USD & İstatistiksel Derinlik — `[a]` Kısayolu)
+- [ ] **11.1. Dolar Bazlı (USD Notional) ve Derinlik Adaptasyonu (`orderbook.rs` & `config.rs`):**
+  - Kuant analistlerinin standart kabul ettiği `$ USD Notional` bazlı dinamik eşik motoru.
+  - Sabit adet (`50.0`) kısıtını kaldırıp anlık orta fiyat (`mid_price`) ve ilk 20 kademedeki medyan likidite derinliğini çarpan olarak kullanan adaptif kalibrasyon (Örn: BTC'de `$150,000`, PEPE'de `$75,000` hedef eşiği).
+- [ ] **11.2. `[a]` Kısayolu ve USD Değeri Gösterimi (`ui.rs`):**
+  - **`[a]`** tuşu ile `🤖 Otomatik Dinamik Eşik (Auto-Calibrate)` ile `🖐️ Manuel Eşik` arasında kesintisiz geçiş.
+  - **`[f]`** tuşu ile hedef USD büyüklükleri (`$50K`, `$100K`, `$250K`, `$500K`, `$1M`) arasında kolay geçiş.
+  - Üst çubukta kuant bilgilendirmesi: `Eşik: ≥1.45 BTC (~$100K) [OTO]`.
 
-> **💡 Bu Faz Ne İşe Yarar?**
-> `OBI` bize tahtada **bekleyen emirleri** (duvarları) gösterir; ancak fiyatı asıl hareket ettiren şey bekleyen emirler değil, **piyasa emriyle (Market Order) tahtaya vuran agresif alıcılar ve satıcılardır**. `CVD (Cumulative Volume Delta)`, o an piyasada gerçekten para sokup mal alanların mı yoksa panikle satanların mı üstün olduğunu gösterir.
->
-> **🚀 Bunu Yaparsak Ne İşe Yarayacak? (Sana Ne Kazandıracak?)**
-> - **Sahte Duvar vs Gerçek Alım Ayrımı:** Tahtada satış duvarı varken (`OBI` negatifken) eğer `CVD` hızla pozitife (`+$2M Alıcı`) gidiyorsa, bir balinanın o satış duvarını piyasa emirleriyle topladığını (yuttuğunu) anında yakalarsın!
-> - **Anlık Sweep Yakalama:** Bir balina tek tuşla yüz binlerce dolarlık Market Buy attığında sağ panelde anında `💥 AGRESİF ALIM BASKINI` alarmı görürsün.
->
-> **⏭️ Sonrasında Ne Yapmalıyız?**
-> Hem bekleyen emirleri (OBI) hem vuran emirleri (CVD) gördüğümüze göre, **Faz 13** ile tahtanın en güçlü destek ve direnç kalelerini tek bakışta özetlemeliyiz.
+> **💡 Bu Faz Ne İşe Yarar? (Kuant ve Trader Katkısı)**
+> Farklı fiyat ve hacim skalasındaki coinlerde (`BTC` ~\$68,000 vs `PEPE` ~\$0.000009) manuel ayar yapma yükünü sıfırlayarak sahte balina alarmlarını (false positive) engeller.
 
 ---
 
-## 🏰 Faz 13: En Güçlü Balina Duvarları Özeti (Canlı Destek / Direnç Kaleleri)
-- [ ] **13.1. En Büyük Alış/Satış Duvarı Analizörü (`orderbook.rs`):**
-  - Emir defterindeki tüm kademeler arasından en yüksek hacimli **En Güçlü Alış Duvarını (Destek Kalesi)** ve **En Güçlü Satış Duvarını (Direnç Kalesi)** anlık fiyata olan yüzdesel uzaklıklarıyla (`-%0.45`, `+%0.80`) ve Dolar karşılıklarıyla birlikte hesaplama.
-- [ ] **13.2. Emir Defteri Alt Özeti (`ui.rs`):**
-  - Sol panelin (Emir Defteri) en alt satırında ekranı hiç kalabalıklaştırmadan tek bakışta **En Büyük Alış Kalesi (Destek)** ve **En Büyük Satış Kalesi (Direnç)** fiyatını, dolar büyüklüğünü ve fiyata uzaklığını gösterme (Örn: `🛡️ Destek: 67,500.00 ($2.1M | -%0.4) │ ⚔️ Direnç: 68,200.00 ($3.4M | +%0.6)`).
+## 🌊 Faz 12: Kümülatif Hacim Deltası (CVD) & Agresif Piyasa Baskını (Market Sweep) Tespiti
+- [ ] **12.1. Düşük Gecikmeli Canlı CVD Motoru (`orderbook.rs` & `detector.rs`):**
+  - Gerçekleşen işlemlerden (`TradeEvent`) üretilen kümülatif alım/satım baskısı: $\text{CVD} = \sum V_{\text{taker\_buy}} - \sum V_{\text{taker\_sell}}$.
+  - Son 60 saniyelik agresif alıcı/satıcı oranının (`% Alıcı vs % Satıcı`) canlı hesaplanması.
+- [ ] **12.2. 💥 Kurumsal Piyasa Baskını (Whale Market Sweep) Tespiti (`detector.rs`):**
+  - $\le 1000\text{ ms}$ gibi kısa bir zaman diliminde birden fazla fiyat kademesini süpüren büyük hacimli agresif market emirlerini yakalayarak radar panelinde **`💥 AGRESİF ALIM BASKINI`** / **`💥 AGRESİF SATIŞ BASKINI`** alarmı üretme.
+- [ ] **12.3. CVD Göstergesi ve `[d]` Kısayolu (`ui.rs`):**
+  - Üst çubuğa minimalist CVD metriği: `CVD: +$1.8M (%64 Alıcı)`.
+  - **`[d]`** tuşu ile CVD kümülatifini sıfırlama (session reset).
 
-> **💡 Bu Faz Ne İşe Yarar?**
-> Kademeler saniyede 10 kez kayarken gözünle *"Şu an en büyük alış duvarı hangi fiyatta bekliyor, en büyük satış duvarı nerede?"* diye aramak zorunda kalmazsın. Sistem tüm tahtayı tarayıp en büyük destek ve direnç duvarını en altta senin için sabitler.
->
-> **🚀 Bunu Yaparsak Ne İşe Yarayacak? (Sana Ne Kazandıracak?)**
-> - **Hedef ve Stop Noktası Belirleme:** Fiyatın nereye çarpıp dönebileceğini (`🛡️ Destek`) veya nereyi kırarsa sert yükseleceğini (`⚔️ Direnç`) tek satırda görürsün.
->
-> **⏭️ Sonrasında Ne Yapmalıyız?**
-> Son adım olan **Faz 14**'te, akan ekranı dondurma (`[Space]`), uygulama içi Türkçe yardım penceresi (`[?]`) ve tüm yeni özelliklerin simülasyon testlerini tamamlamalıyız.
+> **💡 Bu Faz Ne İşe Yarar? (Kuant ve Trader Katkısı)**
+> Pasif emir defteri (OBI) ile agresif emir akışı (CVD) arasındaki uyuşmazlıkları (Divergence) anında yakalamayı sağlar. Örneğin pasif satış duvarı varken arkada dev alıcıların piyasayı süpürdüğünü kanıtlar.
 
 ---
 
-## ⏸️ Faz 14: Ekran Dondurma (`[Space]`), Türkçe Yardım Penceresi (`[?]`) ve v0.3.0 Simülasyon Testleri
-- [ ] **14.1. `[Space]` ile Ekranı Dondurma / Devam Ettirme (Pause / Freeze Mode):**
-  - Kullanıcı **`[Space]` (Boşluk)** tuşuna bastığında ekranın o anki görüntüsünü dondurma (`⏸️ EKRAN DONDURULDU — Devam için [Space]`), böylece hızla akan kademeleri veya yakalanan bir anomalinin rakamlarını rahatça okuyabilme.
-  - Tekrar `[Space]` tuşuna basıldığında canlı akışa kaldığı yerden devam etme.
-- [ ] **14.2. `[?]` / `[h]` Uygulama İçi Türkçe Rehber ve Kısayol Penceresi (`ui.rs`):**
-  - Kullanıcı **`[?]`** veya **`[h]`** tuşuna bastığında ekranın ortasında açılan şık bir bilgi penceresi:
-    - Tüm klavye kısayollarının listesi (`[/]`, `[e]`, `[a]`, `[f]`, `[d]`, `[w]`, `[r]`, `[Space]`, `[q]`),
-    - Ekrandaki terimlerin (`OBI`, `CVD`, `Spoofing`, `Iceberg`, `Market Sweep`, `Destek/Direnç Kalesi`) ne anlama geldiğinin 1'er cümlelik net Türkçe açıklaması.
-- [ ] **14.3. v0.3.0 Birim ve Simülasyon Testleri:**
-  - Otomatik USD kalibrasyonu, CVD hesaplaması, Market Sweep tespiti, Destek/Direnç duvar analizi ve Yardım/Pause modlarının `cargo test` ile uçtan uca doğrulanması.
+## 🏰 Faz 13: Likidite Kaleleri Analizörü (En Güçlü Destek & Direnç Duvarları)
+- [ ] **13.1. En Yüksek Hacimli Seviye Tespiti (`orderbook.rs`):**
+  - Tüm emir defterini tarayarak en büyük likidite yoğunlaşmasına sahip **En Güçlü Alış Duvarı (Destek Kalesi)** ve **En Güçlü Satış Duvarını (Direnç Kalesi)** tespit etme.
+  - Mevcut fiyata olan yüzdesel uzaklığı ($\pm\%\Delta$) ve toplam Dolar büyüklüğünü anlık hesaplama.
+- [ ] **13.2. Sol Panel Alt Özeti (`ui.rs`):**
+  - Sol panelin altında tek satırda temiz gösterim:
+    `🛡️ Destek: 67,420.00 ($2.4M | -%0.35) │ ⚔️ Direnç: 68,150.00 ($3.1M | +%0.72)`.
 
-> **💡 Bu Faz Ne İşe Yarar?**
-> Sistemi kullanırken hiçbir kısayolu veya terimi ezberlemek zorunda kalmazsın. **`[?]`** tuşuna bastığında her şeyin Türkçe açıklaması karşısına çıkar; **`[Space]`** tuşuna bastığında ise milisaniyelik akan ekranı dondurup sakin kafayla inceleme yapabilirsin.
+> **💡 Bu Faz Ne İşe Yarar? (Kuant ve Trader Katkısı)**
+> Trader'ların saniyeler içinde karar verirken fiyatın nerede takılabileceğini veya nerede büyük kurumsal likidite beklediğini tek bakışta görmesini sağlar.
+
+---
+
+## ⏱️ Faz 14: Gecikmeye Duyarlı Telemetri ve Operasyonel Titizlik Paneli (`[l]` Kısayolu)
+- [ ] **14.1. Uçtan Uca Gecikme Takipçisi (Event-to-Action Latency Tracker — `network.rs` & `ui.rs`):**
+  - Borsanın WebSocket paketindeki zaman damgası (`exchange_ts`) ile sistemimizin paketi işleyip ekrana yansıttığı zaman (`local_ts`) arasındaki mikrosaniyelik gecikmeyi ($\Delta t$) anlık hesaplama.
+  - Ortalama ve P99 gecikme metrikleri (`Avg: 18ms │ P99: 42ms`).
+- [ ] **14.2. Operasyonel Titizlik ve Sistem Sağlık Göstergesi (Health & Buffer Monitor):**
+  - Asenkron `mpsc` kanallarının doluluk oranını (buffer utilization) izleyerek sıfır veri kaybını garanti altına alma.
+  - Üst barda minimalist gecikme rozeti: `⏱️ Gecikme: 24ms │ Sağlık: %100`.
+  - **`[l]`** tuşu ile detaylı teknik telemetri penceresini açıp kapama (WebSocket paket hızı/sn, bellek kullanımı, düşen paket sayısı).
+
+> **💡 Bu Faz Ne İşe Yarar? (Mühendislik ve Operasyonel Güven)**
+> "Gecikmeye duyarlı iş yükleri" ve "Operasyonel titizlik" gereksinimlerini doğrudan karşılar. Sistemin piyasayı ne kadar taze takip ettiğini şeffafça kanıtlar ve ekibin ticaret altyapısına olan güvenini pekiştirir.
+
+---
+
+## ⏸️ Faz 15: Operasyonel Kontrol (`[Space]` Dondurma), Türkçe Kuant Rehberi (`[?]`) ve v0.3.0 Simülasyonları
+- [ ] **15.1. `[Space]` ile Canlı Ekranı Dondurma / Devam Ettirme (Freeze Mode):**
+  - Kritik bir piyasa anında trader'ın veya analistin tahtadaki sayıları inceleyebilmesi için tek tuşla dondurma (`⏸️ AKIŞ DONDURULDU — Devam için [Space]`).
+- [ ] **15.2. `[?]` / `[h]` İnteraktif Türkçe Kuant ve Kullanım Rehberi (`ui.rs`):**
+  - Tüm kısayolların listesi ve ekrandaki metriklerin (`OBI`, `CVD`, `Market Sweep`, `Spoofing`, `Iceberg`, `Latency`, `Destek/Direnç`) profesyonel Türkçe açıklamaları.
+- [ ] **15.3. v0.3.0 Misyon-Kritik Simülasyon ve Regresyon Testleri:**
+  - Dinamik USD eşikleme, CVD hesaplama, Market Sweep tespiti, gecikme hesaplayıcı ve dondurma durumlarının `cargo test` ile doğrulanması.
 
 ---
 
 # 📊 Hangi Faz Bize Ne Kazandıracak? (v0.3.0 Karşılaştırma Tablosu)
 
-| Faz / Özellik | Şu Anki Durum (v0.2.0) | Yapıldığında Ne Olacak? (v0.3.0) | Sana Sağlayacağı En Büyük Fayda |
+| Faz / Özellik | Şu Anki Durum (v0.2.0) | Yapıldığında Ne Olacak? (v0.3.0) | Kuant, Trader ve Mühendise Katkısı |
 | :--- | :--- | :--- | :--- |
-| **Faz 11: Otomatik Balina Eşiği (`[a]`)** | Sabit adet eşiği (`50.0`) var; altcoinlerde elle ayarlamak gerekiyor. | Coinin fiyatına ve tahta derinliğine göre **otomatik USD balina kalibrasyonu** (`[a]`). | `BTC`'den `PEPE` veya `SOL`'a geçtiğinde ayar yapmadan gerçek balina duvarlarını yakalarsın. |
-| **Faz 12: Canlı CVD & Market Sweep (`[d]`)** | Sadece bekleyen limit emirler (`OBI`) görülüyor. | Gerçekleşen piyasa alım/satım farkı (**CVD**) ve **`💥 Agresif Baskın`** alarmları eklenir. | Sahte duvarların arkasında gerçekten mal mı toplanıyor yoksa satış mı yeniyor anında görürsün. |
-| **Faz 13: Destek / Direnç Kaleleri** | Sadece fiyata en yakın 12 kademe listeleniyor. | Tahtadaki **En Güçlü Alış (Destek)** ve **En Güçlü Satış (Direnç)** duvarları en altta özetlenir. | Fiyatın hangi seviyeden dönebileceğini veya nerede dev duvar olduğunu tek bakışta okursun. |
-| **Faz 14: `[Space]` Dondurma & `[?]` Rehber** | Ekran sürekli akıyor, kısayollar alt barda kısa yazıyor. | **`[Space]`** ile ekranı dondurma ve **`[?]`** ile tüm terimleri anlatan Türkçe Yardım Penceresi. | Hiçbir kafa karışıklığı yaşamadan tüm özellikleri ve terimleri uygulama içinde görürsün. |
+| **Faz 11: Dinamik Eşik (`[a]`)** | Sabit 50 adet eşiği var. | Otomatik Dolar ($) ve derinlik bazlı balina eşiği. | Altcoinlerde sıfır yanlış alarm, anında doğru filtreleme. |
+| **Faz 12: CVD & Market Sweep (`[d]`)** | Sadece pasif tahta (OBI) var. | Canlı Kümülatif Hacim Deltası ve Agresif Market Baskını. | Sahte duvarların arkasında piyasayı kimin süpürdüğünü kanıtlar. |
+| **Faz 13: Likidite Kaleleri** | Sadece fiyata en yakın 12 kademe var. | En büyük Alış (Destek) ve Satış (Direnç) kalesi tek satırda. | Fiyatın dönebileceği kurumsal duvarları tek bakışta sunar. |
+| **Faz 14: Gecikme Telemetrisi (`[l]`)** | Gecikme bilinmiyor. | Uçtan uca mikrosaniyelik gecikme ve sistem sağlık izleme. | Düşük gecikme ve operasyonel titizlik garantisi. |
+| **Faz 15: Kontrol & Kuant Rehberi** | Ekran sürekli akar, kısayollar alt barda. | `[Space]` dondurma + `[?]` Türkçe rehber + Simülasyon testleri. | Operasyonel güven, kolay denetim ve hatasız ticaret kararları. |
 
 ---
 
@@ -259,20 +232,16 @@ Aşağıdaki 4 yeni faz (**Faz 11 – Faz 14**), mevcut çalışan sistemi **hi�
 
 | PR Sırası | Branch Adı | Kapsadığı Dosyalar | Durum |
 | :--- | :--- | :--- | :---: |
-| **PR #1** | `docs/todo-roadmap` | `README.md`, `todo.md` | ✅ Merge Edildi |
-| **PR #2** | `feat/phase1-core-setup` | `Cargo.toml`, `src/main.rs`, `src/config.rs` | ✅ Merge Edildi |
-| **PR #3** | `feat/phase2-network-ws` | `src/network.rs`, `todo.md` | ✅ Merge Edildi |
-| **PR #4** | `feat/phase3-orderbook-obi` | `src/orderbook.rs`, `todo.md` | ✅ Merge Edildi |
-| **PR #5** | `feat/phase4-ids-detector` | `src/detector.rs`, `todo.md` | ✅ Merge Edildi |
-| **PR #6** | `feat/phase5-ratatui-tui` | `src/ui.rs`, `src/main.rs`, `todo.md` | ✅ Merge Edildi |
-| **PR #7** | `feat/phase7-symbol-search` | `src/config.rs`, `src/ui.rs`, `todo.md` (30+ Parite & `[/]` Canlı Sembol Arama) | ✅ Merge Edildi |
-| **PR #8** | `feat/phase8-multi-exchange` | `src/config.rs`, `src/network.rs`, `src/ui.rs`, `src/main.rs`, `todo.md` (Bybit, OKX, Coinbase & `[e]` Geçişi) | ✅ Merge Edildi |
-| **PR #9** | `feat/phase9-recorder-replay` | `src/recorder.rs`, `src/ui.rs`, `src/main.rs`, `.gitignore`, `todo.md` (CSV/JSONL Kayıt, İstatistik & Replay) | ✅ Merge Edildi |
-| **PR #10** | `feat/phase10-simulation-tests` | `src/network.rs`, `src/recorder.rs`, `src/ui.rs`, `README.md`, `todo.md` (Simülasyon Testleri & v0.2.0 Dokümantasyon) | ✅ Merge Edildi |
-| **PR #11** | `feat/phase11-auto-whale-threshold` | `src/config.rs`, `src/orderbook.rs`, `src/ui.rs`, `todo.md` (`[a]` Otomatik USD/Derinlik Balina Kalibrasyonu) | ⏳ Bekliyor |
-| **PR #12** | `feat/phase12-cvd-market-sweep` | `src/orderbook.rs`, `src/detector.rs`, `src/ui.rs`, `todo.md` (Canlı CVD, Alıcı/Satıcı Oranı & `💥 Market Sweep`) | ⏳ Bekliyor |
-| **PR #13** | `feat/phase13-liquidity-walls` | `src/orderbook.rs`, `src/ui.rs`, `todo.md` (`🛡️ Destek` & `⚔️ Direnç` En Güçlü Balina Kaleleri Özeti) | ⏳ Bekliyor |
-| **PR #14** | `feat/phase14-pause-help-tests` | `src/ui.rs`, `README.md`, `todo.md` (`[Space]` Ekran Dondurma, `[?]` Türkçe Rehber & v0.3.0 Testleri) | ⏳ Bekliyor |
+| **PR #1 – #6** | `v0.1.0 Core` | Çekirdek Sistem (L2, OBI, IDS, Ratatui TUI) | ✅ Merge Edildi |
+| **PR #7** | `feat/phase7-symbol-search` | 30+ Parite & `[/]` Canlı Arama | ✅ Merge Edildi |
+| **PR #8** | `feat/phase8-multi-exchange` | Bybit, OKX, Coinbase & `[e]` Geçişi | ✅ Merge Edildi |
+| **PR #9** | `feat/phase9-recorder-replay` | CSV/JSONL Kayıt, İstatistik & Replay | ✅ Merge Edildi |
+| **PR #10** | `feat/phase10-simulation-tests` | Simülasyon Testleri & v0.2.0 Dokümantasyon | ✅ Merge Edildi |
+| **PR #11** | `feat/phase11-auto-whale-threshold` | `src/config.rs`, `src/orderbook.rs`, `src/ui.rs`, `todo.md` (`[a]` Kuant Eşik Kalibrasyonu) | ⏳ Bekliyor |
+| **PR #12** | `feat/phase12-cvd-market-sweep` | `src/orderbook.rs`, `src/detector.rs`, `src/ui.rs`, `todo.md` (CVD & `💥 Market Sweep`) | ⏳ Bekliyor |
+| **PR #13** | `feat/phase13-liquidity-walls` | `src/orderbook.rs`, `src/ui.rs`, `todo.md` (`🛡️ Destek` & `⚔️ Direnç` Kaleleri) | ⏳ Bekliyor |
+| **PR #14** | `feat/phase14-latency-telemetry` | `src/network.rs`, `src/ui.rs`, `todo.md` (`[l]` Gecikme Takibi & Operasyonel Titizlik) | ⏳ Bekliyor |
+| **PR #15** | `feat/phase15-operational-control-tests` | `src/ui.rs`, `README.md`, `todo.md` (`[Space]` Dondurma, `[?]` Rehber & Testler) | ⏳ Bekliyor |
 
 > **🛡️ Altın Kural (Sıfır Çakışma):**
 > Yeni bir faza geçmeden önce her zaman `git checkout main && git pull origin main` çalıştırılır ve yeni branch güncel `main` üzerinden (`git checkout -b <yeni-branch>`) açılır.
