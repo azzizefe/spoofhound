@@ -291,9 +291,11 @@ def call_gemini_generate(api_key: str, prompt: str) -> Tuple[Dict[str, Any], str
                 text = "".join(p.get("text", "") for p in parts).strip()
                 if not text:
                     continue
-                if text.startswith("```"):
-                    text = re.sub(r"^```(?:json)?\s*", "", text)
-                    text = re.sub(r"\s*```$", "", text)
+                start_idx = text.find("{")
+                end_idx = text.rfind("}")
+                if start_idx == -1 or end_idx == -1 or end_idx < start_idx:
+                    continue
+                text = text[start_idx : end_idx + 1]
                 parsed = json.loads(text)
                 print(f"[INFO] CodeRabbit incelemesi başarıyla üretildi (Model: {model_name})")
                 return parsed, model_name
