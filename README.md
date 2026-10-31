@@ -52,14 +52,23 @@ Bireysel yatırımcılar mum grafiklerine bakar; piyasa yapıcılar ve balinalar
 
 ## 🌐 %100 Canlı Borsa Verisi (Sıfır API Anahtarı)
 
-SpoofHound çalışma zamanında herhangi bir sahte (mock) veri kullanmaz. Herhangi bir üyelik, hesap veya API anahtarı gerektirmeden doğrudan **Binance Spot** açık veri akışlarına bağlanır:
+**Canlı veriyi doğrudan Binance Spot Piyasası'nın halka açık (API anahtarı veya üyelik gerektirmeyen) resmi sunucularından çekiyor.** Uygulama çalışma zamanında herhangi bir sahte (mock) veri kullanmaz:
 
-1. **Başlangıç L2 Derinlik Fotoğrafı (REST Snapshot):**
-   - `https://api.binance.com/api/v3/depth?symbol=BTCUSDT&limit=1000` (ve yedek `data-api.binance.vision`) üzerinden o an tahtada bekleyen gerçek 1.000 alış (`Bids`) ve satış (`Asks`) kademesini çeker.
-2. **Gerçek Zamanlı Birleşik WebSocket Akışı (`100ms`):**
-   - `wss://stream.binance.com:9443/stream?streams=<symbol>@depth@100ms/<symbol>@aggTrade` üzerinden iki canlı akışı aynı anda dinler:
-     - **`<symbol>@depth@100ms`:** Her 100 milisaniyede bir emir defterine eklenen, güncellenen veya iptal edilen (`0.0` miktarlı) kademeleri `lastUpdateId` sıra numarası doğrulamasıyla yerel `BTreeMap` defterine işler.
-     - **`<symbol>@aggTrade`:** O an borsada gerçekleşen gerçek alım/satım işlemlerini milisaniye hassasiyetiyle yakalar. Böylece büyük bir duvarın **gerçekten satılıp satılmadığını** yoksa **balina tarafından sahte olarak iptal mi edildiğini** kesin olarak ayırt eder.
+### 1. Canlı WebSocket Akışı (100ms Emir Değişimleri + Anlık İşlemler)
+`src/network.rs` üzerinden doğrudan şu birleşik akış uç noktalarına bağlanır:
+- **Birincil Sunucu:** `wss://stream.binance.com:9443/stream?streams=btcusdt@depth@100ms/btcusdt@aggTrade`
+- **Yedek Sunucu (Otomatik Failover):** `wss://data-stream.binance.vision/stream?streams=btcusdt@depth@100ms/btcusdt@aggTrade`
+
+Bu tek bağlantı üzerinden aynı anda 2 farklı canlı veri paketi akar:
+1. **`<symbol>@depth@100ms`:** Her **100 milisaniyede bir** tahtaya yeni konulan, güncellenen veya silinen (`0.0` miktarlı) alış/satış emirlerini (L2 Delta) `lastUpdateId` sıra numarası doğrulamasıyla yerel `BTreeMap` defterine işler.
+2. **`<symbol>@aggTrade`:** O salisede gerçekleşen gerçek alım/satım işlemlerini getirir. Böylece büyük bir duvarın **gerçekten satılıp satılmadığını** yoksa **balina tarafından sahte olarak iptal mi edildiğini** (veya **Iceberg** gizli emri olup olmadığını) kesin olarak ayırt eder.
+
+### 2. Başlangıç Tam Emir Defteri Fotoğrafı (REST API Snapshot)
+WebSocket yalnızca *değişen* kademeleri gönderdiği için, uygulama ilk açıldığında veya `[s]` tuşuyla parite değiştirildiğinde önce tahtanın tam fotoğrafını (1.000 alış ve satış kademesi) şu resmi adreslerden çeker:
+- **Birincil REST Adresi:** `https://api.binance.com/api/v3/depth?symbol=BTCUSDT&limit=1000`
+- **Yedek REST Adresi:** `https://data-api.binance.vision/api/v3/depth?symbol=BTCUSDT&limit=1000`
+
+Kısacası ekranda gördüğünüz tüm fiyatlar, BTC miktarları ve emir hareketleri doğrudan **Binance'in küresel emir defteri motorundan (`binance.com` / `binance.vision`)** gerçek zamanlı olarak bilgisayarınıza akar.
 
 ---
 
