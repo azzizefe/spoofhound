@@ -196,7 +196,10 @@ impl PersistedAnomalyEntry {
 
     /// Tek bir CSV satırı üretir.
     pub fn to_csv_row(&self, headline: &str) -> String {
-        let safe_headline = headline.replace(',', ";").replace(['\r', '\n'], " ");
+        let safe_headline = headline
+            .replace(',', ";")
+            .replace(['\r', '\n'], " ")
+            .replace('"', "\"\"");
         format!(
             "{},{},{},{},{},{:.4},{:.4},{:.4},{:.2},{},{:.2},\"{}\"\n",
             self.timestamp,
@@ -418,3 +421,4 @@ mod tests {
         let _ = fs::remove_dir_all(&temp_dir);
     }
 }
+
