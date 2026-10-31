@@ -35,3 +35,4 @@ pub struct RestDepthSnapshot {
     pub bids: Vec<[String; 2]>,
     pub asks: Vec<[String; 2]>,
 }
+

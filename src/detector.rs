@@ -66,3 +66,4 @@ impl AnomalyDetector {
         self.logs.clear();
     }
 }
+
