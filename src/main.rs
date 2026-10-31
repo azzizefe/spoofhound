@@ -2,6 +2,7 @@ pub mod config;
 pub mod detector;
 pub mod network;
 pub mod orderbook;
+pub mod recorder;
 pub mod ui;
 
 use std::{io, time::Duration};
@@ -19,6 +20,7 @@ use crate::{
     config::{AppConfig, StreamTarget},
     detector::AnomalyDetector,
     network::MarketEvent,
+    recorder::DEFAULT_JSONL_LOG_PATH,
     ui::{current_epoch_ms, render_ui, AppState},
 };
 
@@ -55,6 +57,16 @@ async fn main() -> Result<()> {
 
     let config = AppConfig::default();
     let mut app = AppState::new(config);
+
+    // Komut satırından `--replay [dosya_yolu]` verildiyse başlangıçta geçmiş anomalileri yükle
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(pos) = args.iter().position(|a| a == "--replay") {
+        let replay_path = args
+            .get(pos + 1)
+            .map(String::as_str)
+            .unwrap_or(DEFAULT_JSONL_LOG_PATH);
+        app.load_replay_file(replay_path);
+    }
 
     // Borsa (`[e]`), parite değişimi (`[s]/[p]/[/]`) ve yeniden senkronizasyon için watch kanalı
     let (target_tx, target_rx) = watch::channel(app.config.stream_target());
@@ -115,7 +127,7 @@ fn run_app_loop(
         // 2. Güncel emir defteri ve IDS radar durumunu terminale çiz
         terminal.draw(|frame| render_ui(frame, app))?;
 
-        // 3. Klavye girdilerini (`[q]`, `[e]`, `[s]`, `[p]`, `[/]`, `[f]`, `[c]`) yokla
+        // 3. Klavye girdilerini (`[q]`, `[e]`, `[s]`, `[p]`, `[/]`, `[f]`, `[w]`, `[r]`, `[c]`) yokla
         if event::poll(UI_TICK_RATE)? {
             if let Event::Key(key) = event::read()? {
                 if app.handle_key_event(key).is_some() {

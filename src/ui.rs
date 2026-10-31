@@ -1,4 +1,7 @@
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::{
+    path::Path,
+    time::{SystemTime, UNIX_EPOCH},
+};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::{
@@ -14,6 +17,7 @@ use crate::{
     detector::{AnomalyDetector, AnomalyKind},
     network::MarketEvent,
     orderbook::{BookSide, MarketBias, OrderBook},
+    recorder::AnomalyRecorder,
 };
 
 /// Sol paneldeki hacim çubuğunun (`████░░░░░░`) karakter genişliği.
@@ -27,6 +31,7 @@ pub struct AppState {
     pub config: AppConfig,
     pub orderbook: OrderBook,
     pub detector: AnomalyDetector,
+    pub recorder: AnomalyRecorder,
     pub status_message: String,
     pub should_quit: bool,
     pub resync_requested: bool,
@@ -49,6 +54,7 @@ impl AppState {
             config,
             orderbook: OrderBook::new(),
             detector: AnomalyDetector::new(200),
+            recorder: AnomalyRecorder::new(),
             status_message: initial_status,
             should_quit: false,
             resync_requested: false,
@@ -74,13 +80,42 @@ impl AppState {
         self.config.filter_symbols(&self.search_query)
     }
 
-    /// Ağ katmanından (`network.rs`) gelen `MarketEvent` olaylarını emir defteri ve IDS dedektörüne işler.
+    /// Belirtilen JSONL Replay dosyasından geçmiş anomali kayıtlarını IDS radarına yükler.
+    pub fn load_replay_file(&mut self, path: impl AsRef<Path>) -> usize {
+        let path_ref = path.as_ref();
+        match AnomalyRecorder::load_replay_from_path(path_ref) {
+            Ok(records) => {
+                self.detector.clear_logs();
+                self.recorder.stats.reset();
+                let count = records.len();
+                for rec in records {
+                    self.recorder.stats.record_anomaly(&rec);
+                    self.detector.push_record(rec);
+                }
+                self.status_message = format!(
+                    "Replay yüklendi: {} geçmiş anomali ({})",
+                    count,
+                    path_ref.display()
+                );
+                count
+            }
+            Err(err) => {
+                self.status_message = format!("Replay yüklenemedi: {err}");
+                0
+            }
+        }
+    }
+
+    /// Ağ katmanından (`network.rs`) gelen `MarketEvent` olaylarını emir defteri, IDS dedektörü ve kaydediciye işler.
     pub fn handle_market_event(
         &mut self,
         event: MarketEvent,
         now_ms: u64,
         timestamp_label: &str,
     ) {
+        let ex_str = self.config.exchange.as_str();
+        let sym_str = self.config.symbol.clone();
+
         match event {
             MarketEvent::DepthSnapshot {
                 symbol,
@@ -88,7 +123,7 @@ impl AppState {
                 bids,
                 asks,
             } => {
-                if !symbol.eq_ignore_ascii_case(&self.config.symbol) {
+                if !symbol.eq_ignore_ascii_case(&sym_str) {
                     return;
                 }
                 self.orderbook.apply_snapshot(last_update_id, &bids, &asks);
@@ -97,10 +132,7 @@ impl AppState {
                     self.config.threshold_usd,
                     now_ms,
                 );
-                self.status_message = format!(
-                    "[{}] Canlı L2 akışı aktif ({symbol})",
-                    self.config.exchange.as_str()
-                );
+                self.status_message = format!("[{ex_str}] Canlı L2 akışı aktif ({symbol})");
             }
             MarketEvent::DepthDelta {
                 symbol,
@@ -109,7 +141,7 @@ impl AppState {
                 bids,
                 asks,
             } => {
-                if !symbol.eq_ignore_ascii_case(&self.config.symbol) {
+                if !symbol.eq_ignore_ascii_case(&sym_str) {
                     return;
                 }
                 match self
@@ -118,16 +150,24 @@ impl AppState {
                 {
                     Ok(changes) => {
                         if !changes.is_empty() {
-                            self.detector.on_depth_changes(
+                            let spoof_alerts = self.detector.on_depth_changes(
                                 &changes,
                                 self.config.threshold_usd,
                                 now_ms,
                                 timestamp_label,
                             );
+                            for alert in &spoof_alerts {
+                                let _ = self.recorder.record(ex_str, &sym_str, alert);
+                            }
+
                             let current_obi =
                                 self.orderbook.calculate_obi(self.config.obi_depth);
-                            self.detector
-                                .on_obi_update(current_obi, now_ms, timestamp_label);
+                            if let Some(obi_alert) = self
+                                .detector
+                                .on_obi_update(current_obi, now_ms, timestamp_label)
+                            {
+                                let _ = self.recorder.record(ex_str, &sym_str, &obi_alert);
+                            }
                         }
                     }
                     Err(err) => {
@@ -143,7 +183,7 @@ impl AppState {
                 is_buyer_maker,
                 timestamp_ms,
             } => {
-                if !symbol.eq_ignore_ascii_case(&self.config.symbol) {
+                if !symbol.eq_ignore_ascii_case(&sym_str) {
                     return;
                 }
                 let resting_side = if is_buyer_maker {
@@ -157,7 +197,7 @@ impl AppState {
                 } else {
                     now_ms
                 };
-                self.detector.on_trade(
+                if let Some(iceberg_alert) = self.detector.on_trade(
                     price,
                     quantity,
                     is_buyer_maker,
@@ -165,7 +205,9 @@ impl AppState {
                     self.config.threshold_usd,
                     effective_ms,
                     timestamp_label,
-                );
+                ) {
+                    let _ = self.recorder.record(ex_str, &sym_str, &iceberg_alert);
+                }
             }
             MarketEvent::Status(status) => {
                 self.status_message = status;
@@ -173,7 +215,7 @@ impl AppState {
         }
     }
 
-    /// Klavye kısayollarını (`[q]`, `[e]`, `[s]`, `[p]`, `[/]`, `[f]`, `[c]`) ve sembol arama penceresini işler.
+    /// Klavye kısayollarını (`[q]`, `[e]`, `[s]`, `[p]`, `[/]`, `[f]`, `[w]`, `[r]`, `[c]`) işler.
     ///
     /// Eğer yeni bir işlem çiftine veya borsaya geçildiyse `Some(aktif_sembol)` döndürür.
     pub fn handle_key_event(&mut self, key: KeyEvent) -> Option<String> {
@@ -236,9 +278,28 @@ impl AppState {
                 );
                 None
             }
+            KeyCode::Char('w') | KeyCode::Char('W') => {
+                let active = self.recorder.toggle();
+                if active {
+                    self.status_message = format!(
+                        "Disk kaydı AKTİF ({} & {})",
+                        self.recorder.csv_path.display(),
+                        self.recorder.jsonl_path.display()
+                    );
+                } else {
+                    self.status_message = "Disk kaydı DURAKLATILDI.".to_string();
+                }
+                None
+            }
+            KeyCode::Char('r') | KeyCode::Char('R') => {
+                let path = self.recorder.jsonl_path.clone();
+                self.load_replay_file(path);
+                None
+            }
             KeyCode::Char('c') | KeyCode::Char('C') => {
                 self.detector.clear_logs();
-                self.status_message = "IDS anomali kayıtları temizlendi.".to_string();
+                self.recorder.stats.reset();
+                self.status_message = "IDS anomali kayıtları ve oturum sayaçları temizlendi.".to_string();
                 None
             }
             _ => None,
@@ -423,18 +484,22 @@ pub fn render_ui(frame: &mut Frame, app: &AppState) {
     let footer_title = Line::from(vec![
         Span::raw("─ "),
         Span::styled("[q]", Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
-        Span::raw(" Çıkış ── "),
+        Span::raw(" Çıkış ─ "),
         Span::styled("[e]", Style::default().fg(Color::LightYellow).add_modifier(Modifier::BOLD)),
-        Span::raw(" Borsa ── "),
+        Span::raw(" Borsa ─ "),
         Span::styled("[s/p]", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
-        Span::raw(" Çift ── "),
+        Span::raw(" Çift ─ "),
         Span::styled("[/]", Style::default().fg(Color::LightCyan).add_modifier(Modifier::BOLD)),
-        Span::raw(" Sembol Ara ── "),
+        Span::raw(" Sembol Ara ─ "),
         Span::styled("[f]", Style::default().fg(Color::Magenta).add_modifier(Modifier::BOLD)),
         Span::raw(format!(
-            " Filtre Eşiği ({}) ── ",
+            " Filtre Eşiği ({}) ─ ",
             app.config.formatted_threshold()
         )),
+        Span::styled("[w]", Style::default().fg(Color::LightRed).add_modifier(Modifier::BOLD)),
+        Span::raw(" Kayıt ─ "),
+        Span::styled("[r]", Style::default().fg(Color::Blue).add_modifier(Modifier::BOLD)),
+        Span::raw(" Replay ─ "),
         Span::styled("[c]", Style::default().fg(Color::Green).add_modifier(Modifier::BOLD)),
         Span::raw(" Temizle ─"),
     ]);
@@ -594,6 +659,13 @@ fn render_ids_radar_panel(frame: &mut Frame, area: Rect, app: &AppState) {
             .add_modifier(Modifier::BOLD),
     )));
     lines.push(Line::from(Span::styled(
+        format!(
+            " {}",
+            app.recorder.stats.summary_line(app.recorder.enabled)
+        ),
+        Style::default().fg(Color::Yellow),
+    )));
+    lines.push(Line::from(Span::styled(
         " ──────────────────────────────────────────",
         Style::default().fg(Color::DarkGray),
     )));
@@ -611,7 +683,7 @@ fn render_ids_radar_panel(frame: &mut Frame, area: Rect, app: &AppState) {
             Style::default().fg(Color::DarkGray),
         )));
     } else {
-        let max_entries = ((area.height.saturating_sub(2)) / 4).max(1) as usize;
+        let max_entries = ((area.height.saturating_sub(3)) / 4).max(1) as usize;
         for record in app.detector.logs.iter().take(max_entries) {
             let headline_color = match record.kind {
                 AnomalyKind::Spoof { .. } => Color::LightRed,
@@ -809,6 +881,12 @@ mod tests {
         app.handle_key_event(press_e);
         assert_eq!(app.config.exchange.as_str(), "BINANCE");
 
+        // [w] tuşuyla disk kaydını aç/kapat
+        let initial_rec = app.recorder.enabled;
+        let press_w = KeyEvent::new(KeyCode::Char('w'), KeyModifiers::NONE);
+        app.handle_key_event(press_w);
+        assert_eq!(app.recorder.enabled, !initial_rec);
+
         // [f] tuşuyla balina filtre eşiği değişimi ($500k -> $1M)
         let press_f = KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE);
         app.handle_key_event(press_f);
@@ -903,9 +981,10 @@ mod tests {
             "01:02:11.402",
         );
         assert!(!app.detector.logs.is_empty());
+        assert_eq!(app.recorder.stats.spoof_count, 1);
 
         // 4. Ratatui TestBackend üzerinde TUI ekranını çiz ve içeriği doğrula
-        let backend = TestBackend::new(115, 20);
+        let backend = TestBackend::new(130, 22);
         let mut terminal = Terminal::new(backend).expect("Test terminal oluşturulmalı");
         terminal
             .draw(|frame| render_ui(frame, &app))
@@ -959,6 +1038,7 @@ mod tests {
         );
 
         assert_eq!(app.detector.logs.len(), 1);
+        assert_eq!(app.recorder.stats.iceberg_count, 1);
         assert_eq!(
             app.detector.logs[0].kind.headline(),
             "🧊 ICEBERG TESPİT EDİLDİ (BID)"

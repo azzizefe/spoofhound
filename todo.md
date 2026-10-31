@@ -64,7 +64,7 @@ Aşağıdaki 4 yeni faz, **SpoofHound**'u sadece 4 parite izleyen tek borsalı b
 
 ## 🔍 Faz 7: Genişletilmiş Parite Havuzu (30+ Popüler Coin) ve `[/]` Canlı Sembol Arama Kutusu
 - [x] **7.1. Genişletilmiş Popüler Parite Havuzu (`config.rs`):**
-  - Mevcut 4 sembol yerine en yüksek hacimli **30+ ana kripto pariteyi** (`BTCUSDT`, `ETHUSDT`, `SOLUSDT`, `BNBUSDT`, `XRPUSDT`, `DOGEUSDT`, `ADAUSDT`, `AVAXUSDT`, `LINKUSDT`, `SUIUSDT`, `PEPEUSDT`, `TONUSDT`, `DOTUSDT`, `NEARUSDT`, `APTUSDT`, `ARBUSDT`, `OPUSDT`, `INJUSDT`, `FETUSDT`, `RENDERUSDT`, `WIFUSDT`, `BONKUSDT`, `SHIBUSDT`, `TRXUSDT`, `LTCUSDT`, `BCHUSDT`, `UNIUSDT`, `AAVEUSDT`, `TIAUSDT`, `SEIUSDT`) hızlı geçiş listesine ekleme.
+  - Mevcut 4 sembol yerine en yüksek hacimli **30+ ana kripto pariteyi** (`BTCUSDT`, `ETHUSDT`, `SOLUSDT`, `BNBUSDT`, `XRPUSDT`, `DOGEUSDT`, `ADAUSDT`, `AVAXUSDT`, `LINKUSDT`, `SUIUSDT`, `PEPEUSDT`, `TONUSDT`, `DOTUSDT`, `NEARUSDT`, `APTUSDT`, `ARBUSDT`, `OPUSDT`, `INJUSDT`, `FETUSDT`, `RENDERUSDT`, `WIFUSDT`, `BONKUSDT`, `SHIBUSDT`, `TRXUSDT`, `LTCUSDT`, `BCHUSDT`, `UNIUSDT`, `AAVEUSDT`, `TIAUSDT`, `SEIUSDT`, `ATOMUSDT`, `FILUSDT`) hızlı geçiş listesine ekleme.
   - `[s]` (sonraki parite) kısayoluna ek olarak **`[S]` / `[p]` (önceki parite)** desteğini ekleme.
 - [x] **7.2. `[/]` Klavyeden Serbest Sembol Arama ve Otomatik Tamamlama Penceresi (`ui.rs`):**
   - Kullanıcı **`[/]`** tuşuna bastığında ekranın ortasında şık bir **Sembol Arama & Seçim Penceresi (Modal Popup)** açılması.
@@ -113,14 +113,14 @@ Aşağıdaki 4 yeni faz, **SpoofHound**'u sadece 4 parite izleyen tek borsalı b
 ---
 
 ## 💾 Faz 9: Kalıcı Veri Kaydı (CSV / JSONL) ve Geri Sarma (Replay & İstatistik Modu)
-- [ ] **9.1. Gerçek Zamanlı Anomali Kaydedici (`recorder.rs`):**
+- [x] **9.1. Gerçek Zamanlı Anomali Kaydedici (`recorder.rs`):**
   - Yakalanan her `👻 SPOOF`, `🧊 ICEBERG` ve `⚖️ OBI KAYMASI` olayını anında diske yazan modül:
-    - **CSV Çıktısı (`logs/anomalies.csv`):** Excel, Python veya Pandas ile doğrudan açılıp analiz edilebilen tablo formatı (`timestamp,exchange,symbol,anomaly_type,side,price,quantity,notional_usd,duration_ms,fill_rate_pct,details`).
+    - **CSV Çıktısı (`logs/anomalies.csv`):** Excel, Python veya Pandas ile doğrudan açılıp analiz edilebilen tablo formatı (`timestamp,exchange,symbol,anomaly_type,side,price,primary_qty,secondary_qty,notional_usd,duration_ms,fill_rate_pct,headline`).
     - **JSONL Çıktısı (`logs/anomalies.jsonl`):** Geri sarma (Replay) motorunun milisaniyesi milisaniyesine tekrar oynatabilmesi için yapılandırılmış olay kaydı.
-  - **`[w]` Kısayolu:** Canlı kaydı açıp kapatma veya anlık raporu dışa aktarma (`[ Kayıt: AKTİF 🔴 ]`).
-- [ ] **9.2. Geri Sarma (Replay Mode) ve Canlı İstatistik Paneli (`[r]` Kısayolu & `--replay`):**
+  - **`[w]` Kısayolu:** Canlı kaydı açıp kapatma (`💾 Kayıt: AKTİF / KAPALI`).
+- [x] **9.2. Geri Sarma (Replay Mode) ve Canlı İstatistik Paneli (`[r]` Kısayolu & `--replay`):**
   - Kaydedilmiş geçmiş anomalileri `logs/anomalies.jsonl` dosyasından okuyup IDS radarında yeniden yükleme (`[r]` tuşu ile geçmiş kayıtları ekrana getirme veya komut satırından `cargo run -- --replay logs/anomalies.jsonl` ile başlatma).
-  - **Canlı Oturum İstatistik Özeti:** Sağ panelin altında veya üst bilgi çubuğunda o ana kadar yakalanan toplam **👻 Spoof Sayısı**, **🧊 Iceberg Sayısı**, **⚖️ OBI Kayması Sayısı** ve **Toplam Yakalanan Sahte Duvar Hacmi (`$M`)** sayaçlarını gösterme.
+  - **Canlı Oturum İstatistik Özeti:** Sağ panelin üstünde o ana kadar yakalanan toplam **👻 Spoof Sayısı ve Dolar Hacmi**, **🧊 Iceberg Sayısı** ve **⚖️ OBI Kayması Sayısı** sayaçlarını gösterme.
 
 > **💡 Bu Faz Ne İşe Yarar?**
 > Sen bilgisayar başında değilken veya başka bir işle uğraşırken **SpoofHound** arka planda saatlerce açık kalabilir. Bu faz sayesinde yakalanan hiçbir balina tuzağı uçup gitmez; hepsi saniyesi saniyesine diske (`logs/anomalies.csv` ve `logs/anomalies.jsonl`) kaydedilir.
@@ -128,7 +128,7 @@ Aşağıdaki 4 yeni faz, **SpoofHound**'u sadece 4 parite izleyen tek borsalı b
 > **🚀 Bunu Yaparsak Ne İşe Yarayacak? (Sana Ne Kazandıracak?)**
 > - **Kanıt ve Veri Analizi:** Gün sonunda `logs/anomalies.csv` dosyasını açıp *"Bugün BTCUSDT tahtasında hangi fiyat seviyesinde kaç milyon dolarlık sahte duvar çekilmiş, nerede gizli Iceberg alıcıları birikim yapmış?"* sorusunun tam listesini görebileceksin.
 > - **Geri Sarma (Replay):** Geçmişte kaydedilen olayları tek tuşla (`[r]`) veya `--replay` komutuyla tekrar ekrana yükleyip inceleyebileceksin.
-> - **Oturum İstatistikleri:** Ekranda anlık olarak *"Yakalanan: 12 Spoof ($48.5M) | 4 Iceberg | 7 OBI"* gibi kümülatif özet metrikleri görebileceksin.
+> - **Oturum İstatistikleri:** Ekranda anlık olarak *"👻 Spoof: 12 ($48.5M) │ 🧊 Iceberg: 4 │ ⚖️ OBI: 7"* gibi kümülatif özet metrikleri görebileceksin.
 >
 > **⏭️ Sonrasında Ne Yapmalıyız?**
 > Tüm bu yeni özellikleri **Faz 10** ile kapsamlı birim ve entegrasyon testlerinden geçirip dokümantasyonu tamamlamalıyız.
@@ -138,7 +138,7 @@ Aşağıdaki 4 yeni faz, **SpoofHound**'u sadece 4 parite izleyen tek borsalı b
 ## 🧪 Faz 10: Çoklu Borsa, Sembol Arama ve Replay Simülasyon Testleri
 - [x] **10.1. Çoklu Borsa Ayrıştırıcı (Parser) Testleri:**
   - Bybit, OKX ve Coinbase WebSocket JSON mesajlarının `MarketEvent` yapısına sıfır hatayla dönüştürüldüğünü doğrulayan `cargo test` senaryoları.
-- [ ] **10.2. Sembol Arama (`[/]`) ve Kayıt/Replay (`recorder.rs`) Testleri:**
+- [x] **10.2. Sembol Arama (`[/]`) ve Kayıt/Replay (`recorder.rs`) Testleri:**
   - `[/]` arama kutusunda harf yazma, filtreleme, otomatik `USDT` tamamlama ve `Enter`/`Esc` davranışlarının test edilmesi.
   - Geçici dosya üzerinde CSV ve JSONL yazma/okuma (Replay) döngüsünün uçtan uca test edilmesi.
 
@@ -153,8 +153,8 @@ Aşağıdaki 4 yeni faz, **SpoofHound**'u sadece 4 parite izleyen tek borsalı b
 | :--- | :--- | :--- | :--- |
 | **Faz 7: 30+ Coin & `[/]` Arama** ✅ | Sadece 4 sabit parite (`BTC`, `ETH`, `SOL`, `BNB`) var. | 30+ hazır popüler coin + **`[/]`** tuşuyla istediğin her coini yazarak canlı arama. | Manipülasyonun en yoğun olduğu altcoin tahtalarını (`PEPE`, `SUI`, `WIF`, `XRP`, `DOGE`) anında açıp balina avlayabilirsin. |
 | **Faz 8: Çoklu Borsa (`[e]`)** ✅ | Sadece **Binance** var. | **Binance + Bybit + OKX + Coinbase** arasında **`[e]`** tuşuyla canlı geçiş. | Balinaların hangi borsada sahte duvar koyup hangi borsada gerçek işlem yaptığını karşılaştırabilirsin. |
-| **Faz 9: CSV/JSONL Kayıt & Replay** | Uygulamayı kapatınca yakalanan alarmlar siliniyor. | Tüm anomaliler otomatik `logs/anomalies.csv` & `.jsonl` dosyasına kaydedilir ve **`[r]`** ile geri yüklenir. | Bilgisayar başında değilken bile saatlerce balina hareketlerini kaydedip gün sonunda hangi fiyatta ne döndüğünü inceleyebilirsin. |
-| **Faz 10: Simülasyon Testleri** | 20 birim testi mevcut. | 30+ kapsamlı çoklu borsa, arama ve Replay birim testi. | Sıfır çökme (panic-free) ve kurumsal kalitede güvenilirlik. |
+| **Faz 9: CSV/JSONL Kayıt & Replay** ✅ | Uygulamayı kapatınca yakalanan alarmlar siliniyor. | Tüm anomaliler otomatik `logs/anomalies.csv` & `.jsonl` dosyasına kaydedilir ve **`[r]`** ile geri yüklenir. | Bilgisayar başında değilken bile saatlerce balina hareketlerini kaydedip gün sonunda hangi fiyatta ne döndüğünü inceleyebilirsin. |
+| **Faz 10: Simülasyon Testleri** ✅ | 20 birim testi mevcut. | 27 kapsamlı çoklu borsa, arama ve Replay birim testi. | Sıfır çökme (panic-free) ve kurumsal kalitede güvenilirlik. |
 
 ---
 
@@ -169,8 +169,8 @@ Aşağıdaki 4 yeni faz, **SpoofHound**'u sadece 4 parite izleyen tek borsalı b
 | **PR #5** | `feat/phase4-ids-detector` | `src/detector.rs`, `todo.md` | ✅ Merge Edildi |
 | **PR #6** | `feat/phase5-ratatui-tui` | `src/ui.rs`, `src/main.rs`, `todo.md` | ✅ Merge Edildi |
 | **PR #7** | `feat/phase7-symbol-search` | `src/config.rs`, `src/ui.rs`, `todo.md` (30+ Parite & `[/]` Canlı Sembol Arama) | ✅ Merge Edildi |
-| **PR #8** | `feat/phase8-multi-exchange` | `src/config.rs`, `src/network.rs`, `src/ui.rs`, `src/main.rs`, `todo.md` (Bybit, OKX, Coinbase & `[e]` Geçişi) | 🚀 Açıldı |
-| **PR #9** | `feat/phase9-recorder-replay` | `src/recorder.rs`, `src/ui.rs`, `src/main.rs`, `todo.md` (CSV/JSONL Kayıt, İstatistik & Replay) | ⏳ Sıradaki |
+| **PR #8** | `feat/phase8-multi-exchange` | `src/config.rs`, `src/network.rs`, `src/ui.rs`, `src/main.rs`, `todo.md` (Bybit, OKX, Coinbase & `[e]` Geçişi) | ✅ Merge Edildi |
+| **PR #9** | `feat/phase9-recorder-replay` | `src/recorder.rs`, `src/ui.rs`, `src/main.rs`, `.gitignore`, `todo.md` (CSV/JSONL Kayıt, İstatistik & Replay) | 🚀 Açıldı |
 
 > **🛡️ Altın Kural (Sıfır Çakışma):**
 > Yeni bir faza geçmeden önce her zaman `git checkout main && git pull origin main` çalıştırılır ve yeni branch güncel `main` üzerinden (`git checkout -b <yeni-branch>`) açılır.
