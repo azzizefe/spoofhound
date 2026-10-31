@@ -374,18 +374,14 @@ impl OrderBook {
     fn prune_depth(&mut self) {
         while self.bids.len() > MAX_BOOK_DEPTH {
             // Bids için en düşük fiyatlı (en uzak) kademeyi sil
-            if let Some(&lowest_bid) = self.bids.keys().next() {
-                self.bids.remove(&lowest_bid);
-            } else {
+            if self.bids.pop_first().is_none() {
                 break;
             }
         }
 
         while self.asks.len() > MAX_BOOK_DEPTH {
             // Asks için en yüksek fiyatlı (en uzak) kademeyi sil
-            if let Some(&highest_ask) = self.asks.keys().next_back() {
-                self.asks.remove(&highest_ask);
-            } else {
+            if self.asks.pop_last().is_none() {
                 break;
             }
         }
