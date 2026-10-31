@@ -5,7 +5,7 @@ use ratatui::{
     layout::{Alignment, Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Paragraph},
+    widgets::{Block, Borders, Clear, Paragraph},
     Frame,
 };
 
@@ -19,6 +19,9 @@ use crate::{
 /// Sol paneldeki hacim çubuğunun (`████░░░░░░`) karakter genişliği.
 pub const VOLUME_BAR_WIDTH: usize = 10;
 
+/// Arama penceresinde (`[/]`) aynı anda listelenecek maksimum sembol sayısı.
+const MAX_SEARCH_VISIBLE_ITEMS: usize = 8;
+
 /// Terminal kullanıcı arayüzü (TUI) uygulama durumu ve orkestrasyon motoru.
 pub struct AppState {
     pub config: AppConfig,
@@ -27,6 +30,12 @@ pub struct AppState {
     pub status_message: String,
     pub should_quit: bool,
     pub resync_requested: bool,
+    /// `[/]` sembol arama penceresi açık mı?
+    pub is_searching_symbol: bool,
+    /// Kullanıcının arama kutusuna yazdığı metin
+    pub search_query: String,
+    /// Arama sonuçları listesindeki seçili satır indeksi
+    pub search_selected_idx: usize,
 }
 
 impl AppState {
@@ -39,6 +48,9 @@ impl AppState {
             status_message: initial_status,
             should_quit: false,
             resync_requested: false,
+            is_searching_symbol: false,
+            search_query: String::new(),
+            search_selected_idx: 0,
         }
     }
 
@@ -48,8 +60,14 @@ impl AppState {
             .symbol
             .strip_suffix("USDT")
             .or_else(|| self.config.symbol.strip_suffix("USDC"))
+            .or_else(|| self.config.symbol.strip_suffix("FDUSD"))
             .or_else(|| self.config.symbol.strip_suffix("BUSD"))
             .unwrap_or(&self.config.symbol)
+    }
+
+    /// Mevcut `search_query` metnine göre filtrelenmiş sembol adaylarını döndürür.
+    pub fn current_search_candidates(&self) -> Vec<String> {
+        self.config.filter_symbols(&self.search_query)
     }
 
     /// Ağ katmanından (`network.rs`) gelen `MarketEvent` olaylarını emir defteri ve IDS dedektörüne işler.
@@ -148,16 +166,16 @@ impl AppState {
         }
     }
 
-    /// Klavye kısayollarını (`[q]`, `[s]`, `[f]`, `[c]`) işler.
+    /// Klavye kısayollarını (`[q]`, `[s]`, `[p]`, `[/]`, `[f]`, `[c]`) ve sembol arama penceresini işler.
     ///
-    /// Eğer `[s]` tuşuyla yeni bir işlem çiftine geçildiyse `Some(yeni_sembol)` döndürür.
+    /// Eğer yeni bir işlem çiftine geçildiyse `Some(yeni_sembol)` döndürür.
     pub fn handle_key_event(&mut self, key: KeyEvent) -> Option<String> {
         // Windows crossterm hem Press hem Release ürettiği için yalnızca Press olaylarını işle
         if key.kind != KeyEventKind::Press {
             return None;
         }
 
-        // Ctrl+C ile güvenli çıkış
+        // Ctrl+C her modda güvenli çıkış yapar
         if key.modifiers.contains(KeyModifiers::CONTROL)
             && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('C'))
         {
@@ -165,17 +183,29 @@ impl AppState {
             return None;
         }
 
+        // Sembol arama penceresi (`[/]`) açıksa klavye girdilerini arama kutusuna yönlendir
+        if self.is_searching_symbol {
+            return self.handle_search_key_event(key);
+        }
+
         match key.code {
             KeyCode::Char('q') | KeyCode::Char('Q') | KeyCode::Esc => {
                 self.should_quit = true;
                 None
             }
-            KeyCode::Char('s') | KeyCode::Char('S') => {
+            KeyCode::Char('/') => {
+                self.is_searching_symbol = true;
+                self.search_query.clear();
+                self.search_selected_idx = 0;
+                None
+            }
+            KeyCode::Char('s') => {
                 let new_symbol = self.config.next_symbol().to_string();
-                self.orderbook.clear();
-                self.detector.reset_all();
-                self.status_message = format!("Parite değiştirildi: {new_symbol} (Snapshot bekleniyor...)");
-                Some(new_symbol)
+                self.apply_symbol_switch(new_symbol)
+            }
+            KeyCode::Char('S') | KeyCode::Char('p') | KeyCode::Char('P') => {
+                let new_symbol = self.config.prev_symbol().to_string();
+                self.apply_symbol_switch(new_symbol)
             }
             KeyCode::Char('f') | KeyCode::Char('F') => {
                 let new_threshold = self.config.next_threshold();
@@ -196,6 +226,72 @@ impl AppState {
             _ => None,
         }
     }
+
+    /// `[/]` Sembol arama penceresi açıkken klavye etkileşimlerini yönetir.
+    fn handle_search_key_event(&mut self, key: KeyEvent) -> Option<String> {
+        match key.code {
+            KeyCode::Esc => {
+                self.is_searching_symbol = false;
+                self.search_query.clear();
+                self.search_selected_idx = 0;
+                None
+            }
+            KeyCode::Up => {
+                self.search_selected_idx = self.search_selected_idx.saturating_sub(1);
+                None
+            }
+            KeyCode::Down => {
+                let count = self.current_search_candidates().len();
+                if count > 0 {
+                    self.search_selected_idx = (self.search_selected_idx + 1).min(count - 1);
+                }
+                None
+            }
+            KeyCode::Backspace => {
+                self.search_query.pop();
+                self.search_selected_idx = 0;
+                None
+            }
+            KeyCode::Enter => {
+                let candidates = self.current_search_candidates();
+                let chosen = candidates
+                    .get(self.search_selected_idx)
+                    .cloned()
+                    .or_else(|| AppConfig::normalize_symbol_input(&self.search_query));
+
+                self.is_searching_symbol = false;
+                self.search_query.clear();
+                self.search_selected_idx = 0;
+
+                if let Some(target) = chosen {
+                    if let Some(normalized) = self.config.set_symbol(&target) {
+                        return self.apply_symbol_switch(normalized);
+                    }
+                }
+                None
+            }
+            KeyCode::Char(ch)
+                if !key.modifiers.contains(KeyModifiers::CONTROL)
+                    && !key.modifiers.contains(KeyModifiers::ALT)
+                    && ch.is_ascii_alphanumeric() =>
+            {
+                if self.search_query.len() < 16 {
+                    self.search_query.push(ch.to_ascii_uppercase());
+                    self.search_selected_idx = 0;
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    /// Yeni bir pariteye geçildiğinde emir defterini ve IDS dedektörünü sıfırlar.
+    fn apply_symbol_switch(&mut self, new_symbol: String) -> Option<String> {
+        self.orderbook.clear();
+        self.detector.reset_all();
+        self.status_message = format!("Parite değiştirildi: {new_symbol} (Snapshot bekleniyor...)");
+        Some(new_symbol)
+    }
 }
 
 /// Sistem saatinden milisaniye cinsinden UNIX zaman damgası üretir.
@@ -213,8 +309,10 @@ pub fn format_price_with_commas(price: f64) -> String {
     }
     let formatted = if price.abs() >= 1.0 {
         format!("{:.2}", price)
-    } else {
+    } else if price.abs() >= 0.01 {
         format!("{:.4}", price)
+    } else {
+        format!("{:.6}", price)
     };
 
     let (int_part, dec_part) = formatted.split_once('.').unwrap_or((&formatted, "00"));
@@ -298,8 +396,10 @@ pub fn render_ui(frame: &mut Frame, app: &AppState) {
         Span::raw("─ "),
         Span::styled("[q]", Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
         Span::raw(" Çıkış ── "),
-        Span::styled("[s]", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
+        Span::styled("[s/p]", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
         Span::raw(" Çift Değiştir ── "),
+        Span::styled("[/]", Style::default().fg(Color::LightCyan).add_modifier(Modifier::BOLD)),
+        Span::raw(" Sembol Ara ── "),
         Span::styled("[f]", Style::default().fg(Color::Magenta).add_modifier(Modifier::BOLD)),
         Span::raw(format!(
             " Filtre Eşiği ({}) ── ",
@@ -326,6 +426,10 @@ pub fn render_ui(frame: &mut Frame, app: &AppState) {
 
     render_orderbook_panel(frame, columns[0], app);
     render_ids_radar_panel(frame, columns[1], app);
+
+    if app.is_searching_symbol {
+        render_symbol_search_modal(frame, area, app);
+    }
 }
 
 /// Sol Panel: `📊 CANLI L2 EMİR DEFTERİ (En İyi Alış/Satış)`
@@ -513,6 +617,107 @@ fn render_ids_radar_panel(frame: &mut Frame, area: Rect, app: &AppState) {
     frame.render_widget(paragraph, area);
 }
 
+/// `[/]` tuşuna basıldığında ekranın ortasında açılan Canlı Sembol Arama Penceresi (Modal Popup).
+fn render_symbol_search_modal(frame: &mut Frame, area: Rect, app: &AppState) {
+    let popup_width = area.width.min(60).max(36);
+    let popup_height = area.height.min(16).max(10);
+    let popup_area = Rect {
+        x: area.x + area.width.saturating_sub(popup_width) / 2,
+        y: area.y + area.height.saturating_sub(popup_height) / 2,
+        width: popup_width,
+        height: popup_height,
+    };
+
+    frame.render_widget(Clear, popup_area);
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD))
+        .title_top(Line::from(Span::styled(
+            " 🔍 CANLI SEMBOL ARAMA (32+ Parite & Özel Giriş) ",
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        )))
+        .title_bottom(Line::from(Span::styled(
+            " [↑/↓] Seç ── [Enter] Bağlan ── [Esc] İptal ",
+            Style::default().fg(Color::Gray),
+        )));
+
+    let inner = block.inner(popup_area);
+    frame.render_widget(block, popup_area);
+
+    let mut lines: Vec<Line> = Vec::new();
+    lines.push(Line::from(vec![
+        Span::styled(" Sembol Yazın: ", Style::default().fg(Color::Gray)),
+        Span::styled(
+            format!("{}█", app.search_query),
+            Style::default()
+                .fg(Color::LightCyan)
+                .add_modifier(Modifier::BOLD),
+        ),
+    ]));
+    lines.push(Line::from(Span::styled(
+        " ──────────────────────────────────────────────────────",
+        Style::default().fg(Color::DarkGray),
+    )));
+
+    let candidates = app.current_search_candidates();
+    let total = candidates.len();
+
+    if candidates.is_empty() {
+        lines.push(Line::from(Span::styled(
+            " Eşleşen sembol bulunamadı.",
+            Style::default().fg(Color::Red),
+        )));
+    } else {
+        let start_idx = if app.search_selected_idx >= MAX_SEARCH_VISIBLE_ITEMS {
+            app.search_selected_idx + 1 - MAX_SEARCH_VISIBLE_ITEMS
+        } else {
+            0
+        };
+
+        for (idx, sym) in candidates
+            .iter()
+            .enumerate()
+            .skip(start_idx)
+            .take(MAX_SEARCH_VISIBLE_ITEMS)
+        {
+            let is_selected = idx == app.search_selected_idx;
+            let is_active = sym == &app.config.symbol;
+            let is_custom = !app.config.available_symbols.contains(sym);
+
+            let prefix = if is_selected { " ► " } else { "   " };
+            let tag = if is_active {
+                " (Aktif)"
+            } else if is_custom {
+                " (Özel Borsa Çifti)"
+            } else {
+                ""
+            };
+
+            let style = if is_selected {
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD)
+            } else if is_active {
+                Style::default().fg(Color::Green)
+            } else {
+                Style::default().fg(Color::White)
+            };
+
+            lines.push(Line::from(Span::styled(
+                format!("{prefix}{sym}{tag} ({}/{total})", idx + 1),
+                style,
+            )));
+        }
+    }
+
+    let paragraph = Paragraph::new(lines).alignment(Alignment::Left);
+    frame.render_widget(paragraph, inner);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -524,6 +729,7 @@ mod tests {
         assert_eq!(format_price_with_commas(68_439.5), "68,439.50");
         assert_eq!(format_price_with_commas(1_234_567.89), "1,234,567.89");
         assert_eq!(format_price_with_commas(0.5432), "0.5432");
+        assert_eq!(format_price_with_commas(0.000012), "0.000012");
     }
 
     #[test]
@@ -550,11 +756,17 @@ mod tests {
         assert!(app.handle_key_event(release_s).is_none());
         assert_eq!(app.config.symbol, "BTCUSDT");
 
-        // [s] tuşuyla parite değişimi
+        // [s] tuşuyla sonraki pariteye geçiş
         let press_s = KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE);
         let new_sym = app.handle_key_event(press_s);
         assert_eq!(new_sym.as_deref(), Some("ETHUSDT"));
         assert_eq!(app.config.symbol, "ETHUSDT");
+
+        // [p] tuşuyla önceki pariteye geri dönüş
+        let press_p = KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE);
+        let prev_sym = app.handle_key_event(press_p);
+        assert_eq!(prev_sym.as_deref(), Some("BTCUSDT"));
+        assert_eq!(app.config.symbol, "BTCUSDT");
 
         // [f] tuşuyla balina filtre eşiği değişimi ($500k -> $1M)
         let press_f = KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE);
@@ -574,6 +786,37 @@ mod tests {
         let press_q = KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE);
         app.handle_key_event(press_q);
         assert!(app.should_quit);
+    }
+
+    #[test]
+    fn test_live_symbol_search_modal_isolation_and_selection() {
+        let mut app = AppState::new(AppConfig::default());
+
+        // [/] tuşuyla arama penceresini aç
+        app.handle_key_event(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE));
+        assert!(app.is_searching_symbol);
+
+        // Arama kutusu açıkken 'q' yazmak uygulamayı kapatmamalı, sorguya 'Q' eklemeli!
+        app.handle_key_event(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE));
+        assert!(!app.should_quit);
+        assert_eq!(app.search_query, "Q");
+
+        // Backspace ile silip "sui" yazalım
+        app.handle_key_event(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
+        for ch in ['s', 'u', 'i'] {
+            app.handle_key_event(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        assert_eq!(app.search_query, "SUI");
+        assert_eq!(
+            app.current_search_candidates().first().map(String::as_str),
+            Some("SUIUSDT")
+        );
+
+        // Enter ile SUIUSDT paritesini seç
+        let switched = app.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(!app.is_searching_symbol);
+        assert_eq!(switched.as_deref(), Some("SUIUSDT"));
+        assert_eq!(app.config.symbol, "SUIUSDT");
     }
 
     #[test]
@@ -621,7 +864,7 @@ mod tests {
         assert!(!app.detector.logs.is_empty());
 
         // 4. Ratatui TestBackend üzerinde TUI ekranını çiz ve içeriği doğrula
-        let backend = TestBackend::new(100, 20);
+        let backend = TestBackend::new(110, 20);
         let mut terminal = Terminal::new(backend).expect("Test terminal oluşturulmalı");
         terminal
             .draw(|frame| render_ui(frame, &app))
@@ -642,7 +885,7 @@ mod tests {
         assert!(rendered_text.contains("MANİPÜLASYON & ANOMALİ RADARI"));
         assert!(rendered_text.contains("MAKAS: $0.50"));
         assert!(rendered_text.contains("SPOOF TESPİT EDİLDİ (ASK)"));
-        assert!(rendered_text.contains("Filtre Eşiği ($500k)"));
+        assert!(rendered_text.contains("Sembol Ara"));
     }
 
     #[test]

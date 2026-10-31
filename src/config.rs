@@ -1,9 +1,48 @@
+/// Varsayılan hızlı geçiş ve arama havuzundaki popüler yüksek hacimli işlem çiftleri (32 Parite).
+pub const DEFAULT_POPULAR_SYMBOLS: &[&str] = &[
+    "BTCUSDT",
+    "ETHUSDT",
+    "SOLUSDT",
+    "BNBUSDT",
+    "XRPUSDT",
+    "DOGEUSDT",
+    "ADAUSDT",
+    "AVAXUSDT",
+    "SUIUSDT",
+    "LINKUSDT",
+    "PEPEUSDT",
+    "TONUSDT",
+    "DOTUSDT",
+    "NEARUSDT",
+    "APTUSDT",
+    "ARBUSDT",
+    "OPUSDT",
+    "INJUSDT",
+    "FETUSDT",
+    "RENDERUSDT",
+    "WIFUSDT",
+    "BONKUSDT",
+    "SHIBUSDT",
+    "TRXUSDT",
+    "LTCUSDT",
+    "BCHUSDT",
+    "UNIUSDT",
+    "AAVEUSDT",
+    "TIAUSDT",
+    "SEIUSDT",
+    "ATOMUSDT",
+    "FILUSDT",
+];
+
+/// Bilinen karşıt varlık (quote asset) sonekleri.
+const KNOWN_QUOTE_SUFFIXES: &[&str] = &["USDT", "USDC", "FDUSD", "BUSD"];
+
 /// Çalışma zamanı yapılandırması ve varsayılan eşik değerleri.
 #[derive(Debug, Clone)]
 pub struct AppConfig {
     /// Aktif izlenen işlem çifti (örn. "BTCUSDT")
     pub symbol: String,
-    /// Desteklenen hızlı geçiş pariteleri (`[s]` kısayolu için)
+    /// Desteklenen hızlı geçiş pariteleri (`[s]`, `[p]` ve `[/]` arama için)
     pub available_symbols: Vec<String>,
     /// Aktif sembol indeksi
     pub symbol_index: usize,
@@ -21,12 +60,10 @@ pub struct AppConfig {
 
 impl Default for AppConfig {
     fn default() -> Self {
-        let available_symbols = vec![
-            "BTCUSDT".to_string(),
-            "ETHUSDT".to_string(),
-            "SOLUSDT".to_string(),
-            "BNBUSDT".to_string(),
-        ];
+        let available_symbols: Vec<String> = DEFAULT_POPULAR_SYMBOLS
+            .iter()
+            .map(|&s| s.to_string())
+            .collect();
         let available_thresholds = vec![100_000.0, 250_000.0, 500_000.0, 1_000_000.0, 5_000_000.0];
 
         Self {
@@ -45,9 +82,102 @@ impl Default for AppConfig {
 impl AppConfig {
     /// `[s]` tuşuna basıldığında sıradaki işlem çiftine geçer.
     pub fn next_symbol(&mut self) -> &str {
+        if self.available_symbols.is_empty() {
+            return &self.symbol;
+        }
         self.symbol_index = (self.symbol_index + 1) % self.available_symbols.len();
         self.symbol = self.available_symbols[self.symbol_index].clone();
         &self.symbol
+    }
+
+    /// `[p]` tuşuna basıldığında bir önceki işlem çiftine geçer.
+    pub fn prev_symbol(&mut self) -> &str {
+        if self.available_symbols.is_empty() {
+            return &self.symbol;
+        }
+        if self.symbol_index == 0 {
+            self.symbol_index = self.available_symbols.len() - 1;
+        } else {
+            self.symbol_index -= 1;
+        }
+        self.symbol = self.available_symbols[self.symbol_index].clone();
+        &self.symbol
+    }
+
+    /// Kullanıcının girdiği ham sembol metnini (örn. `"pepe"`, `"solusdt"`, `"ena"`)
+    /// standart borsa parite formatına (`"PEPEUSDT"`, `"SOLUSDT"`, `"ENAUSDT"`) dönüştürür.
+    pub fn normalize_symbol_input(raw: &str) -> Option<String> {
+        let cleaned: String = raw
+            .trim()
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .map(|c| c.to_ascii_uppercase())
+            .collect();
+
+        if cleaned.len() < 2 {
+            return None;
+        }
+
+        let has_known_suffix = KNOWN_QUOTE_SUFFIXES
+            .iter()
+            .any(|suffix| cleaned.ends_with(suffix) && cleaned.len() > suffix.len());
+
+        if has_known_suffix {
+            Some(cleaned)
+        } else {
+            Some(format!("{cleaned}USDT"))
+        }
+    }
+
+    /// Verilen sorgu metnine göre eşleşen sembol adaylarını döndürür.
+    /// Eğer kullanıcı listede olmayan yeni bir coin adı yazdıysa (örn. `"ENA"`),
+    /// otomatik olarak `"ENAUSDT"` seçeneğini de aday listesine ekler.
+    pub fn filter_symbols(&self, query: &str) -> Vec<String> {
+        let q: String = query
+            .trim()
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .map(|c| c.to_ascii_uppercase())
+            .collect();
+
+        if q.is_empty() {
+            return self.available_symbols.clone();
+        }
+
+        let mut matches: Vec<String> = self
+            .available_symbols
+            .iter()
+            .filter(|sym| sym.contains(&q))
+            .cloned()
+            .collect();
+
+        // Tam başlangıç eşleşmelerini (starts_with) üst sıraya taşı
+        matches.sort_by_key(|sym| (!sym.starts_with(&q), sym.clone()));
+
+        if let Some(normalized) = Self::normalize_symbol_input(&q) {
+            if !matches.iter().any(|m| m == &normalized) {
+                matches.push(normalized);
+            }
+        }
+
+        matches
+    }
+
+    /// Aktif işlem çiftini doğrudan belirler (listede yoksa havuza ekler).
+    pub fn set_symbol(&mut self, raw_symbol: &str) -> Option<String> {
+        let normalized = Self::normalize_symbol_input(raw_symbol)?;
+        if let Some(idx) = self
+            .available_symbols
+            .iter()
+            .position(|s| s == &normalized)
+        {
+            self.symbol_index = idx;
+        } else {
+            self.available_symbols.push(normalized.clone());
+            self.symbol_index = self.available_symbols.len() - 1;
+        }
+        self.symbol = normalized.clone();
+        Some(normalized)
     }
 
     /// `[f]` tuşuna basıldığında sıradaki balina filtre eşiğine geçer.
@@ -67,3 +197,46 @@ impl AppConfig {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_expanded_popular_symbol_pool_and_navigation() {
+        let mut cfg = AppConfig::default();
+        assert!(
+            cfg.available_symbols.len() >= 30,
+            "En az 30 popüler parite bulunmalı"
+        );
+        assert_eq!(cfg.symbol, "BTCUSDT");
+        assert_eq!(cfg.next_symbol(), "ETHUSDT");
+        assert_eq!(cfg.prev_symbol(), "BTCUSDT");
+        // İlk elemandan geriye gidildiğinde son elemana sarmalı (wrap-around)
+        assert_eq!(cfg.prev_symbol(), "FILUSDT");
+    }
+
+    #[test]
+    fn test_normalize_and_filter_custom_symbols() {
+        let mut cfg = AppConfig::default();
+        assert_eq!(
+            AppConfig::normalize_symbol_input("pepe").as_deref(),
+            Some("PEPEUSDT")
+        );
+        assert_eq!(
+            AppConfig::normalize_symbol_input("SOLUSDT").as_deref(),
+            Some("SOLUSDT")
+        );
+
+        // Listede olan bir sembolü filtreleme
+        let pepe_matches = cfg.filter_symbols("pepe");
+        assert_eq!(pepe_matches.first().map(String::as_str), Some("PEPEUSDT"));
+
+        // Listede olmayan özel bir sembolü ("ena") filtreleme ve seçme
+        let ena_matches = cfg.filter_symbols("ena");
+        assert!(ena_matches.contains(&"ENAUSDT".to_string()));
+
+        let selected = cfg.set_symbol("ena").expect("ENAUSDT seçilebilmeli");
+        assert_eq!(selected, "ENAUSDT");
+        assert_eq!(cfg.symbol, "ENAUSDT");
+    }
+}

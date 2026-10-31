@@ -63,14 +63,14 @@ Aşağıdaki 4 yeni faz, **SpoofHound**'u sadece 4 parite izleyen tek borsalı b
 ---
 
 ## 🔍 Faz 7: Genişletilmiş Parite Havuzu (30+ Popüler Coin) ve `[/]` Canlı Sembol Arama Kutusu
-- [ ] **7.1. Genişletilmiş Popüler Parite Havuzu (`config.rs`):**
+- [x] **7.1. Genişletilmiş Popüler Parite Havuzu (`config.rs`):**
   - Mevcut 4 sembol yerine en yüksek hacimli **30+ ana kripto pariteyi** (`BTCUSDT`, `ETHUSDT`, `SOLUSDT`, `BNBUSDT`, `XRPUSDT`, `DOGEUSDT`, `ADAUSDT`, `AVAXUSDT`, `LINKUSDT`, `SUIUSDT`, `PEPEUSDT`, `TONUSDT`, `DOTUSDT`, `NEARUSDT`, `APTUSDT`, `ARBUSDT`, `OPUSDT`, `INJUSDT`, `FETUSDT`, `RENDERUSDT`, `WIFUSDT`, `BONKUSDT`, `SHIBUSDT`, `TRXUSDT`, `LTCUSDT`, `BCHUSDT`, `UNIUSDT`, `AAVEUSDT`, `TIAUSDT`, `SEIUSDT`) hızlı geçiş listesine ekleme.
   - `[s]` (sonraki parite) kısayoluna ek olarak **`[S]` / `[p]` (önceki parite)** desteğini ekleme.
-- [ ] **7.2. `[/]` Klavyeden Serbest Sembol Arama ve Otomatik Tamamlama Penceresi (`ui.rs`):**
+- [x] **7.2. `[/]` Klavyeden Serbest Sembol Arama ve Otomatik Tamamlama Penceresi (`ui.rs`):**
   - Kullanıcı **`[/]`** tuşuna bastığında ekranın ortasında şık bir **Sembol Arama & Seçim Penceresi (Modal Popup)** açılması.
   - Kullanıcı klavyeden harf yazdıkça (örn. `pepe`, `sui`, `doge`, `arb`) hem 30+ popüler listeden hem de kullanıcının yazdığı özel parite adından (örn. `ENAUSDT` veya sadece `ena` yazarsa otomatik `ENAUSDT`'ye tamamlayarak) anlık filtreleme yapılması.
   - `↑` / `↓` yön tuşlarıyla eşleşen sonuçlar arasında gezinme, `Enter` tuşuyla seçilen sembole anında canlı bağlanma, `Esc` tuşuyla aramayı iptal etme.
-- [ ] **7.3. Arama Modu Durum Yönetimi ve Testleri:**
+- [x] **7.3. Arama Modu Durum Yönetimi ve Testleri:**
   - Arama penceresi açıkken (`is_searching_symbol = true`) yazılan harflerin (`q`, `s`, `f`, `c`) yanlışlıkla uygulamayı kapatmamasını veya kısayolları tetiklememesini sağlayan girdi izolasyonu.
 
 > **💡 Bu Faz Ne İşe Yarar?**
@@ -168,9 +168,10 @@ Aşağıdaki 4 yeni faz, **SpoofHound**'u sadece 4 parite izleyen tek borsalı b
 | **PR #4** | `feat/phase3-orderbook-obi` | `src/orderbook.rs`, `todo.md` | ✅ Merge Edildi |
 | **PR #5** | `feat/phase4-ids-detector` | `src/detector.rs`, `todo.md` | ✅ Merge Edildi |
 | **PR #6** | `feat/phase5-ratatui-tui` | `src/ui.rs`, `src/main.rs`, `todo.md` | ✅ Merge Edildi |
-| **PR #7** | `feat/phase7-symbol-search` | `src/config.rs`, `src/ui.rs`, `todo.md` (30+ Parite & `[/]` Canlı Sembol Arama) | ⏳ Sıradaki |
+| **PR #7** | `feat/phase7-symbol-search` | `src/config.rs`, `src/ui.rs`, `todo.md` (30+ Parite & `[/]` Canlı Sembol Arama) | 🚀 Açıldı |
 | **PR #8** | `feat/phase8-multi-exchange` | `src/config.rs`, `src/network.rs`, `src/ui.rs`, `todo.md` (Bybit, OKX, Coinbase & `[e]` Geçişi) | ⏳ Planlandı |
 | **PR #9** | `feat/phase9-recorder-replay` | `src/recorder.rs`, `src/ui.rs`, `src/main.rs`, `todo.md` (CSV/JSONL Kayıt, İstatistik & Replay) | ⏳ Planlandı |
 
 > **🛡️ Altın Kural (Sıfır Çakışma):**
 > Yeni bir faza geçmeden önce her zaman `git checkout main && git pull origin main` çalıştırılır ve yeni branch güncel `main` üzerinden (`git checkout -b <yeni-branch>`) açılır.
+
