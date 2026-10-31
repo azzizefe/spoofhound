@@ -56,14 +56,14 @@ Bu doküman, [README.md](file:///c:/Users/efe/Desktop/spoofhound/spoofhound/READ
 ---
 
 ## 📊 Faz 3: Yerel L2 Emir Defteri ve OBI Motoru
-- [ ] **3.1. Yüksek Performanslı Emir Defteri (`orderbook.rs`):**
+- [x] **3.1. Yüksek Performanslı Emir Defteri (`orderbook.rs`):**
   - `BTreeMap` tabanlı sıralı Alış (`Bids`) ve Satış (`Asks`) fiyat kademelerini bellekte tutma.
   - Gelen `100ms` delta paketlerinde miktar `0.0` ise fiyat kademesini silme, değilse miktarı güncelleme.
-- [ ] **3.2. Temel Piyasa Metrikleri:**
+- [x] **3.2. Temel Piyasa Metrikleri:**
   - En iyi $N$ alış ve satış kademesini (Top Bids/Asks) listeleme.
   - Anlık **Makas (Spread)** hesaplaması ($\text{En İyi Ask} - \text{En İyi Bid}$).
   - Kademelerdeki emir büyüklüklerini dolar bazında ($\text{Fiyat} \times \text{Miktar}$) hesaplayıp balina duvarlarını (`⚠️`) işaretleme.
-- [ ] **3.3. Emir Defteri Dengesizliği (OBI) Hesaplaması:**
+- [x] **3.3. Emir Defteri Dengesizliği (OBI) Hesaplaması:**
   - İlk $N$ kademedeki alış ve satış hacmine göre gerçek zamanlı oran hesaplama:
     $$\text{OBI} = \frac{V_{\text{bid}} - V_{\text{ask}}}{V_{\text{bid}} + V_{\text{ask}}}$$
   - OBI skoruna göre piyasa yönü etiketi üretme (`YÜKSELİŞ`, `DÜŞÜŞ`, `NÖTR`).
@@ -159,6 +159,8 @@ Bu doküman, [README.md](file:///c:/Users/efe/Desktop/spoofhound/spoofhound/READ
    - **Ne İşe Yarar?** `Cargo.toml` bağımlılıklarını ve `config`, `network`, `orderbook`, `detector`, `ui` modül yapılarını oluşturdu.
 3. **Faz 2 — Borsa Veri Akışı Katmanı Tamamlandı (`src/network.rs` — PR #3):**
    - **Ne İşe Yarar?** Sıfır API anahtarı ile Binance birleşik WebSocket akışına (`<symbol>@depth@100ms` + `<symbol>@aggTrade`) bağlanır, başlangıçta REST Snapshot çekip `lastUpdateId` ile delta paketlerini kayıpsız senkronize eder, kopmalarda otomatik yeniden bağlanır (exponential backoff + yedek endpoint) ve `[s]` tuşuyla anlık parite değişimini destekler.
+4. **Faz 3 — Yerel L2 Emir Defteri ve OBI Motoru Tamamlandı (`src/orderbook.rs` — PR #4):**
+   - **Ne İşe Yarar?** `BTreeMap` tabanlı sıralı Alış/Satış kademelerini tutar, `100ms` delta güncellemelerini sıra numarası kontrolüyle uygular, değişen kademeleri (`LevelChange`) IDS dedektörü için raporlar, en iyi alış/satış kademelerini balina duvarı (`⚠️`) işaretiyle listeler, anlık Makas (`Spread`) ve **OBI (`[-1.0, +1.0]`)** piyasa yönünü (`YÜKSELİŞ`, `DÜŞÜŞ`, `NÖTR`) hesaplar.
 
 ---
 
@@ -167,7 +169,7 @@ Bu doküman, [README.md](file:///c:/Users/efe/Desktop/spoofhound/spoofhound/READ
 | Modül / Adım | Yapıldığında Ne İşe Yarayacak? | Yapılmazsa Ne Eksik Kalır? |
 | :--- | :--- | :--- |
 | **`network.rs` (`@depth@100ms` + `@aggTrade`)** ✅ | Borsadaki emir değişimlerini ve gerçekleşen işlemleri 100ms hızında bedava (API anahtarsız) çeker. | Veri gelmez veya sadece emir defteri çekilirse (`aggTrade` olmadan) bir emrin **iptal mi edildiği yoksa gerçekten satıldığı mı** ayırt edilemez. |
-| **`orderbook.rs` (L2 Defter + OBI)** | Alış/Satış kademelerini sıralar, makası (Spread) ve anlık baskı yönünü (`OBI`) hesaplar. | Fiyat kademeleri karışır, hangi fiyatta duvar olduğu ve piyasanın düşüş/yükseliş baskısı bilinemez. |
+| **`orderbook.rs` (L2 Defter + OBI)** ✅ | Alış/Satış kademelerini sıralar, makası (Spread) ve anlık baskı yönünü (`OBI`) hesaplar. | Fiyat kademeleri karışır, hangi fiyatta duvar olduğu ve piyasanın düşüş/yükseliş baskısı bilinemez. |
 | **`detector.rs` (Spoof & Iceberg IDS)** | Sahte duvar çeken balinaları (`👻 SPOOF`) ve gizli kurumsal alıcıları (`🧊 ICEBERG`) gerçek zamanlı yakalar. | Uygulama sıradan bir emir defteri görüntüleyicisi olarak kalır; manipülasyon tespiti yapamaz. |
 | **`ui.rs` (Ratatui TUI)** | Verileri hacim barları (`████░░`), uyarı ikonları (`⚠️`) ve canlı IDS loglarıyla terminalde görselleştirir. | Veriler sadece okunması zor ham konsol yazıları (`println!`) olarak akar, kullanılamaz. |
 
@@ -175,11 +177,10 @@ Bu doküman, [README.md](file:///c:/Users/efe/Desktop/spoofhound/spoofhound/READ
 
 ### 🧭 3. Şimdi Sonrasında Ne Yapmalıyız? (Sıradaki Adım)
 
-Faz 1 ve Faz 2 tamamlandığına göre **sıradaki adım Faz 3'ü (`feat/phase3-orderbook-obi`) kodlamaktır:**
+Faz 1, Faz 2 ve Faz 3 tamamlandığına göre **sıradaki adım Faz 4'ü (`feat/phase4-ids-detector`) kodlamaktır:**
 
-1. **Adım 1 (Sıradaki — Faz 3):** `src/orderbook.rs` içerisinde gelen Snapshot ve 100ms Delta paketlerini `BTreeMap` üzerinde uygulayan, En İyi Alış/Satış (Top Bids/Asks), Makas (Spread), Balina Duvarı (`⚠️`) ve gerçek zamanlı **OBI (`[-1.0, +1.0]`)** hesaplayan motoru yazmak.
-2. **Adım 2 (Faz 4):** `src/detector.rs` içerisinde Spoofing (`👻`) ve Iceberg (`🧊`) yakalama algoritmalarını kodlamak.
-3. **Adım 3 (Faz 5):** `src/ui.rs` ve `src/main.rs` ile Ratatui TUI arayüzünü ve klavye kısayollarını bağlamak.
+1. **Adım 1 (Sıradaki — Faz 4):** `src/detector.rs` içerisinde `OrderBook::apply_delta` tarafından üretilen `LevelChange` olaylarını ve `aggTrade` işlemlerini kullanarak **👻 Balina Spoofing (Sahte Duvar)**, **🧊 Iceberg (Buzdağı)** ve **⚖️ Ani OBI Kayması** yakalama algoritmalarını kodlamak.
+2. **Adım 2 (Faz 5):** `src/ui.rs` ve `src/main.rs` ile Ratatui TUI arayüzünü ve klavye kısayollarını bağlamak.
 
 ---
 
@@ -191,8 +192,8 @@ Geliştirme sürecinde hiçbir dosya çakışması (merge conflict) yaşanmamas�
 | :--- | :--- | :--- | :--- |
 | **PR #1** ✅ | `docs/todo-roadmap` | `README.md`, `todo.md` | Sadece dokümantasyon ve yol haritasını içerir; kod dosyalarına dokunmaz. |
 | **PR #2** ✅ | `feat/phase1-core-setup` | `Cargo.toml`, `src/main.rs`, `src/config.rs` | `PR #1` `main` dalına merge edildikten sonra güncel `main` üzerinden açılır. |
-| **PR #3** 🚀 | `feat/phase2-network-ws` | `src/network.rs`, `todo.md` | Sadece WebSocket ve REST veri çekme katmanını kodlar. |
-| **PR #4** | `feat/phase3-orderbook-obi` | `src/orderbook.rs`, `todo.md` | Sadece yerel L2 Emir Defteri ve OBI matematik motorunu kodlar. |
+| **PR #3** ✅ | `feat/phase2-network-ws` | `src/network.rs`, `todo.md` | Sadece WebSocket ve REST veri çekme katmanını kodlar. |
+| **PR #4** 🚀 | `feat/phase3-orderbook-obi` | `src/orderbook.rs`, `todo.md` | Sadece yerel L2 Emir Defteri ve OBI matematik motorunu kodlar. |
 | **PR #5** | `feat/phase4-ids-detector` | `src/detector.rs`, `todo.md` | Sadece Spoofing ve Iceberg tespit algoritmalarını içerir. |
 | **PR #6** | `feat/phase5-ratatui-tui` | `src/ui.rs`, `src/main.rs`, `todo.md` | Tüm modülleri terminal arayüzünde (TUI) birleştirir ve klavye kısayollarını bağlar. |
 
