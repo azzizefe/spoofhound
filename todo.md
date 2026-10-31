@@ -34,13 +34,13 @@ Bu doküman, [README.md](file:///c:/Users/efe/Desktop/spoofhound/spoofhound/READ
 ---
 
 ## 🌐 Faz 2: Borsa Veri Akışı Katmanı (Sıfır API Anahtarı)
-- [ ] **2.1. WebSocket Bağlantı Yöneticisi (`network.rs`):**
-  - Binance Public WebSocket uç noktasına (`wss://stream.binance.com:9443/ws`) API anahtarı gerektirmeden bağlanma.
+- [x] **2.1. WebSocket Bağlantı Yöneticisi (`network.rs`):**
+  - Binance Public WebSocket uç noktasına (`wss://stream.binance.com:9443/stream`) API anahtarı gerektirmeden bağlanma.
   - `<symbol>@depth@100ms` (100ms L2 emir defteri delta güncellemeleri) akışına abone olma.
   - `<symbol>@aggTrade` (Gerçekleşen anlık alım/satım işlemleri — Iceberg ve Spoof doluluk oranı tespiti için) akışına abone olma.
-- [ ] **2.2. L2 Emir Defteri Senkronizasyonu:**
+- [x] **2.2. L2 Emir Defteri Senkronizasyonu:**
   - İlk bağlantıda REST API üzerinden başlangıç derinlik tablosunu (Snapshot) çekme ve `updateId` ile WebSocket delta paketlerini senkronize etme.
-- [ ] **2.3. Bağlantı Dayanıklılığı ve Dinamik Akış Değişimi:**
+- [x] **2.3. Bağlantı Dayanıklılığı ve Dinamik Akış Değişimi:**
   - Kopma durumunda otomatik yeniden bağlanma (auto-reconnect) ve Ping/Pong yönetimi.
   - Kullanıcı `[s]` tuşuyla işlem çiftini değiştirdiğinde mevcut akışı kapatıp yeni pariteye geçiş yapma.
 
@@ -153,10 +153,12 @@ Bu doküman, [README.md](file:///c:/Users/efe/Desktop/spoofhound/spoofhound/READ
 # 📌 Durum Özeti & Rehber: Ne Yapıldı, Ne İşe Yarar ve Sırada Ne Var?
 
 ### ✅ 1. Şu Ana Kadar Ne Yapıldı ve Ne İşe Yarar?
-1. **[README.md](file:///c:/Users/efe/Desktop/spoofhound/spoofhound/README.md) Türkçeleştirildi ve Standartlaştırıldı:**
-   - **Ne İşe Yarar?** Projenin vizyonunu, çözdüğü problemi (L2 Emir Defteri manipülasyonları) ve hedeflediğimiz TUI ekran tasarımını net bir referans noktası haline getirdi.
-2. **[todo.md](file:///c:/Users/efe/Desktop/spoofhound/spoofhound/todo.md) Mimari Yol Haritası Oluşturuldu:**
-   - **Ne İşe Yarar?** Karmaşık bir yüksek frekanslı veri işleme sistemini 6 bağımsız, adım adım kodlanabilir ve test edilebilir parçaya böldü.
+1. **[README.md](file:///c:/Users/efe/Desktop/spoofhound/spoofhound/README.md) ve [todo.md](file:///c:/Users/efe/Desktop/spoofhound/spoofhound/todo.md) Oluşturuldu (PR #1):**
+   - **Ne İşe Yarar?** Projenin vizyonunu, çözdüğü problemi (L2 Emir Defteri manipülasyonları) ve 6 fazlık geliştirme yol haritasını netleştirdi.
+2. **Faz 1 — Çekirdek Mimari Kuruldu (PR #2):**
+   - **Ne İşe Yarar?** `Cargo.toml` bağımlılıklarını ve `config`, `network`, `orderbook`, `detector`, `ui` modül yapılarını oluşturdu.
+3. **Faz 2 — Borsa Veri Akışı Katmanı Tamamlandı (`src/network.rs` — PR #3):**
+   - **Ne İşe Yarar?** Sıfır API anahtarı ile Binance birleşik WebSocket akışına (`<symbol>@depth@100ms` + `<symbol>@aggTrade`) bağlanır, başlangıçta REST Snapshot çekip `lastUpdateId` ile delta paketlerini kayıpsız senkronize eder, kopmalarda otomatik yeniden bağlanır (exponential backoff + yedek endpoint) ve `[s]` tuşuyla anlık parite değişimini destekler.
 
 ---
 
@@ -164,20 +166,20 @@ Bu doküman, [README.md](file:///c:/Users/efe/Desktop/spoofhound/spoofhound/READ
 
 | Modül / Adım | Yapıldığında Ne İşe Yarayacak? | Yapılmazsa Ne Eksik Kalır? |
 | :--- | :--- | :--- |
-| **`network.rs` (`@depth@100ms` + `@aggTrade`)** | Borsadaki emir değişimlerini ve gerçekleşen işlemleri 100ms hızında bedava (API anahtarsız) çeker. | Veri gelmez veya sadece emir defteri çekilirse (`aggTrade` olmadan) bir emrin **iptal mi edildiği yoksa gerçekten satıldığı mı** ayırt edilemez. |
+| **`network.rs` (`@depth@100ms` + `@aggTrade`)** ✅ | Borsadaki emir değişimlerini ve gerçekleşen işlemleri 100ms hızında bedava (API anahtarsız) çeker. | Veri gelmez veya sadece emir defteri çekilirse (`aggTrade` olmadan) bir emrin **iptal mi edildiği yoksa gerçekten satıldığı mı** ayırt edilemez. |
 | **`orderbook.rs` (L2 Defter + OBI)** | Alış/Satış kademelerini sıralar, makası (Spread) ve anlık baskı yönünü (`OBI`) hesaplar. | Fiyat kademeleri karışır, hangi fiyatta duvar olduğu ve piyasanın düşüş/yükseliş baskısı bilinemez. |
 | **`detector.rs` (Spoof & Iceberg IDS)** | Sahte duvar çeken balinaları (`👻 SPOOF`) ve gizli kurumsal alıcıları (`🧊 ICEBERG`) gerçek zamanlı yakalar. | Uygulama sıradan bir emir defteri görüntüleyicisi olarak kalır; manipülasyon tespiti yapamaz. |
 | **`ui.rs` (Ratatui TUI)** | Verileri hacim barları (`████░░`), uyarı ikonları (`⚠️`) ve canlı IDS loglarıyla terminalde görselleştirir. | Veriler sadece okunması zor ham konsol yazıları (`println!`) olarak akar, kullanılamaz. |
 
 ---
 
-### 🧭 3. Şimdi Sonrasında Ne Yapmalıyız? (Sıradaki İlk Adım)
+### 🧭 3. Şimdi Sonrasında Ne Yapmalıyız? (Sıradaki Adım)
 
-Şu an kod tabanımız boş olduğu için **hemen başlamamız gereken ilk adım Faz 1 ve Faz 2'nin temelini atmaktır:**
+Faz 1 ve Faz 2 tamamlandığına göre **sıradaki adım Faz 3'ü (`feat/phase3-orderbook-obi`) kodlamaktır:**
 
-1. **Adım 1 (Şimdi):** `Cargo.toml` dosyasını oluşturup `src/main.rs`, `src/config.rs`, `src/orderbook.rs`, `src/detector.rs`, `src/network.rs` ve `src/ui.rs` modüllerini kurmak.
-2. **Adım 2:** İlk olarak `orderbook.rs` ve `detector.rs` içerisindeki **L2 Emir Defteri, OBI, Spoofing ve Iceberg** veri yapılarını ve algoritmalarını yazmak.
-3. **Adım 3:** `network.rs` ile canlı Binance WebSocket akışını bağlamak ve `ui.rs` ile [README.md](file:///c:/Users/efe/Desktop/spoofhound/spoofhound/README.md)'deki terminal ekranını birebir ayağa kaldırmak.
+1. **Adım 1 (Sıradaki — Faz 3):** `src/orderbook.rs` içerisinde gelen Snapshot ve 100ms Delta paketlerini `BTreeMap` üzerinde uygulayan, En İyi Alış/Satış (Top Bids/Asks), Makas (Spread), Balina Duvarı (`⚠️`) ve gerçek zamanlı **OBI (`[-1.0, +1.0]`)** hesaplayan motoru yazmak.
+2. **Adım 2 (Faz 4):** `src/detector.rs` içerisinde Spoofing (`👻`) ve Iceberg (`🧊`) yakalama algoritmalarını kodlamak.
+3. **Adım 3 (Faz 5):** `src/ui.rs` ve `src/main.rs` ile Ratatui TUI arayüzünü ve klavye kısayollarını bağlamak.
 
 ---
 
@@ -187,13 +189,12 @@ Geliştirme sürecinde hiçbir dosya çakışması (merge conflict) yaşanmamas�
 
 | PR Sırası | Branch Adı | Kapsadığı Dosyalar | Çakışma Önleme Kuralı |
 | :--- | :--- | :--- | :--- |
-| **PR #1** | `docs/todo-roadmap` | `README.md`, `todo.md` | Sadece dokümantasyon ve yol haritasını içerir; kod dosyalarına dokunmaz. |
-| **PR #2** | `feat/phase1-core-setup` | `Cargo.toml`, `src/main.rs`, `src/config.rs` | `PR #1` `main` dalına merge edildikten sonra güncel `main` üzerinden açılır. |
-| **PR #3** | `feat/phase2-network-ws` | `src/network.rs` | Sadece WebSocket ve REST veri çekme katmanını kodlar. |
-| **PR #4** | `feat/phase3-orderbook-obi` | `src/orderbook.rs` | Sadece yerel L2 Emir Defteri ve OBI matematik motorunu kodlar. |
-| **PR #5** | `feat/phase4-ids-detector` | `src/detector.rs` | Sadece Spoofing ve Iceberg tespit algoritmalarını içerir. |
-| **PR #6** | `feat/phase5-ratatui-tui` | `src/ui.rs`, `src/main.rs` | Tüm modülleri terminal arayüzünde (TUI) birleştirir ve klavye kısayollarını bağlar. |
+| **PR #1** ✅ | `docs/todo-roadmap` | `README.md`, `todo.md` | Sadece dokümantasyon ve yol haritasını içerir; kod dosyalarına dokunmaz. |
+| **PR #2** ✅ | `feat/phase1-core-setup` | `Cargo.toml`, `src/main.rs`, `src/config.rs` | `PR #1` `main` dalına merge edildikten sonra güncel `main` üzerinden açılır. |
+| **PR #3** 🚀 | `feat/phase2-network-ws` | `src/network.rs`, `todo.md` | Sadece WebSocket ve REST veri çekme katmanını kodlar. |
+| **PR #4** | `feat/phase3-orderbook-obi` | `src/orderbook.rs`, `todo.md` | Sadece yerel L2 Emir Defteri ve OBI matematik motorunu kodlar. |
+| **PR #5** | `feat/phase4-ids-detector` | `src/detector.rs`, `todo.md` | Sadece Spoofing ve Iceberg tespit algoritmalarını içerir. |
+| **PR #6** | `feat/phase5-ratatui-tui` | `src/ui.rs`, `src/main.rs`, `todo.md` | Tüm modülleri terminal arayüzünde (TUI) birleştirir ve klavye kısayollarını bağlar. |
 
 > **🛡️ Altın Kural (Sıfır Çakışma):**
 > Yeni bir faza geçmeden önce her zaman `git checkout main && git pull origin main` çalıştırılır ve yeni branch güncel `main` üzerinden (`git checkout -b <yeni-branch>`) açılır. Böylece branch'ler arasında asla çakışma (conflict) oluşmaz.
-
