@@ -174,19 +174,51 @@ pub fn parse_ws_message(text: &str) -> Result<Option<MarketEvent>> {
 
 /// Snapshot senkronizasyonu sırasında tamponlanan delta paketlerinden yalnızca
 /// `final_update_id > snapshot_last_update_id` olan geçerli güncellemeleri filtreler.
+///
+/// Binance resmi L2 senkronizasyon protokolüne göre:
+/// - `final_update_id <= snapshot_last_update_id` olan eski paketler atılır.
+/// - Snapshot sonrası işlenen **ilk** `DepthDelta` paketi mutlaka
+///   `first_update_id <= snapshot_last_update_id + 1` ve
+///   `final_update_id >= snapshot_last_update_id + 1` koşulunu sağlamalıdır.
+/// - Eğer `first_update_id > snapshot_last_update_id + 1` ise paket kaybı (sequence gap)
+///   oluşmuştur; `Err` döndürülerek üst katmanın Snapshot'ı yeniden çekmesi sağlanır.
 pub fn filter_buffered_deltas(
     buffered: Vec<MarketEvent>,
     snapshot_last_update_id: u64,
-) -> Vec<MarketEvent> {
-    buffered
-        .into_iter()
-        .filter(|event| match event {
+) -> Result<Vec<MarketEvent>> {
+    let mut valid_events = Vec::with_capacity(buffered.len());
+    let mut seen_first_valid_delta = false;
+    let target_next_id = snapshot_last_update_id.saturating_add(1);
+
+    for event in buffered {
+        match &event {
             MarketEvent::DepthDelta {
-                final_update_id, ..
-            } => *final_update_id > snapshot_last_update_id,
-            _ => true,
-        })
-        .collect()
+                first_update_id,
+                final_update_id,
+                ..
+            } => {
+                if *final_update_id <= snapshot_last_update_id {
+                    continue;
+                }
+
+                if !seen_first_valid_delta {
+                    if *first_update_id > target_next_id {
+                        anyhow::bail!(
+                            "L2 Snapshot senkronizasyon boşluğu (sequence gap): ilk delta U={} > lastUpdateId+1 ({})",
+                            first_update_id,
+                            target_next_id
+                        );
+                    }
+                    seen_first_valid_delta = true;
+                }
+
+                valid_events.push(event);
+            }
+            _ => valid_events.push(event),
+        }
+    }
+
+    Ok(valid_events)
 }
 
 /// REST API üzerinden başlangıç L2 Emir Defteri Snapshot verisini çeker (yedek uç nokta destekli).
@@ -377,11 +409,13 @@ async fn stream_single_symbol(
         _ => 0,
     };
 
+    let valid_buffered = filter_buffered_deltas(buffered_events, snapshot_last_id)?;
+
     if event_tx.send(snapshot).await.is_err() {
         return Ok(StreamExitReason::ReceiverClosed);
     }
 
-    for ev in filter_buffered_deltas(buffered_events, snapshot_last_id) {
+    for ev in valid_buffered {
         if event_tx.send(ev).await.is_err() {
             return Ok(StreamExitReason::ReceiverClosed);
         }
@@ -551,7 +585,8 @@ mod tests {
             },
         ];
 
-        let filtered = filter_buffered_deltas(buffered, 100);
+        let filtered = filter_buffered_deltas(buffered, 100)
+            .expect("Kesintisiz delta dizisi başarılı olmalı");
         assert_eq!(filtered.len(), 2);
         match &filtered[0] {
             MarketEvent::DepthDelta {
@@ -559,5 +594,22 @@ mod tests {
             } => assert_eq!(*final_update_id, 105),
             other => panic!("Beklenmeyen olay: {:?}", other),
         }
+    }
+
+    #[test]
+    fn test_filter_buffered_deltas_detects_sequence_gap() {
+        let buffered = vec![MarketEvent::DepthDelta {
+            symbol: "BTCUSDT".to_string(),
+            first_update_id: 105, // 100 + 1 = 101 olmalıydı, arada boşluk (gap) var!
+            final_update_id: 110,
+            bids: vec![(68400.0, 2.0)],
+            asks: vec![],
+        }];
+
+        let result = filter_buffered_deltas(buffered, 100);
+        assert!(
+            result.is_err(),
+            "first_update_id > snapshot_last_update_id + 1 durumunda sequence gap hatası dönmeli"
+        );
     }
 }
