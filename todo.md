@@ -5,8 +5,8 @@ Bu doküman, [README.md](file:///c:/Users/efe/Desktop/spoofhound/spoofhound/READ
 ---
 
 ## 📦 Faz 1: Proje Kurulumu ve Temel Mimari (İlk Yapılacaklar)
-- [ ] **1.1. Rust Projesini Başlatma:** `cargo init` ile projeyi oluşturma (Rust 1.80+, Edition 2021).
-- [ ] **1.2. `Cargo.toml` Bağımlılıklarını Tanımlama:**
+- [x] **1.1. Rust Projesini Başlatma:** `cargo init` ile projeyi oluşturma (Rust 1.80+, Edition 2021).
+- [x] **1.2. `Cargo.toml` Bağımlılıklarını Tanımlama:**
   - `tokio` (Asenkron çalışma zamanı, kanallar, zamanlayıcılar)
   - `tokio-tungstenite` & `futures-util` (Düşük gecikmeli WebSocket akışı)
   - `reqwest` (Başlangıç L2 Orderbook REST snapshot'ı için)
@@ -14,7 +14,7 @@ Bu doküman, [README.md](file:///c:/Users/efe/Desktop/spoofhound/spoofhound/READ
   - `ratatui` & `crossterm` (Terminal kullanıcı arayüzü ve klavye kontrolleri)
   - `chrono` (Milisaniye hassasiyetli `[HH:MM:SS.mmm]` zaman damgaları)
   - `anyhow` / `thiserror` (Hata yönetimi)
-- [ ] **1.3. Modüler Klasör Yapısını Oluşturma:**
+- [x] **1.3. Modüler Klasör Yapısını Oluşturma:**
   - `src/main.rs` — Uygulama giriş noktası ve görev (task) orkestrasyonu
   - `src/config.rs` — Çalışma zamanı ayarları (`BTCUSDT`, `100ms`, `$500k` filtre eşiği)
   - `src/network.rs` — Borsa WebSocket & REST istemcisi (Sıfır API anahtarı)
