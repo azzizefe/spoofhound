@@ -139,7 +139,7 @@ pub fn parse_ws_message(text: &str) -> Result<Option<MarketEvent>> {
         return Ok(None);
     }
 
-    let payload = if trimmed.starts_with(r#"{"stream""#) || trimmed.contains(r#""data":"#) || trimmed.contains(r#""data": {"#) {
+    let payload = if trimmed.starts_with(r#"{"stream""#) || trimmed.contains(r#""data":"#) {
         match serde_json::from_str::<CombinedStreamEnvelope>(trimmed) {
             Ok(envelope) => envelope.data,
             Err(_) => return Ok(None),
