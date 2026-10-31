@@ -387,7 +387,8 @@ async fn stream_single_symbol(
             snap_res = &mut snapshot_fut => {
                 snapshot_event = Some(snap_res?);
             }
-            ws_msg = ws_read.next() => {
+            ws_res = tokio::time::timeout(WS_READ_TIMEOUT, ws_read.next()) => {
+                let ws_msg = ws_res.context("Snapshot beklenirken WebSocket okuma zaman aşımı")?;
                 match ws_msg {
                     Some(Ok(Message::Text(text))) => {
                         if let Ok(Some(ev)) = parse_ws_message(&text) {
