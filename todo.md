@@ -23,7 +23,7 @@ Bu doküman, [README.md](file:///c:/Users/efe/Desktop/spoofhound/spoofhound/READ
   - `src/ui.rs` — Ratatui tabanlı çift panelli terminal arayüzü
 
 > **💡 Bu Faz Ne İşe Yarar?**
-> Uygulamanın iskeletini ve asenkron altyapısını kurar. Veri çekme (ağ), veri işleme (emir defteri ve anomali tespiti) ve ekran çizimi (TUI) birbirini kilitlemeden (non-blocking) ayrı iş parçacıklarında (async task) çalışabilsin diye temel mimariyi hazırlar.
+> Uygulamanın iskeletini ve asenkron altyısını kurar. Veri çekme (ağ), veri işleme (emir defteri ve anomali tespiti) ve ekran çizimi (TUI) birbirini kilitlemeden (non-blocking) ayrı iş parçacıklarında (async task) çalışabilsin diye temel mimariyi hazırlar.
 >
 > **🚀 Bunu Yaparsak Ne İşe Yarayacak?**
 > Proje derlenebilir (`cargo check` / `cargo run`) hale gelecek. Ağdan saniyede yüzlerce mesaj gelirken arayüzün donmamasını sağlayan `tokio::sync::mpsc` kanal yapısı hazır olacak.
@@ -108,7 +108,7 @@ Bu doküman, [README.md](file:///c:/Users/efe/Desktop/spoofhound/spoofhound/READ
 ---
 
 ## 🖥️ Faz 5: Terminal Arayüzü (Ratatui TUI) ve Kontroller
-- [ ] **5.1. Ana Düzen (Layout) Tasarımı (`ui.rs`):**
+- [x] **5.1. Ana Düzen (Layout) Tasarımı (`ui.rs`):**
   - **Üst Çubuk (Header):** `SpoofHound v0.1.0`, `[ Sembol: BTCUSDT ]`, `[ Akış: 100ms ]`, `[ OBI: -0.64 (DÜŞÜŞ) ]`.
   - **Sol Panel — `📊 CANLI L2 EMİR DEFTERİ (En İyi Alış/Satış)`:**
     - Ask kademeleri (Kırmızı), hacim doluluk barları (`████░░░░░░`), BTC miktarı ve balina duvarı uyarısı (`⚠️`).
@@ -118,7 +118,7 @@ Bu doküman, [README.md](file:///c:/Users/efe/Desktop/spoofhound/spoofhound/READ
     - Zaman damgalı, renklendirilmiş canlı anomali akışı (`[01:02:11.402]`).
   - **Alt Çubuk (Footer):**
     - `├─ [q] Çıkış ── [s] Çift Değiştir ── [f] Filtre Eşiği ($500k) ── [c] Kayıtları Temizle ─┤`
-- [ ] **5.2. Klavye Etkileşimleri:**
+- [x] **5.2. Klavye Etkileşimleri:**
   - `q` / `Esc`: Uygulamadan güvenli çıkış ve terminal ekranını eski haline döndürme.
   - `s`: Popüler pariteler arasında geçiş (`BTCUSDT` → `ETHUSDT` → `SOLUSDT` → `BNBUSDT`) veya sembol giriş penceresi.
   - `f`: Balina filtre eşiğini değiştirme (`$100k` → `$250k` → `$500k` → `$1M` → `$5M`).
@@ -136,9 +136,9 @@ Bu doküman, [README.md](file:///c:/Users/efe/Desktop/spoofhound/spoofhound/READ
 ---
 
 ## 🧪 Faz 6: Test, Simülasyon ve Optimizasyon
-- [ ] **6.1. Birim ve Senaryo Testleri:**
+- [x] **6.1. Birim ve Senaryo Testleri:**
   - Sahte duvar (Spoof) ve gizli emir (Iceberg) algoritmalarını doğrulamak için sentetik emir defteri olaylarıyla `cargo test` senaryoları yazma.
-- [ ] **6.2. Bellek ve Render Performansı:**
+- [x] **6.2. Bellek ve Render Performansı:**
   - IDS kayıt listesini sabit boyutlu bir `VecDeque` (örn. son 200 kayıt) içinde tutarak bellek sızıntısını önleme.
   - TUI ekran yenileme hızını (örn. 30-60 FPS) ağ akışından bağımsız ve akıcı tutma.
 
@@ -163,6 +163,8 @@ Bu doküman, [README.md](file:///c:/Users/efe/Desktop/spoofhound/spoofhound/READ
    - **Ne İşe Yarar?** `BTreeMap` tabanlı sıralı Alış/Satış kademelerini tutar, `100ms` delta güncellemelerini sıra numarası kontrolüyle uygular, değişen kademeleri (`LevelChange`) IDS dedektörü için raporlar, en iyi alış/satış kademelerini balina duvarı (`⚠️`) işaretiyle listeler, anlık Makas (`Spread`) ve **OBI (`[-1.0, +1.0]`)** piyasa yönünü (`YÜKSELİŞ`, `DÜŞÜŞ`, `NÖTR`) hesaplar.
 5. **Faz 4 — Manipülasyon ve Anomali Tespit Motoru Tamamlandı (`src/detector.rs` — PR #5):**
    - **Ne İşe Yarar?** Emir defterindeki kademe değişimlerini (`LevelChange`) ve gerçekleşen işlemleri (`aggTrade`) birleştirerek **👻 Balina Spoofing (Sahte Duvar)**, **🧊 Buzdağı (Iceberg) Gizli Emir** ve **⚖️ Ani OBI Kayması** anomalilerini gerçek zamanlı tespit eder.
+6. **Faz 5 & Faz 6 — Ratatui TUI Arayüzü, Kontroller ve Simülasyon Testleri Tamamlandı (`src/ui.rs`, `src/main.rs` — PR #6):**
+   - **Ne İşe Yarar?** Çift panelli terminal arayüzünü (`📊 CANLI L2 EMİR DEFTERİ` ve `🚨 MANİPÜLASYON & ANOMALİ RADARI`), hacim çubuklarını (`████░░░░░░`), `MAKAS` göstergesini, klavye kısayollarını (`[q]`, `[s]`, `[f]`, `[c]`) ve 20 kapsamlı birim/simülasyon testini birleştirir.
 
 ---
 
@@ -173,16 +175,13 @@ Bu doküman, [README.md](file:///c:/Users/efe/Desktop/spoofhound/spoofhound/READ
 | **`network.rs` (`@depth@100ms` + `@aggTrade`)** ✅ | Borsadaki emir değişimlerini ve gerçekleşen işlemleri 100ms hızında bedava (API anahtarsız) çeker. | Veri gelmez veya sadece emir defteri çekilirse (`aggTrade` olmadan) bir emrin **iptal mi edildiği yoksa gerçekten satıldığı mı** ayırt edilemez. |
 | **`orderbook.rs` (L2 Defter + OBI)** ✅ | Alış/Satış kademelerini sıralar, makası (Spread) ve anlık baskı yönünü (`OBI`) hesaplar. | Fiyat kademeleri karışır, hangi fiyatta duvar olduğu ve piyasanın düşüş/yükseliş baskısı bilinemez. |
 | **`detector.rs` (Spoof & Iceberg IDS)** ✅ | Sahte duvar çeken balinaları (`👻 SPOOF`) ve gizli kurumsal alıcıları (`🧊 ICEBERG`) gerçek zamanlı yakalar. | Uygulama sıradan bir emir defteri görüntüleyicisi olarak kalır; manipülasyon tespiti yapamaz. |
-| **`ui.rs` (Ratatui TUI)** | Verileri hacim barları (`████░░`), uyarı ikonları (`⚠️`) ve canlı IDS loglarıyla terminalde görselleştirir. | Veriler sadece okunması zor ham konsol yazıları (`println!`) olarak akar, kullanılamaz. |
+| **`ui.rs` & `main.rs` (Ratatui TUI)** ✅ | Verileri hacim barları (`████░░`), uyarı ikonları (`⚠️`) ve canlı IDS loglarıyla terminalde görselleştirir. | Veriler sadece okunması zor ham konsol yazıları (`println!`) olarak akar, kullanılamaz. |
 
 ---
 
 ### 🧭 3. Şimdi Sonrasında Ne Yapmalıyız? (Sıradaki Adım)
 
-Faz 1, Faz 2, Faz 3 ve Faz 4 tamamlandığına göre **sıradaki adım Faz 5'i (`feat/phase5-ratatui-tui`) kodlamaktır:**
-
-1. **Adım 1 (Sıradaki — Faz 5):** `src/ui.rs` ve `src/main.rs` ile Ratatui TUI arayüzünü (sol panelde canlı L2 emir defteri + hacim barları + `MAKAS`, sağ panelde IDS anomali radarı) ve klavye kısayollarını (`[q]`, `[s]`, `[f]`, `[c]`) bağlamak.
-2. **Adım 2 (Faz 6):** Uçtan uca simülasyon testleri ve performans ince ayarı yapmak.
+Tüm fazlar (Faz 1 – Faz 6) başarıyla tamamlandı! `cargo run --release` komutu ile canlı terminal arayüzü doğrudan çalıştırılabilir.
 
 ---
 
@@ -196,8 +195,8 @@ Geliştirme sürecinde hiçbir dosya çakışması (merge conflict) yaşanmamas�
 | **PR #2** ✅ | `feat/phase1-core-setup` | `Cargo.toml`, `src/main.rs`, `src/config.rs` | `PR #1` `main` dalına merge edildikten sonra güncel `main` üzerinden açılır. |
 | **PR #3** ✅ | `feat/phase2-network-ws` | `src/network.rs`, `todo.md` | Sadece WebSocket ve REST veri çekme katmanını kodlar. |
 | **PR #4** ✅ | `feat/phase3-orderbook-obi` | `src/orderbook.rs`, `todo.md` | Sadece yerel L2 Emir Defteri ve OBI matematik motorunu kodlar. |
-| **PR #5** 🚀 | `feat/phase4-ids-detector` | `src/detector.rs`, `todo.md` | Sadece Spoofing ve Iceberg tespit algoritmalarını içerir. |
-| **PR #6** | `feat/phase5-ratatui-tui` | `src/ui.rs`, `src/main.rs`, `todo.md` | Tüm modülleri terminal arayüzünde (TUI) birleştirir ve klavye kısayollarını bağlar. |
+| **PR #5** ✅ | `feat/phase4-ids-detector` | `src/detector.rs`, `todo.md` | Sadece Spoofing ve Iceberg tespit algoritmalarını içerir. |
+| **PR #6** 🚀 | `feat/phase5-ratatui-tui` | `src/ui.rs`, `src/main.rs`, `todo.md` | Tüm modülleri terminal arayüzünde (TUI) birleştirir ve klavye kısayollarını bağlar. |
 
 > **🛡️ Altın Kural (Sıfır Çakışma):**
 > Yeni bir faza geçmeden önce her zaman `git checkout main && git pull origin main` çalıştırılır ve yeni branch güncel `main` üzerinden (`git checkout -b <yeni-branch>`) açılır. Böylece branch'ler arasında asla çakışma (conflict) oluşmaz.

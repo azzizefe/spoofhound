@@ -1,23 +1,694 @@
-use crate::config::AppConfig;
-use crate::detector::AnomalyDetector;
-use crate::orderbook::OrderBook;
+use std::time::{SystemTime, UNIX_EPOCH};
 
-/// Terminal kullanıcı arayüzü (TUI) uygulama durumu.
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use ratatui::{
+    layout::{Alignment, Constraint, Direction, Layout, Rect},
+    style::{Color, Modifier, Style},
+    text::{Line, Span},
+    widgets::{Block, Borders, Paragraph},
+    Frame,
+};
+
+use crate::{
+    config::AppConfig,
+    detector::{AnomalyDetector, AnomalyKind},
+    network::MarketEvent,
+    orderbook::{BookSide, MarketBias, OrderBook},
+};
+
+/// Sol paneldeki hacim çubuğunun (`████░░░░░░`) karakter genişliği.
+pub const VOLUME_BAR_WIDTH: usize = 10;
+
+/// Terminal kullanıcı arayüzü (TUI) uygulama durumu ve orkestrasyon motoru.
 pub struct AppState {
     pub config: AppConfig,
     pub orderbook: OrderBook,
     pub detector: AnomalyDetector,
+    pub status_message: String,
     pub should_quit: bool,
+    pub resync_requested: bool,
 }
 
 impl AppState {
     pub fn new(config: AppConfig) -> Self {
+        let initial_status = format!("{} akışına bağlanılıyor...", config.symbol);
         Self {
             config,
             orderbook: OrderBook::new(),
             detector: AnomalyDetector::new(200),
+            status_message: initial_status,
             should_quit: false,
+            resync_requested: false,
+        }
+    }
+
+    /// Aktif işlem çiftinin baz varlık adını döndürür (örn. `BTCUSDT` -> `BTC`).
+    pub fn base_asset(&self) -> &str {
+        self.config
+            .symbol
+            .strip_suffix("USDT")
+            .or_else(|| self.config.symbol.strip_suffix("USDC"))
+            .or_else(|| self.config.symbol.strip_suffix("BUSD"))
+            .unwrap_or(&self.config.symbol)
+    }
+
+    /// Ağ katmanından (`network.rs`) gelen `MarketEvent` olaylarını emir defteri ve IDS dedektörüne işler.
+    pub fn handle_market_event(
+        &mut self,
+        event: MarketEvent,
+        now_ms: u64,
+        timestamp_label: &str,
+    ) {
+        match event {
+            MarketEvent::DepthSnapshot {
+                symbol,
+                last_update_id,
+                bids,
+                asks,
+            } => {
+                if !symbol.eq_ignore_ascii_case(&self.config.symbol) {
+                    return;
+                }
+                self.orderbook.apply_snapshot(last_update_id, &bids, &asks);
+                self.detector.seed_from_orderbook(
+                    &self.orderbook,
+                    self.config.threshold_usd,
+                    now_ms,
+                );
+                self.status_message = format!("Canlı L2 akışı aktif ({symbol})");
+            }
+            MarketEvent::DepthDelta {
+                symbol,
+                first_update_id,
+                final_update_id,
+                bids,
+                asks,
+            } => {
+                if !symbol.eq_ignore_ascii_case(&self.config.symbol) {
+                    return;
+                }
+                match self
+                    .orderbook
+                    .apply_delta(first_update_id, final_update_id, &bids, &asks)
+                {
+                    Ok(changes) => {
+                        if !changes.is_empty() {
+                            self.detector.on_depth_changes(
+                                &changes,
+                                self.config.threshold_usd,
+                                now_ms,
+                                timestamp_label,
+                            );
+                            let current_obi =
+                                self.orderbook.calculate_obi(self.config.obi_depth);
+                            self.detector
+                                .on_obi_update(current_obi, now_ms, timestamp_label);
+                        }
+                    }
+                    Err(err) => {
+                        self.status_message = format!("Senkronizasyon yenileniyor: {err}");
+                        self.resync_requested = true;
+                    }
+                }
+            }
+            MarketEvent::Trade {
+                symbol,
+                price,
+                quantity,
+                is_buyer_maker,
+                timestamp_ms,
+            } => {
+                if !symbol.eq_ignore_ascii_case(&self.config.symbol) {
+                    return;
+                }
+                let resting_side = if is_buyer_maker {
+                    BookSide::Bid
+                } else {
+                    BookSide::Ask
+                };
+                let visible_qty = self.orderbook.visible_quantity(resting_side, price);
+                let effective_ms = if timestamp_ms > 0 {
+                    timestamp_ms
+                } else {
+                    now_ms
+                };
+                self.detector.on_trade(
+                    price,
+                    quantity,
+                    is_buyer_maker,
+                    visible_qty,
+                    self.config.threshold_usd,
+                    effective_ms,
+                    timestamp_label,
+                );
+            }
+            MarketEvent::Status(status) => {
+                self.status_message = status;
+            }
+        }
+    }
+
+    /// Klavye kısayollarını (`[q]`, `[s]`, `[f]`, `[c]`) işler.
+    ///
+    /// Eğer `[s]` tuşuyla yeni bir işlem çiftine geçildiyse `Some(yeni_sembol)` döndürür.
+    pub fn handle_key_event(&mut self, key: KeyEvent) -> Option<String> {
+        // Windows crossterm hem Press hem Release ürettiği için yalnızca Press olaylarını işle
+        if key.kind != KeyEventKind::Press {
+            return None;
+        }
+
+        // Ctrl+C ile güvenli çıkış
+        if key.modifiers.contains(KeyModifiers::CONTROL)
+            && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('C'))
+        {
+            self.should_quit = true;
+            return None;
+        }
+
+        match key.code {
+            KeyCode::Char('q') | KeyCode::Char('Q') | KeyCode::Esc => {
+                self.should_quit = true;
+                None
+            }
+            KeyCode::Char('s') | KeyCode::Char('S') => {
+                let new_symbol = self.config.next_symbol().to_string();
+                self.orderbook.clear();
+                self.detector.reset_all();
+                self.status_message = format!("Parite değiştirildi: {new_symbol} (Snapshot bekleniyor...)");
+                Some(new_symbol)
+            }
+            KeyCode::Char('f') | KeyCode::Char('F') => {
+                let new_threshold = self.config.next_threshold();
+                let now_ms = current_epoch_ms();
+                self.detector
+                    .seed_from_orderbook(&self.orderbook, new_threshold, now_ms);
+                self.status_message = format!(
+                    "Balina filtre eşiği güncellendi: {}",
+                    self.config.formatted_threshold()
+                );
+                None
+            }
+            KeyCode::Char('c') | KeyCode::Char('C') => {
+                self.detector.clear_logs();
+                self.status_message = "IDS anomali kayıtları temizlendi.".to_string();
+                None
+            }
+            _ => None,
         }
     }
 }
 
+/// Sistem saatinden milisaniye cinsinden UNIX zaman damgası üretir.
+pub fn current_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Fiyat değerini binlik ayırıcı virgül ve 2 ondalık basamakla biçimlendirir (örn. `68450.0` -> `"68,450.00"`).
+pub fn format_price_with_commas(price: f64) -> String {
+    if !price.is_finite() || price == 0.0 {
+        return "0.00".to_string();
+    }
+    let formatted = if price.abs() >= 1.0 {
+        format!("{:.2}", price)
+    } else {
+        format!("{:.4}", price)
+    };
+
+    let (int_part, dec_part) = formatted.split_once('.').unwrap_or((&formatted, "00"));
+    let is_neg = int_part.starts_with('-');
+    let digits = int_part.trim_start_matches('-');
+
+    let mut with_commas = String::with_capacity(digits.len() + digits.len() / 3);
+    for (idx, ch) in digits.chars().rev().enumerate() {
+        if idx > 0 && idx % 3 == 0 {
+            with_commas.push(',');
+        }
+        with_commas.push(ch);
+    }
+    let int_reversed: String = with_commas.chars().rev().collect();
+
+    if is_neg {
+        format!("-{int_reversed}.{dec_part}")
+    } else {
+        format!("{int_reversed}.{dec_part}")
+    }
+}
+
+/// Verilen miktarı maksimum miktara oranlayarak `████░░░░░░` biçiminde hacim çubuğu üretir.
+pub fn render_volume_bar(quantity: f64, max_quantity: f64, width: usize) -> String {
+    if width == 0 {
+        return String::new();
+    }
+    let ratio = if max_quantity > 0.0 && quantity.is_finite() {
+        (quantity / max_quantity).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let mut filled = (ratio * width as f64).round() as usize;
+    if quantity > 0.0 && filled == 0 {
+        filled = 1;
+    }
+    filled = filled.min(width);
+    let empty = width.saturating_sub(filled);
+
+    format!("{}{}", "█".repeat(filled), "░".repeat(empty))
+}
+
+/// SpoofHound çift panelli terminal arayüzünü (`README.md` tasarımına birebir sadık kalarak) çizer.
+pub fn render_ui(frame: &mut Frame, app: &AppState) {
+    let area = frame.area();
+
+    let obi_snap = app.orderbook.obi_snapshot(app.config.obi_depth);
+    let obi_color = match obi_snap.bias {
+        MarketBias::Bullish => Color::Green,
+        MarketBias::Bearish => Color::Red,
+        MarketBias::Neutral => Color::Yellow,
+    };
+
+    let header_title = Line::from(vec![
+        Span::styled(
+            "─ SpoofHound v0.1.0 ",
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::raw("── "),
+        Span::styled(
+            format!("[ Sembol: {} ]", app.config.symbol),
+            Style::default()
+                .fg(Color::White)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::raw(" ── "),
+        Span::styled(
+            format!("[ Akış: {} ]", app.config.stream_interval),
+            Style::default().fg(Color::Green),
+        ),
+        Span::raw(" ──── "),
+        Span::styled(
+            format!("[ OBI: {:+.2} ({}) ] ", obi_snap.obi, obi_snap.bias.label_tr()),
+            Style::default().fg(obi_color).add_modifier(Modifier::BOLD),
+        ),
+    ]);
+
+    let footer_title = Line::from(vec![
+        Span::raw("─ "),
+        Span::styled("[q]", Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
+        Span::raw(" Çıkış ── "),
+        Span::styled("[s]", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
+        Span::raw(" Çift Değiştir ── "),
+        Span::styled("[f]", Style::default().fg(Color::Magenta).add_modifier(Modifier::BOLD)),
+        Span::raw(format!(
+            " Filtre Eşiği ({}) ── ",
+            app.config.formatted_threshold()
+        )),
+        Span::styled("[c]", Style::default().fg(Color::Green).add_modifier(Modifier::BOLD)),
+        Span::raw(" Kayıtları Temizle ─"),
+    ]);
+
+    let outer_block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::DarkGray))
+        .title_top(header_title)
+        .title_bottom(footer_title);
+
+    let inner_area = outer_block.inner(area);
+    frame.render_widget(outer_block, area);
+
+    // İç alanı sol (Canlı L2 Emir Defteri) ve sağ (IDS Radarı) olarak iki eşit sütuna böl
+    let columns = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+        .split(inner_area);
+
+    render_orderbook_panel(frame, columns[0], app);
+    render_ids_radar_panel(frame, columns[1], app);
+}
+
+/// Sol Panel: `📊 CANLI L2 EMİR DEFTERİ (En İyi Alış/Satış)`
+fn render_orderbook_panel(frame: &mut Frame, area: Rect, app: &AppState) {
+    let block = Block::default()
+        .borders(Borders::RIGHT)
+        .border_style(Style::default().fg(Color::DarkGray));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    // Başlık + ayırıcı + MAKAS satırı dışında kalan yüksekliği ASK ve BID arasında paylaştır
+    let available_rows = inner.height.saturating_sub(4) as usize;
+    let depth_per_side = (available_rows / 2).clamp(3, 12);
+
+    let asks = app
+        .orderbook
+        .top_asks(depth_per_side, app.config.threshold_usd);
+    let bids = app
+        .orderbook
+        .top_bids(depth_per_side, app.config.threshold_usd);
+
+    let max_qty = asks
+        .iter()
+        .chain(bids.iter())
+        .map(|lvl| lvl.quantity)
+        .fold(0.0_f64, f64::max);
+
+    let base_asset = app.base_asset();
+    let mut lines: Vec<Line> = Vec::with_capacity(depth_per_side * 2 + 4);
+
+    // Panel Başlığı
+    lines.push(Line::from(Span::styled(
+        " 📊 CANLI L2 EMİR DEFTERİ (En İyi Alış/Satış)",
+        Style::default()
+            .fg(Color::White)
+            .add_modifier(Modifier::BOLD),
+    )));
+    lines.push(Line::from(Span::styled(
+        " ──────────────────────────────────────────",
+        Style::default().fg(Color::DarkGray),
+    )));
+
+    if !app.orderbook.is_synced {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            format!(" ⏳ {}", app.status_message),
+            Style::default().fg(Color::Yellow),
+        )));
+        let paragraph = Paragraph::new(lines).alignment(Alignment::Left);
+        frame.render_widget(paragraph, inner);
+        return;
+    }
+
+    // ASK Kademeleri: En yüksek satış fiyatından en düşük satış fiyatına (MAKAS'a en yakın olan en altta)
+    for level in asks.iter().rev() {
+        let bar = render_volume_bar(level.quantity, max_qty, VOLUME_BAR_WIDTH);
+        let whale_tag = if level.is_whale_wall { " ⚠️" } else { "" };
+        let row_style = if level.is_whale_wall {
+            Style::default()
+                .fg(Color::LightRed)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(Color::Red)
+        };
+
+        lines.push(Line::from(vec![
+            Span::styled(" ASK  ", row_style),
+            Span::styled(
+                format!("{:>10} ", format_price_with_commas(level.price)),
+                row_style,
+            ),
+            Span::styled("│ ", Style::default().fg(Color::DarkGray)),
+            Span::styled(bar, row_style),
+            Span::styled(
+                format!(" {:>7.2} {}{}", level.quantity, base_asset, whale_tag),
+                row_style,
+            ),
+        ]));
+    }
+
+    // Orta Ayırıcı: MAKAS (Spread)
+    let spread_text = match app.orderbook.spread() {
+        Some(spread) => format!(" ─────────────── MAKAS: ${:.2} ─────────────", spread.max(0.0)),
+        None => " ─────────────── MAKAS: -- ────────────────".to_string(),
+    };
+    lines.push(Line::from(Span::styled(
+        spread_text,
+        Style::default()
+            .fg(Color::Yellow)
+            .add_modifier(Modifier::BOLD),
+    )));
+
+    // BID Kademeleri: En yüksek alış fiyatından (MAKAS'a en yakın) aşağı doğru
+    for level in &bids {
+        let bar = render_volume_bar(level.quantity, max_qty, VOLUME_BAR_WIDTH);
+        let whale_tag = if level.is_whale_wall { " ⚠️" } else { "" };
+        let row_style = if level.is_whale_wall {
+            Style::default()
+                .fg(Color::LightGreen)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(Color::Green)
+        };
+
+        lines.push(Line::from(vec![
+            Span::styled(" BID  ", row_style),
+            Span::styled(
+                format!("{:>10} ", format_price_with_commas(level.price)),
+                row_style,
+            ),
+            Span::styled("│ ", Style::default().fg(Color::DarkGray)),
+            Span::styled(bar, row_style),
+            Span::styled(
+                format!(" {:>7.2} {}{}", level.quantity, base_asset, whale_tag),
+                row_style,
+            ),
+        ]));
+    }
+
+    let paragraph = Paragraph::new(lines).alignment(Alignment::Left);
+    frame.render_widget(paragraph, inner);
+}
+
+/// Sağ Panel: `🚨 MANİPÜLASYON & ANOMALİ RADARI (IDS Kaydı)`
+fn render_ids_radar_panel(frame: &mut Frame, area: Rect, app: &AppState) {
+    let mut lines: Vec<Line> = Vec::new();
+
+    lines.push(Line::from(Span::styled(
+        " 🚨 MANİPÜLASYON & ANOMALİ RADARI (IDS Kaydı)",
+        Style::default()
+            .fg(Color::White)
+            .add_modifier(Modifier::BOLD),
+    )));
+    lines.push(Line::from(Span::styled(
+        " ──────────────────────────────────────────",
+        Style::default().fg(Color::DarkGray),
+    )));
+
+    if app.detector.logs.is_empty() {
+        lines.push(Line::from(Span::styled(
+            format!(" 📡 Durum: {}", app.status_message),
+            Style::default().fg(Color::Cyan),
+        )));
+        lines.push(Line::from(Span::styled(
+            format!(
+                " 🛡️  Eşik: {} üzeri balina duvarları ve Iceberg emirleri izleniyor...",
+                app.config.formatted_threshold()
+            ),
+            Style::default().fg(Color::DarkGray),
+        )));
+    } else {
+        let max_entries = ((area.height.saturating_sub(2)) / 4).max(1) as usize;
+        for record in app.detector.logs.iter().take(max_entries) {
+            let headline_color = match record.kind {
+                AnomalyKind::Spoof { .. } => Color::LightRed,
+                AnomalyKind::Iceberg { .. } => Color::Cyan,
+                AnomalyKind::ObiShift { .. } => Color::Yellow,
+            };
+
+            lines.push(Line::from(vec![
+                Span::styled(
+                    format!(" [{}] ", record.timestamp),
+                    Style::default().fg(Color::Gray),
+                ),
+                Span::styled(
+                    record.kind.headline(),
+                    Style::default()
+                        .fg(headline_color)
+                        .add_modifier(Modifier::BOLD),
+                ),
+            ]));
+            lines.push(Line::from(Span::styled(
+                format!("  {}", record.kind.detail_primary()),
+                Style::default().fg(Color::White),
+            )));
+            lines.push(Line::from(Span::styled(
+                format!("     {}", record.kind.detail_secondary()),
+                Style::default().fg(Color::Gray),
+            )));
+            lines.push(Line::from(""));
+        }
+    }
+
+    let paragraph = Paragraph::new(lines).alignment(Alignment::Left);
+    frame.render_widget(paragraph, area);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::{backend::TestBackend, Terminal};
+
+    #[test]
+    fn test_format_price_with_commas() {
+        assert_eq!(format_price_with_commas(68_450.0), "68,450.00");
+        assert_eq!(format_price_with_commas(68_439.5), "68,439.50");
+        assert_eq!(format_price_with_commas(1_234_567.89), "1,234,567.89");
+        assert_eq!(format_price_with_commas(0.5432), "0.5432");
+    }
+
+    #[test]
+    fn test_render_volume_bar() {
+        assert_eq!(render_volume_bar(50.0, 100.0, 10), "█████░░░░░");
+        assert_eq!(render_volume_bar(100.0, 100.0, 10), "██████████");
+        assert_eq!(render_volume_bar(0.0, 100.0, 10), "░░░░░░░░░░");
+        // Küçük pozitif miktarlar en az 1 dolu blok göstermeli
+        assert_eq!(render_volume_bar(1.0, 100.0, 10), "█░░░░░░░░░");
+    }
+
+    #[test]
+    fn test_keyboard_shortcuts_symbol_threshold_clear_and_quit() {
+        let mut app = AppState::new(AppConfig::default());
+        assert_eq!(app.config.symbol, "BTCUSDT");
+        assert_eq!(app.config.threshold_usd, 500_000.0);
+
+        // Windows KeyEventKind::Release olayları yoksayılmalı
+        let release_s = KeyEvent::new_with_kind(
+            KeyCode::Char('s'),
+            KeyModifiers::NONE,
+            KeyEventKind::Release,
+        );
+        assert!(app.handle_key_event(release_s).is_none());
+        assert_eq!(app.config.symbol, "BTCUSDT");
+
+        // [s] tuşuyla parite değişimi
+        let press_s = KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE);
+        let new_sym = app.handle_key_event(press_s);
+        assert_eq!(new_sym.as_deref(), Some("ETHUSDT"));
+        assert_eq!(app.config.symbol, "ETHUSDT");
+
+        // [f] tuşuyla balina filtre eşiği değişimi ($500k -> $1M)
+        let press_f = KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE);
+        app.handle_key_event(press_f);
+        assert_eq!(app.config.threshold_usd, 1_000_000.0);
+        assert_eq!(app.config.formatted_threshold(), "$1M");
+
+        // [c] tuşuyla IDS kayıtlarını temizleme
+        app.detector.on_obi_update(0.5, 1000, "01:00:00.000");
+        app.detector.on_obi_update(-0.5, 1500, "01:00:00.500");
+        assert_eq!(app.detector.logs.len(), 1);
+        let press_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE);
+        app.handle_key_event(press_c);
+        assert!(app.detector.logs.is_empty());
+
+        // [q] tuşuyla çıkış
+        let press_q = KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE);
+        app.handle_key_event(press_q);
+        assert!(app.should_quit);
+    }
+
+    #[test]
+    fn test_end_to_end_market_event_flow_and_tui_render() {
+        let mut app = AppState::new(AppConfig::default());
+
+        // 1. Başlangıç L2 Snapshot uygulanıyor
+        app.handle_market_event(
+            MarketEvent::DepthSnapshot {
+                symbol: "BTCUSDT".to_string(),
+                last_update_id: 100,
+                bids: vec![(68_439.50, 6.20), (68_435.00, 18.90), (68_430.00, 3.50)],
+                asks: vec![(68_440.00, 4.10), (68_445.00, 3.30), (68_450.00, 12.40)],
+            },
+            1_000,
+            "01:02:11.000",
+        );
+        assert!(app.orderbook.is_synced);
+
+        // 2. 68,445.00 ASK kademesine 145.80 BTC balina duvarı ekleniyor
+        app.handle_market_event(
+            MarketEvent::DepthDelta {
+                symbol: "BTCUSDT".to_string(),
+                first_update_id: 101,
+                final_update_id: 101,
+                bids: vec![],
+                asks: vec![(68_445.00, 145.80)],
+            },
+            1_082,
+            "01:02:11.082",
+        );
+
+        // 3. 320ms sonra duvar işlem görmeden çekiliyor -> SPOOF TESPİT EDİLDİ (ASK)
+        app.handle_market_event(
+            MarketEvent::DepthDelta {
+                symbol: "BTCUSDT".to_string(),
+                first_update_id: 102,
+                final_update_id: 102,
+                bids: vec![],
+                asks: vec![(68_445.00, 3.30)],
+            },
+            1_402,
+            "01:02:11.402",
+        );
+        assert!(!app.detector.logs.is_empty());
+
+        // 4. Ratatui TestBackend üzerinde TUI ekranını çiz ve içeriği doğrula
+        let backend = TestBackend::new(100, 20);
+        let mut terminal = Terminal::new(backend).expect("Test terminal oluşturulmalı");
+        terminal
+            .draw(|frame| render_ui(frame, &app))
+            .expect("TUI çizimi başarılı olmalı");
+
+        let buffer = terminal.backend().buffer();
+        let mut rendered_text = String::new();
+        for y in 0..buffer.area.height {
+            for x in 0..buffer.area.width {
+                rendered_text.push_str(buffer[(x, y)].symbol());
+            }
+            rendered_text.push('\n');
+        }
+
+        assert!(rendered_text.contains("SpoofHound v0.1.0"));
+        assert!(rendered_text.contains("Sembol: BTCUSDT"));
+        assert!(rendered_text.contains("CANLI L2 EMİR DEFTERİ"));
+        assert!(rendered_text.contains("MANİPÜLASYON & ANOMALİ RADARI"));
+        assert!(rendered_text.contains("MAKAS: $0.50"));
+        assert!(rendered_text.contains("SPOOF TESPİT EDİLDİ (ASK)"));
+        assert!(rendered_text.contains("Filtre Eşiği ($500k)"));
+    }
+
+    #[test]
+    fn test_iceberg_simulation_and_bounded_log_memory() {
+        let mut app = AppState::new(AppConfig::default());
+
+        app.handle_market_event(
+            MarketEvent::DepthSnapshot {
+                symbol: "BTCUSDT".to_string(),
+                last_update_id: 500,
+                bids: vec![(68_439.50, 2.10)],
+                asks: vec![(68_440.00, 5.00)],
+            },
+            1_000,
+            "01:01:45.000",
+        );
+
+        // Görünür 2.10 BTC Bid kademesine 38.40 BTC satış çarparak gizli alıcıyı (Iceberg) tetikler
+        app.handle_market_event(
+            MarketEvent::Trade {
+                symbol: "BTCUSDT".to_string(),
+                price: 68_439.50,
+                quantity: 38.40,
+                is_buyer_maker: true,
+                timestamp_ms: 1_110,
+            },
+            1_110,
+            "01:01:45.110",
+        );
+
+        assert_eq!(app.detector.logs.len(), 1);
+        assert_eq!(
+            app.detector.logs[0].kind.headline(),
+            "🧊 ICEBERG TESPİT EDİLDİ (BID)"
+        );
+
+        // Bellek sızıntısı koruması: 250 kayıt eklendiğinde VecDeque boyutu max_logs (200) sınırını aşmamalı
+        for i in 0..250 {
+            app.detector.push_record(crate::detector::AnomalyRecord {
+                timestamp: format!("01:02:{:02}.000", i % 60),
+                kind: AnomalyKind::ObiShift {
+                    previous_obi: 0.40,
+                    current_obi: -0.50,
+                },
+            });
+        }
+        assert_eq!(app.detector.logs.len(), 200);
+    }
+}
