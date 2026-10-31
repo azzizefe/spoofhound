@@ -1,7 +1,41 @@
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
+
+use chrono::Local;
+
+use crate::orderbook::{BookSide, LevelChange, OrderedPrice, OrderBook};
+
+/// Spoofing tespiti için maksimum duvar ömrü (milisaniye).
+/// Bu süreden daha kısa sürede iptal edilen balina duvarları Spoof adayıdır.
+pub const DEFAULT_MAX_SPOOF_DURATION_MS: u64 = 5_000;
+
+/// Spoofing tespiti için maksimum gerçekleşme (doluluk) oranı yüzdesi (`%`).
+/// Örneğin `%5.0`'dan azı işlem görüp geri kalanı iptal edildiyse sahte duvardır.
+pub const DEFAULT_MAX_SPOOF_FILL_RATE_PCT: f64 = 5.0;
+
+/// Bir duvarın çekilmiş (pulled) sayılması için tepe miktarının en az yüzde kaçının silinmesi gerektiği.
+const MIN_WALL_DROP_RATIO: f64 = 0.70;
+
+/// Iceberg tespiti için gerçekleşen hacmin görünür derinliğe minimum oranı (çarpan).
+pub const DEFAULT_ICEBERG_MULTIPLIER: f64 = 3.0;
+
+/// Iceberg izleme penceresi süresi (milisaniye).
+const ICEBERG_WINDOW_MS: u64 = 30_000;
+
+/// Ani OBI kayması alarmı için minimum değişim miktarı (`|ΔOBI|`).
+pub const DEFAULT_OBI_SHIFT_DELTA: f64 = 0.70;
+
+/// OBI kayması izleme penceresi süresi (milisaniye).
+const OBI_WINDOW_MS: u64 = 5_000;
+
+/// OBI kayması tekrar alarmı için bekleme süresi (milisaniye).
+const OBI_ALERT_COOLDOWN_MS: u64 = 3_000;
+
+/// İzleme tablolarındaki (TrackedWall / IcebergState) eski kayıtları temizleme sınırı.
+const MAX_TRACKED_LEVELS: usize = 1_000;
+const STALE_LEVEL_TTL_MS: u64 = 60_000;
 
 /// Emir yönü (Alış veya Satış kademesi).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Side {
     Bid,
     Ask,
@@ -16,12 +50,22 @@ impl Side {
     }
 }
 
+impl From<BookSide> for Side {
+    fn from(side: BookSide) -> Self {
+        match side {
+            BookSide::Bid => Side::Bid,
+            BookSide::Ask => Side::Ask,
+        }
+    }
+}
+
 /// Tespit edilen piyasa anomalisi türü.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum AnomalyKind {
     /// 👻 Balina Spoofing (Sahte Duvar Çekilmesi)
     Spoof {
         side: Side,
+        price: f64,
         pulled_qty: f64,
         notional_usd: f64,
         duration_ms: u64,
@@ -30,6 +74,7 @@ pub enum AnomalyKind {
     /// 🧊 Buzdağı (Iceberg) Gizli Emir
     Iceberg {
         side: Side,
+        price: f64,
         visible_qty: f64,
         executed_qty: f64,
     },
@@ -40,30 +85,638 @@ pub enum AnomalyKind {
     },
 }
 
+impl AnomalyKind {
+    /// TUI IDS radarı için birinci satır başlık metnini üretir.
+    pub fn headline(&self) -> String {
+        match self {
+            AnomalyKind::Spoof { side, .. } => {
+                format!("👻 SPOOF TESPİT EDİLDİ ({})", side.as_str())
+            }
+            AnomalyKind::Iceberg { side, .. } => {
+                format!("🧊 ICEBERG TESPİT EDİLDİ ({})", side.as_str())
+            }
+            AnomalyKind::ObiShift { .. } => "⚖️ ANİ OBI KAYMASI TESPİT EDİLDİ".to_string(),
+        }
+    }
+
+    /// TUI IDS radarı için ağaç yapısındaki (`└─ ...`) birinci detay satırını üretir.
+    pub fn detail_primary(&self) -> String {
+        match self {
+            AnomalyKind::Spoof {
+                pulled_qty,
+                notional_usd,
+                duration_ms,
+                ..
+            } => {
+                format!(
+                    "└─ {:.1} BTC ({}) {}ms'de çekildi",
+                    pulled_qty,
+                    format_usd_compact(*notional_usd),
+                    duration_ms
+                )
+            }
+            AnomalyKind::Iceberg {
+                visible_qty,
+                executed_qty,
+                ..
+            } => {
+                format!(
+                    "└─ Görünür: {:.1} BTC | Gerçekleşen: {:.1} BTC",
+                    visible_qty, executed_qty
+                )
+            }
+            AnomalyKind::ObiShift {
+                previous_obi,
+                current_obi,
+            } => {
+                format!(
+                    "└─ OBI {:+.2} seviyesinden {:+.2} seviyesine kaydı",
+                    previous_obi, current_obi
+                )
+            }
+        }
+    }
+
+    /// TUI IDS radarı için ikinci detay/yorum satırını üretir.
+    pub fn detail_secondary(&self) -> String {
+        match self {
+            AnomalyKind::Spoof {
+                side,
+                fill_rate_pct,
+                ..
+            } => {
+                let trap_label = match side {
+                    Side::Ask => "Yükseliş Tuzağı!",
+                    Side::Bid => "Düşüş Tuzağı!",
+                };
+                format!("Doluluk: {:.1}% -> {}", fill_rate_pct, trap_label)
+            }
+            AnomalyKind::Iceberg { side, .. } => match side {
+                Side::Bid => "Gizli alıcı satış baskısını emiyor.".to_string(),
+                Side::Ask => "Gizli satıcı alış baskısını emiyor.".to_string(),
+            },
+            AnomalyKind::ObiShift { current_obi, .. } => {
+                if *current_obi >= 0.0 {
+                    "Alıcı baskısı aniden kontrolü ele aldı.".to_string()
+                } else {
+                    "Satıcı baskısı aniden kontrolü ele aldı.".to_string()
+                }
+            }
+        }
+    }
+}
+
+/// Dolar tutarını `$9.7M` veya `$500k` biçiminde kısaltarak biçimlendirir.
+pub fn format_usd_compact(usd: f64) -> String {
+    let abs = usd.abs();
+    if abs >= 1_000_000.0 {
+        format!("${:.1}M", usd / 1_000_000.0)
+    } else if abs >= 1_000.0 {
+        format!("${:.0}k", usd / 1_000.0)
+    } else {
+        format!("${:.0}", usd)
+    }
+}
+
 /// IDS Radarı üzerinde gösterilecek tek bir anomali kaydı.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct AnomalyRecord {
     pub timestamp: String,
     pub kind: AnomalyKind,
 }
 
+/// Spoofing tespiti için izlenen büyük limit emir duvarı.
+#[derive(Debug, Clone)]
+pub struct TrackedWall {
+    pub side: Side,
+    pub price: f64,
+    pub peak_qty: f64,
+    pub current_qty: f64,
+    pub executed_qty: f64,
+    pub created_at_ms: u64,
+    pub last_updated_ms: u64,
+}
+
+/// Iceberg tespiti için belirli bir fiyat kademesinde izlenen görünür vs gerçekleşen hacim durumu.
+#[derive(Debug, Clone)]
+pub struct IcebergState {
+    pub side: Side,
+    pub price: f64,
+    pub visible_qty: f64,
+    pub executed_qty: f64,
+    pub window_start_ms: u64,
+    pub last_updated_ms: u64,
+}
+
 /// Manipülasyon ve Anomali Tespit Motoru (IDS).
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct AnomalyDetector {
     pub logs: VecDeque<AnomalyRecord>,
     pub max_logs: usize,
+    pub max_spoof_duration_ms: u64,
+    pub max_spoof_fill_rate_pct: f64,
+    pub iceberg_multiplier: f64,
+    pub obi_shift_delta: f64,
+    tracked_walls: BTreeMap<(Side, OrderedPrice), TrackedWall>,
+    iceberg_states: BTreeMap<(Side, OrderedPrice), IcebergState>,
+    last_obi_anchor: Option<(f64, u64)>,
+    last_obi_alert_ms: Option<u64>,
+}
+
+impl Default for AnomalyDetector {
+    fn default() -> Self {
+        Self::new(200)
+    }
 }
 
 impl AnomalyDetector {
     pub fn new(max_logs: usize) -> Self {
+        let cap = max_logs.max(1);
         Self {
-            logs: VecDeque::with_capacity(max_logs),
-            max_logs,
+            logs: VecDeque::with_capacity(cap),
+            max_logs: cap,
+            max_spoof_duration_ms: DEFAULT_MAX_SPOOF_DURATION_MS,
+            max_spoof_fill_rate_pct: DEFAULT_MAX_SPOOF_FILL_RATE_PCT,
+            iceberg_multiplier: DEFAULT_ICEBERG_MULTIPLIER,
+            obi_shift_delta: DEFAULT_OBI_SHIFT_DELTA,
+            tracked_walls: BTreeMap::new(),
+            iceberg_states: BTreeMap::new(),
+            last_obi_anchor: None,
+            last_obi_alert_ms: None,
         }
     }
 
+    /// Yalnızca IDS günlük kayıtlarını temizler (`[c]` kısayolu için).
     pub fn clear_logs(&mut self) {
         self.logs.clear();
     }
+
+    /// Parite değiştiğinde tüm izleme durumunu ve kayıtları sıfırlar.
+    pub fn reset_all(&mut self) {
+        self.logs.clear();
+        self.tracked_walls.clear();
+        self.iceberg_states.clear();
+        self.last_obi_anchor = None;
+        self.last_obi_alert_ms = None;
+    }
+
+    /// Mevcut sistem saatinden milisaniye hassasiyetli (`HH:MM:SS.mmm`) zaman damgası üretir.
+    pub fn format_now_timestamp() -> String {
+        Local::now().format("%H:%M:%S%.3f").to_string()
+    }
+
+    /// Yeni bir anomali kaydını en üste (en güncel ilk sırada olacak şekilde) ekler
+    /// ve `max_logs` sınırını korur.
+    pub fn push_record(&mut self, record: AnomalyRecord) {
+        if self.logs.len() >= self.max_logs {
+            self.logs.pop_back();
+        }
+        self.logs.push_front(record);
+    }
+
+    /// Başlangıç Snapshot'ı yüklendiğinde balina eşiğini aşan mevcut duvarları izlemeye alır.
+    pub fn seed_from_orderbook(
+        &mut self,
+        book: &OrderBook,
+        threshold_usd: f64,
+        now_ms: u64,
+    ) {
+        self.tracked_walls.clear();
+        self.iceberg_states.clear();
+
+        for (&price_key, &qty) in &book.bids {
+            let price = price_key.0;
+            if price * qty >= threshold_usd {
+                self.tracked_walls.insert(
+                    (Side::Bid, price_key),
+                    TrackedWall {
+                        side: Side::Bid,
+                        price,
+                        peak_qty: qty,
+                        current_qty: qty,
+                        executed_qty: 0.0,
+                        created_at_ms: now_ms,
+                        last_updated_ms: now_ms,
+                    },
+                );
+            }
+        }
+
+        for (&price_key, &qty) in &book.asks {
+            let price = price_key.0;
+            if price * qty >= threshold_usd {
+                self.tracked_walls.insert(
+                    (Side::Ask, price_key),
+                    TrackedWall {
+                        side: Side::Ask,
+                        price,
+                        peak_qty: qty,
+                        current_qty: qty,
+                        executed_qty: 0.0,
+                        created_at_ms: now_ms,
+                        last_updated_ms: now_ms,
+                    },
+                );
+            }
+        }
+    }
+
+    /// `OrderBook::apply_delta` tarafından döndürülen kademe değişimlerini (`LevelChange`) inceler
+    /// ve **👻 Balina Spoofing (Sahte Duvar)** anomalilerini tespit eder.
+    pub fn on_depth_changes(
+        &mut self,
+        changes: &[LevelChange],
+        threshold_usd: f64,
+        now_ms: u64,
+        timestamp_label: &str,
+    ) -> Vec<AnomalyRecord> {
+        let mut detected = Vec::new();
+
+        for change in changes {
+            let side = Side::from(change.side);
+            let price = change.price;
+            if !price.is_finite()
+                || price <= 0.0
+                || !change.new_qty.is_finite()
+                || change.new_qty < 0.0
+            {
+                continue;
+            }
+            let key = (side, OrderedPrice::new(price));
+            let new_notional = price * change.new_qty;
+
+            // Iceberg görünür miktarını güncelle; kademe tamamen tükendiyse sıfırla
+            if change.new_qty > 0.0 {
+                if let Some(ice) = self.iceberg_states.get_mut(&key) {
+                    ice.visible_qty = change.new_qty;
+                    ice.last_updated_ms = now_ms;
+                }
+            } else {
+                self.iceberg_states.remove(&key);
+            }
+
+            // 1. Durum: Kademe zaten bir Balina Duvarı olarak izleniyorsa
+            if let Some(mut wall) = self.tracked_walls.remove(&key) {
+                if change.new_qty >= wall.peak_qty {
+                    // Duvar daha da büyüdü
+                    wall.peak_qty = change.new_qty;
+                    wall.current_qty = change.new_qty;
+                    wall.last_updated_ms = now_ms;
+                    self.tracked_walls.insert(key, wall);
+                    continue;
+                }
+
+                let total_drop = (wall.peak_qty - change.new_qty).max(0.0);
+                let drop_ratio = if wall.peak_qty > 0.0 {
+                    total_drop / wall.peak_qty
+                } else {
+                    0.0
+                };
+
+                // Duvarın önemli bir kısmı (%70+) silindiyse veya duvar eşik altına düştüyse
+                if drop_ratio >= MIN_WALL_DROP_RATIO || new_notional < threshold_usd {
+                    let pulled_qty = (total_drop - wall.executed_qty).max(0.0);
+                    let pulled_notional_usd = pulled_qty * price;
+                    let duration_ms = now_ms.saturating_sub(wall.created_at_ms);
+                    let fill_rate_pct = if wall.peak_qty > 0.0 {
+                        ((wall.executed_qty / wall.peak_qty) * 100.0).clamp(0.0, 100.0)
+                    } else {
+                        0.0
+                    };
+
+                    if pulled_notional_usd >= threshold_usd
+                        && duration_ms <= self.max_spoof_duration_ms
+                        && fill_rate_pct <= self.max_spoof_fill_rate_pct
+                    {
+                        let record = AnomalyRecord {
+                            timestamp: timestamp_label.to_string(),
+                            kind: AnomalyKind::Spoof {
+                                side,
+                                price,
+                                pulled_qty,
+                                notional_usd: pulled_notional_usd,
+                                duration_ms,
+                                fill_rate_pct,
+                            },
+                        };
+                        self.push_record(record.clone());
+                        detected.push(record);
+                    } else if new_notional >= threshold_usd {
+                        // Spoof değil ama hala eşik üzerinde bir miktar kaldıysa yeni referansla izlemeye devam et
+                        wall.peak_qty = change.new_qty;
+                        wall.current_qty = change.new_qty;
+                        wall.executed_qty = 0.0;
+                        wall.created_at_ms = now_ms;
+                        wall.last_updated_ms = now_ms;
+                        self.tracked_walls.insert(key, wall);
+                    }
+                } else {
+                    // Küçük kısmi azalma; duvar hala aktif
+                    wall.current_qty = change.new_qty;
+                    wall.last_updated_ms = now_ms;
+                    self.tracked_walls.insert(key, wall);
+                }
+            } else if new_notional >= threshold_usd {
+                // 2. Durum: Yeni bir Balina Duvarı tahtaya eklendi, izlemeye başla!
+                self.tracked_walls.insert(
+                    key,
+                    TrackedWall {
+                        side,
+                        price,
+                        peak_qty: change.new_qty,
+                        current_qty: change.new_qty,
+                        executed_qty: 0.0,
+                        created_at_ms: now_ms,
+                        last_updated_ms: now_ms,
+                    },
+                );
+            }
+        }
+
+        self.prune_stale_state(now_ms);
+        detected
+    }
+
+    /// Gerçekleşen anlık işlem (`aggTrade`) olayını işler:
+    /// 1. İzlenen balina duvarlarının gerçek doluluk oranını (`executed_qty`) günceller.
+    /// 2. Görünür derinliği aşan gizli **🧊 Buzdağı (Iceberg)** emirlerini tespit eder.
+    pub fn on_trade(
+        &mut self,
+        price: f64,
+        quantity: f64,
+        is_buyer_maker: bool,
+        current_visible_qty: f64,
+        threshold_usd: f64,
+        now_ms: u64,
+        timestamp_label: &str,
+    ) -> Option<AnomalyRecord> {
+        if !price.is_finite() || price <= 0.0 || !quantity.is_finite() || quantity <= 0.0 {
+            return None;
+        }
+
+        // Binance aggTrade kuralı:
+        // - is_buyer_maker == true  -> Piyasa satış emri, tahtada bekleyen ALICI (BID) emrine çarptı.
+        // - is_buyer_maker == false -> Piyasa alış emri, tahtada bekleyen SATICI (ASK) emrine çarptı.
+        let resting_side = if is_buyer_maker { Side::Bid } else { Side::Ask };
+        let key = (resting_side, OrderedPrice::new(price));
+
+        // 1. Bu fiyat kademesinde izlenen bir Balina Duvarı varsa gerçekleşen işlem miktarını ekle
+        if let Some(wall) = self.tracked_walls.get_mut(&key) {
+            wall.executed_qty += quantity;
+            wall.last_updated_ms = now_ms;
+        }
+
+        // 2. Iceberg (Buzdağı) Emir Tespiti
+        let mut trigger_iceberg: Option<(f64, f64)> = None;
+
+        if current_visible_qty > 0.0 {
+            let state = self.iceberg_states.entry(key).or_insert_with(|| IcebergState {
+                side: resting_side,
+                price,
+                visible_qty: current_visible_qty,
+                executed_qty: 0.0,
+                window_start_ms: now_ms,
+                last_updated_ms: now_ms,
+            });
+
+            // Zaman penceresi dolduysa sıfırla
+            if now_ms.saturating_sub(state.window_start_ms) > ICEBERG_WINDOW_MS {
+                state.visible_qty = current_visible_qty;
+                state.executed_qty = 0.0;
+                state.window_start_ms = now_ms;
+            }
+
+            state.visible_qty = current_visible_qty;
+            state.executed_qty += quantity;
+            state.last_updated_ms = now_ms;
+
+            let executed_notional_usd = state.executed_qty * price;
+            if executed_notional_usd >= threshold_usd
+                && state.executed_qty >= state.visible_qty * self.iceberg_multiplier
+            {
+                trigger_iceberg = Some((state.visible_qty, state.executed_qty));
+            }
+        }
+
+        if let Some((vis_qty, exec_qty)) = trigger_iceberg {
+            // Tekrar eden alarmları önlemek için ilgili kademenin sayacını sıfırla
+            self.iceberg_states.remove(&key);
+            let record = AnomalyRecord {
+                timestamp: timestamp_label.to_string(),
+                kind: AnomalyKind::Iceberg {
+                    side: resting_side,
+                    price,
+                    visible_qty: vis_qty,
+                    executed_qty: exec_qty,
+                },
+            };
+            self.push_record(record.clone());
+            return Some(record);
+        }
+
+        None
+    }
+
+    /// Canlı OBI değerini izler ve kısa sürede meydana gelen sert yön değişimlerini
+    /// (**⚖️ Ani OBI Kayması**) tespit eder.
+    pub fn on_obi_update(
+        &mut self,
+        current_obi: f64,
+        now_ms: u64,
+        timestamp_label: &str,
+    ) -> Option<AnomalyRecord> {
+        if !current_obi.is_finite() {
+            return None;
+        }
+
+        let Some((anchor_obi, anchor_ms)) = self.last_obi_anchor else {
+            self.last_obi_anchor = Some((current_obi, now_ms));
+            return None;
+        };
+
+        // Pencere süresi (5 saniye) aşıldıysa referans noktasını güncelle
+        if now_ms.saturating_sub(anchor_ms) > OBI_WINDOW_MS {
+            self.last_obi_anchor = Some((current_obi, now_ms));
+            return None;
+        }
+
+        // Aynı yönde daha uç bir değere ulaşıldıysa tepe/dip referansını güncelle
+        if (anchor_obi >= 0.0 && current_obi > anchor_obi)
+            || (anchor_obi <= 0.0 && current_obi < anchor_obi)
+        {
+            self.last_obi_anchor = Some((current_obi, now_ms));
+            return None;
+        }
+
+        let delta = (current_obi - anchor_obi).abs();
+        let cooldown_ok = self
+            .last_obi_alert_ms
+            .map(|last| now_ms.saturating_sub(last) >= OBI_ALERT_COOLDOWN_MS)
+            .unwrap_or(true);
+
+        if delta >= self.obi_shift_delta && cooldown_ok {
+            self.last_obi_anchor = Some((current_obi, now_ms));
+            self.last_obi_alert_ms = Some(now_ms);
+            let record = AnomalyRecord {
+                timestamp: timestamp_label.to_string(),
+                kind: AnomalyKind::ObiShift {
+                    previous_obi: anchor_obi,
+                    current_obi,
+                },
+            };
+            self.push_record(record.clone());
+            return Some(record);
+        }
+
+        None
+    }
+
+    /// Uzun süreli çalışmalarda bellek sızıntısını önlemek için süresi geçmiş izleme kayıtlarını temizler.
+    fn prune_stale_state(&mut self, now_ms: u64) {
+        if self.tracked_walls.len() > MAX_TRACKED_LEVELS {
+            self.tracked_walls
+                .retain(|_, w| now_ms.saturating_sub(w.last_updated_ms) <= STALE_LEVEL_TTL_MS);
+        }
+        if self.iceberg_states.len() > MAX_TRACKED_LEVELS {
+            self.iceberg_states
+                .retain(|_, s| now_ms.saturating_sub(s.last_updated_ms) <= STALE_LEVEL_TTL_MS);
+        }
+    }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_whale_spoofing_detected_when_pulled_quickly_with_zero_fill() {
+        let mut detector = AnomalyDetector::new(50);
+        let threshold_usd = 500_000.0;
+
+        // 1. Adım: 68,445.00 ASK kademesine 142.5 BTC (~$9.75M) devasa satış duvarı konuluyor (t = 1000ms)
+        let place_wall = vec![LevelChange {
+            side: BookSide::Ask,
+            price: 68_445.0,
+            previous_qty: 3.3,
+            new_qty: 145.8,
+        }];
+        let alerts = detector.on_depth_changes(&place_wall, threshold_usd, 1_000, "01:02:11.082");
+        assert!(alerts.is_empty(), "Duvar ilk konulduğunda alarm üretilmemeli");
+
+        // 2. Adım: 320ms sonra (t = 1320ms) hiç işlem görmeden (Fill rate: %0.0) duvar çekiliyor!
+        let pull_wall = vec![LevelChange {
+            side: BookSide::Ask,
+            price: 68_445.0,
+            previous_qty: 145.8,
+            new_qty: 3.3,
+        }];
+        let alerts = detector.on_depth_changes(&pull_wall, threshold_usd, 1_320, "01:02:11.402");
+        assert_eq!(alerts.len(), 1, "Spoof alarmı üretilmeli");
+
+        let record = &alerts[0];
+        assert_eq!(record.timestamp, "01:02:11.402");
+        assert_eq!(record.kind.headline(), "👻 SPOOF TESPİT EDİLDİ (ASK)");
+        assert!(record.kind.detail_primary().contains("142.5 BTC"));
+        assert!(record.kind.detail_primary().contains("320ms'de çekildi"));
+        assert_eq!(
+            record.kind.detail_secondary(),
+            "Doluluk: 0.0% -> Yükseliş Tuzağı!"
+        );
+    }
+
+    #[test]
+    fn test_wall_consumed_by_real_trades_is_not_flagged_as_spoof() {
+        let mut detector = AnomalyDetector::new(50);
+        let threshold_usd = 500_000.0;
+
+        // 68,445.00 ASK kademesine 20.0 BTC (~$1.36M) duvar konuluyor
+        detector.on_depth_changes(
+            &[LevelChange {
+                side: BookSide::Ask,
+                price: 68_445.0,
+                previous_qty: 0.0,
+                new_qty: 20.0,
+            }],
+            threshold_usd,
+            1_000,
+            "01:00:00.000",
+        );
+
+        // Duvarın 19.0 BTC'lik kısmı gerçek alıcılar tarafından satın alınıyor (is_buyer_maker = false -> Ask yendi)
+        detector.on_trade(
+            68_445.0,
+            19.0,
+            false,
+            1.0,
+            threshold_usd,
+            1_150,
+            "01:00:00.150",
+        );
+
+        // Kademe 0.0'a düşüyor (çünkü gerçek işlemle tükendi, doluluk %95!)
+        let alerts = detector.on_depth_changes(
+            &[LevelChange {
+                side: BookSide::Ask,
+                price: 68_445.0,
+                previous_qty: 20.0,
+                new_qty: 0.0,
+            }],
+            threshold_usd,
+            1_200,
+            "01:00:00.200",
+        );
+
+        assert!(
+            alerts.is_empty(),
+            "Gerçek işlemle dolan emir Spoof olarak işaretlenmemeli!"
+        );
+    }
+
+    #[test]
+    fn test_iceberg_order_detected_when_executed_exceeds_visible_depth() {
+        let mut detector = AnomalyDetector::new(50);
+        let threshold_usd = 500_000.0;
+
+        // README örneği: 68,439.50 BID kademesinde görünür derinlik sadece 2.1 BTC iken
+        // toplam 38.4 BTC satış işlemi emiliyor (is_buyer_maker = true -> Resting Bid emiyor)
+        let record = detector
+            .on_trade(
+                68_439.50,
+                38.4,
+                true,
+                2.1,
+                threshold_usd,
+                2_000,
+                "01:01:45.110",
+            )
+            .expect("Iceberg emri tespit edilmeli");
+
+        assert_eq!(record.timestamp, "01:01:45.110");
+        assert_eq!(record.kind.headline(), "🧊 ICEBERG TESPİT EDİLDİ (BID)");
+        assert_eq!(
+            record.kind.detail_primary(),
+            "└─ Görünür: 2.1 BTC | Gerçekleşen: 38.4 BTC"
+        );
+        assert_eq!(
+            record.kind.detail_secondary(),
+            "Gizli alıcı satış baskısını emiyor."
+        );
+    }
+
+    #[test]
+    fn test_obi_shift_detected_on_rapid_reversal() {
+        let mut detector = AnomalyDetector::new(50);
+
+        // Başlangıç OBI: +0.45 (Yükseliş baskısı)
+        assert!(detector.on_obi_update(0.45, 1_000, "01:05:00.000").is_none());
+
+        // 800ms içinde OBI -0.64'e çöküyor (|ΔOBI| = 1.09 >= 0.70)
+        let shift = detector
+            .on_obi_update(-0.64, 1_800, "01:05:00.800")
+            .expect("Ani OBI kayması tespit edilmeli");
+
+        assert_eq!(shift.kind.headline(), "⚖️ ANİ OBI KAYMASI TESPİT EDİLDİ");
+        assert!(shift.kind.detail_primary().contains("+0.45"));
+        assert!(shift.kind.detail_primary().contains("-0.64"));
+    }
+}
