@@ -102,9 +102,13 @@ $$\text{OBI} = \frac{\sum_{i=1}^{N} V_{\text{bid}, i} - \sum_{i=1}^{N} V_{\text{
 | Tuş | İşlev | Açıklama |
 | :---: | :--- | :--- |
 | **`[q]`** / **`Esc`** / **`Ctrl+C`** | **Çıkış** | Uygulamayı güvenli şekilde kapatır ve terminali eski haline döndürür. |
-| **`[s]`** | **Çift Değiştir** | Canlı WebSocket akışını sırasıyla `BTCUSDT` $\rightarrow$ `ETHUSDT` $\rightarrow$ `SOLUSDT` $\rightarrow$ `BNBUSDT` arasında değiştirir. |
+| **`[e]`** | **Borsa Değiştir** | Canlı veri akışını 4 büyük borsa arasında değiştirir: **`BINANCE`** $\rightarrow$ **`BYBIT`** $\rightarrow$ **`OKX`** $\rightarrow$ **`COINBASE`**. |
+| **`[s]`** / **`[p]`** | **Çift Değiştir** | 32+ popüler parite (`BTC`, `ETH`, `SOL`, `BNB`, `XRP`, `DOGE`, `PEPE`, `SUI`, `WIF`, `ARB` vb.) arasında ileri/geri geçiş yapar. |
+| **`[/]`** | **Canlı Sembol Ara** | Ekran ortasında interaktif arama kutusu açar; yazdığınız herhangi bir coini (örn. `pepe`, `sui`, `ena` $\rightarrow$ `ENAUSDT`) filtreleyip `Enter` ile bağlanır. |
 | **`[f]`** | **Filtre Eşiği** | Balina ve Spoof tespit eşiğini `$100k` $\rightarrow$ `$250k` $\rightarrow$ `$500k` $\rightarrow$ `$1M` $\rightarrow$ `$5M` arasında değiştirir. |
-| **`[c]`** | **Kayıtları Temizle** | Sağ paneldeki IDS anomali geçmişini sıfırlar. |
+| **`[w]`** | **Disk Kaydı (CSV/JSONL)** | Yakalanan anomalilerin `logs/anomalies.csv` ve `logs/anomalies.jsonl` dosyalarına canlı kaydını açıp kapatır. |
+| **`[r]`** | **Geri Sarma (Replay)** | `logs/anomalies.jsonl` dosyasındaki geçmiş anomali kayıtlarını ve istatistikleri IDS radarına geri yükler. |
+| **`[c]`** | **Kayıtları Temizle** | Sağ paneldeki IDS anomali geçmişini ve oturum sayaçlarını sıfırlar. |
 
 ---
 
@@ -112,7 +116,7 @@ $$\text{OBI} = \frac{\sum_{i=1}^{N} V_{\text{bid}, i} - \sum_{i=1}^{N} V_{\text{
 
 ### Gereksinimler
 - **Rust 1.80+** (`cargo` ve `rustc`)
-- İnternet bağlantısı (Binance açık WebSocket ve REST API erişimi için)
+- İnternet bağlantısı (Binance, Bybit, OKX ve Coinbase açık WebSocket/REST erişimi için)
 
 ### 1. Projeyi Klonlayın ve Çalıştırın
 ```bash
@@ -121,10 +125,13 @@ cd spoofhound
 
 # Yüksek performanslı Release modunda canlı başlatma:
 cargo run --release
+
+# Geçmişte kaydedilen anomalileri Replay modunda yükleyerek başlatma:
+cargo run --release -- --replay logs/anomalies.jsonl
 ```
 
 ### 2. Birim ve Simülasyon Testlerini Çalıştırın
-Spoof, Iceberg, OBI kayması, WebSocket senkronizasyonu ve Ratatui TUI çizim motorunu doğrulayan **20 birim ve senaryo testini** çalıştırmak için:
+Spoof, Iceberg, OBI kayması, çoklu borsa (Binance/Bybit/OKX/Coinbase) ayrıştırıcıları, `[/]` sembol arama kutusu, CSV/JSONL Replay motoru ve Ratatui TUI çizimini doğrulayan **29 birim ve senaryo testini** çalıştırmak için:
 ```bash
 cargo test
 ```
@@ -137,12 +144,13 @@ cargo test
 spoofhound/
 ├── Cargo.toml          # Bağımlılıklar (tokio, tokio-tungstenite, reqwest, ratatui, crossterm, serde)
 ├── README.md           # Proje dokümantasyonu ve mimari rehber
-├── todo.md             # 6 fazlık geliştirme yol haritası ve modül açıklamaları
+├── todo.md             # 10 fazlık geliştirme yol haritası ve modül açıklamaları
 └── src/
-    ├── main.rs         # Tokio asenkron görev orkestrasyonu, terminal koruyucu (RAII) ve 30 FPS TUI döngüsü
-    ├── config.rs       # Çalışma zamanı parite ve dolar eşiği yapılandırması
-    ├── network.rs      # Sıfır API anahtarlı Binance WebSocket (@depth@100ms + @aggTrade) ve REST Snapshot istemcisi
+    ├── main.rs         # Tokio asenkron görev orkestrasyonu, --replay CLI desteği, RAII koruyucu ve 30 FPS TUI döngüsü
+    ├── config.rs       # 4 Borsa (Binance, Bybit, OKX, Coinbase), 32+ popüler parite ve dolar eşiği yapılandırması
+    ├── network.rs      # Sıfır API anahtarlı çoklu borsa WebSocket ve REST L2 Snapshot istemcisi
     ├── orderbook.rs    # BTreeMap tabanlı L2 Emir Defteri, Makas (Spread), Balina Duvarı ve OBI motoru
     ├── detector.rs     # 👻 Spoofing, 🧊 Iceberg ve ⚖️ OBI Kayması IDS tespit algoritmaları
-    └── ui.rs           # Ratatui çift panelli terminal arayüzü, hacim barları ve klavye kontrolleri
+    ├── recorder.rs     # CSV/JSONL kalıcı anomali kaydedici, canlı oturum istatistikleri ve Replay okuyucu
+    └── ui.rs           # Ratatui çift panelli TUI, [/] canlı sembol arama penceresi ve klavye kontrolleri
 ```

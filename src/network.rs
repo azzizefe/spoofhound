@@ -1275,5 +1275,49 @@ mod tests {
         let evs = parse_coinbase_ws_message(cb_delta, "BTCUSDT", &mut cb_seq).unwrap();
         assert_eq!(evs.len(), 1);
         assert_eq!(cb_seq, 2);
+
+        // Coinbase match RFC3339 zaman damgası ayrıştırma doğrulaması
+        let cb_match = r#"{
+            "type": "match",
+            "product_id": "BTC-USD",
+            "price": "68440.00",
+            "size": "2.50",
+            "side": "buy",
+            "time": "2024-10-31T21:00:00.500Z"
+        }"#;
+        let match_evs = parse_coinbase_ws_message(cb_match, "BTCUSDT", &mut cb_seq).unwrap();
+        assert_eq!(
+            match_evs[0],
+            MarketEvent::Trade {
+                symbol: "BTCUSDT".to_string(),
+                price: 68440.00,
+                quantity: 2.50,
+                is_buyer_maker: true,
+                timestamp_ms: 1_730_408_400_500,
+            }
+        );
+
+        // OKX trades kanalı ayrıştırma doğrulaması
+        let okx_trade = r#"{
+            "arg": {"channel": "trades", "instId": "BTC-USDT"},
+            "data": [{
+                "instId": "BTC-USDT",
+                "px": "68439.50",
+                "sz": "4.20",
+                "side": "sell",
+                "ts": "1700000000555"
+            }]
+        }"#;
+        let okx_trade_evs = parse_okx_ws_message(okx_trade, "BTCUSDT", &mut okx_seq).unwrap();
+        assert_eq!(
+            okx_trade_evs[0],
+            MarketEvent::Trade {
+                symbol: "BTCUSDT".to_string(),
+                price: 68439.50,
+                quantity: 4.20,
+                is_buyer_maker: true,
+                timestamp_ms: 1_700_000_000_555,
+            }
+        );
     }
 }

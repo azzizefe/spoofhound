@@ -170,7 +170,8 @@ Aşağıdaki 4 yeni faz, **SpoofHound**'u sadece 4 parite izleyen tek borsalı b
 | **PR #6** | `feat/phase5-ratatui-tui` | `src/ui.rs`, `src/main.rs`, `todo.md` | ✅ Merge Edildi |
 | **PR #7** | `feat/phase7-symbol-search` | `src/config.rs`, `src/ui.rs`, `todo.md` (30+ Parite & `[/]` Canlı Sembol Arama) | ✅ Merge Edildi |
 | **PR #8** | `feat/phase8-multi-exchange` | `src/config.rs`, `src/network.rs`, `src/ui.rs`, `src/main.rs`, `todo.md` (Bybit, OKX, Coinbase & `[e]` Geçişi) | ✅ Merge Edildi |
-| **PR #9** | `feat/phase9-recorder-replay` | `src/recorder.rs`, `src/ui.rs`, `src/main.rs`, `.gitignore`, `todo.md` (CSV/JSONL Kayıt, İstatistik & Replay) | 🚀 Açıldı |
+| **PR #9** | `feat/phase9-recorder-replay` | `src/recorder.rs`, `src/ui.rs`, `src/main.rs`, `.gitignore`, `todo.md` (CSV/JSONL Kayıt, İstatistik & Replay) | ✅ Merge Edildi |
+| **PR #10** | `feat/phase10-simulation-tests` | `src/network.rs`, `src/recorder.rs`, `src/ui.rs`, `README.md`, `todo.md` (Simülasyon Testleri & v0.2.0 Dokümantasyon) | 🚀 Açıldı |
 
 > **🛡️ Altın Kural (Sıfır Çakışma):**
 > Yeni bir faza geçmeden önce her zaman `git checkout main && git pull origin main` çalıştırılır ve yeni branch güncel `main` üzerinden (`git checkout -b <yeni-branch>`) açılır.

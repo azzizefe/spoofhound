@@ -1056,4 +1056,72 @@ mod tests {
         }
         assert_eq!(app.detector.logs.len(), 200);
     }
+
+    #[test]
+    fn test_search_modal_render_and_replay_key_simulation() {
+        let mut app = AppState::new(AppConfig::default());
+
+        // [/] ile arama penceresini açıp "pepe" yazalım ve modal popup'ın çizildiğini doğrulayalım
+        app.handle_key_event(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE));
+        for ch in ['p', 'e', 'p', 'e'] {
+            app.handle_key_event(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+
+        let backend = TestBackend::new(120, 24);
+        let mut terminal = Terminal::new(backend).expect("Test terminal oluşturulmalı");
+        terminal
+            .draw(|frame| render_ui(frame, &app))
+            .expect("Arama penceresi çizilmeli");
+
+        let buffer = terminal.backend().buffer();
+        let mut rendered_text = String::new();
+        for y in 0..buffer.area.height {
+            for x in 0..buffer.area.width {
+                rendered_text.push_str(buffer[(x, y)].symbol());
+            }
+            rendered_text.push('\n');
+        }
+        assert!(rendered_text.contains("CANLI SEMBOL ARAMA"));
+        assert!(rendered_text.contains("PEPEUSDT"));
+
+        // Esc ile arama penceresini kapat
+        app.handle_key_event(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(!app.is_searching_symbol);
+
+        // Geçici dosyaya bir anomali kaydedip [r] tuşuyla Replay yüklemesini simüle et
+        let unique_suffix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let temp_dir = std::env::temp_dir().join(format!("spoofhound_ui_replay_{unique_suffix}"));
+        let csv_path = temp_dir.join("anomalies.csv");
+        let jsonl_path = temp_dir.join("anomalies.jsonl");
+
+        app.recorder = AnomalyRecorder::with_paths(&csv_path, &jsonl_path);
+        let sample = crate::detector::AnomalyRecord {
+            timestamp: "03:00:00.000".to_string(),
+            kind: AnomalyKind::Spoof {
+                side: crate::detector::Side::Bid,
+                price: 68_000.0,
+                pulled_qty: 50.0,
+                notional_usd: 3_400_000.0,
+                duration_ms: 400,
+                fill_rate_pct: 0.0,
+            },
+        };
+        app.recorder
+            .record("BINANCE", "BTCUSDT", &sample)
+            .expect("Kayıt başarılı olmalı");
+
+        app.detector.clear_logs();
+        app.recorder.stats.reset();
+        assert!(app.detector.logs.is_empty());
+
+        // [r] tuşuyla Replay dosyasını geri yükle
+        app.handle_key_event(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE));
+        assert_eq!(app.detector.logs.len(), 1);
+        assert_eq!(app.recorder.stats.spoof_count, 1);
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
 }

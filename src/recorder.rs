@@ -420,5 +420,25 @@ mod tests {
 
         let _ = fs::remove_dir_all(&temp_dir);
     }
+
+    #[test]
+    fn test_csv_quote_escaping_and_obi_shift_roundtrip() {
+        let obi_record = AnomalyRecord {
+            timestamp: "02:15:00.100".to_string(),
+            kind: AnomalyKind::ObiShift {
+                previous_obi: 0.52,
+                current_obi: -0.68,
+            },
+        };
+        let entry = PersistedAnomalyEntry::from_record("OKX", "SOLUSDT", &obi_record);
+        assert_eq!(entry.anomaly_type, "OBI_SHIFT");
+        assert_eq!(entry.to_anomaly_record(), obi_record);
+
+        let csv_row = entry.to_csv_row(r#"⚖️ ANİ "OBI" KAYMASI, TEST"#);
+        assert!(
+            csv_row.contains(r#""⚖️ ANİ ""OBI"" KAYMASI; TEST""#),
+            "CSV çift tırnak ve virgül kaçırma (escaping) kurallarına uymalı"
+        );
+    }
 }
 
