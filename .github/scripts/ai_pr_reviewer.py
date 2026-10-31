@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """
-SpoofHound CodeRabbit-Style AI PR Reviewer (Powered by Google Gemini)
-Generates:
-  1. Walkthrough & High-level Summary (Turkish)
-  2. File-by-File Change Summary Table
-  3. Mermaid Architecture / Sequence Diagram
-  4. Review Effort (1-5), Quality Score, Security & Performance Audit
-  5. Actionable Code Suggestions & Inline Pull Request Review Comments
+SpoofHound CodeRabbit Pro AI PR Reviewer (Powered by Google Gemini)
+Features:
+  1. Commit-by-Commit Analysis (inspects every commit in the PR)
+  2. Roadmap / Todo Verification (what was done, what is missing, where bugs are)
+  3. Walkthrough & File-by-File Summary Table + Mermaid Architecture Diagram
+  4. Effort (1-5), Quality Score (0-100), Security & Performance Audit
+  5. Per-Finding "🤖 Prompt for AI Agents" (copy-pasteable prompt for AI coding assistants)
+  6. Master "🤖 All-in-One Prompt for AI Agents" to fix all issues in a single prompt
+  7. Inline Pull Request Review Comments on specific diff lines with `🤖 Prompt for AI Agents`
 """
 
 import json
@@ -33,7 +35,7 @@ def github_request(
     headers = {
         "Authorization": f"Bearer {token}",
         "Accept": accept,
-        "User-Agent": "SpoofHound-AI-Reviewer/2.0",
+        "User-Agent": "SpoofHound-CodeRabbit-Reviewer/3.0",
         "X-GitHub-Api-Version": "2022-11-28",
     }
     data = None
@@ -65,7 +67,6 @@ def discover_gemini_models(api_key: str) -> List[str]:
                 name = m.get("name", "")
                 if "generateContent" in methods and name.startswith("models/gemini-"):
                     short_name = name.replace("models/", "", 1)
-                    # Skip embedding, vision-only, tts, or image-generation models
                     if any(
                         skip in short_name
                         for skip in ["embedding", "imagen", "tts", "audio", "vision", "aqa"]
@@ -73,9 +74,8 @@ def discover_gemini_models(api_key: str) -> List[str]:
                         continue
                     available.append(short_name)
     except Exception as exc:
-        print(f"[WARN] Model listesi alınamadı, varsayılan liste kullanılacak: {exc}")
+        print(f"[WARN] Model listesi alınamadı: {exc}")
 
-    # Priority order keywords
     def model_priority(name: str) -> Tuple[int, str]:
         if "flash" in name and "lite" not in name and "8b" not in name:
             return (0, name)
@@ -85,8 +85,6 @@ def discover_gemini_models(api_key: str) -> List[str]:
             return (2, name)
         return (3, name)
 
-    available.sort(key=model_priority)
-    # Sort descending within each tier so newer versions come first
     tiers: Dict[int, List[str]] = {0: [], 1: [], 2: [], 3: []}
     for m in available:
         tiers[model_priority(m)[0]].append(m)
@@ -115,14 +113,12 @@ def call_gemini_generate(api_key: str, prompt: str) -> Tuple[Dict[str, Any], str
             f"?key={urllib.parse.quote(api_key)}"
         )
         body = {
-            "contents": [{" role": "user", "parts": [{"text": prompt}]}],
+            "contents": [{"role": "user", "parts": [{"text": prompt}]}],
             "generationConfig": {
                 "temperature": 0.2,
                 "responseMimeType": "application/json",
             },
         }
-        # Fix role key without leading space
-        body["contents"][0] = {"role": "user", "parts": [{"text": prompt}]}
 
         try:
             req = urllib.request.Request(
@@ -140,7 +136,6 @@ def call_gemini_generate(api_key: str, prompt: str) -> Tuple[Dict[str, Any], str
                 text = "".join(p.get("text", "") for p in parts).strip()
                 if not text:
                     continue
-                # Strip markdown fences if model wrapped JSON
                 if text.startswith("```"):
                     text = re.sub(r"^```(?:json)?\s*", "", text)
                     text = re.sub(r"\s*```$", "", text)
@@ -177,7 +172,6 @@ def extract_valid_diff_lines(patch: str) -> Set[int]:
             valid_lines.add(current_new_line)
             current_new_line += 1
         elif raw_line.startswith("-") and not raw_line.startswith("---"):
-            # Deleted line in old file; does not advance new line counter
             continue
         else:
             valid_lines.add(current_new_line)
@@ -185,12 +179,47 @@ def extract_valid_diff_lines(patch: str) -> Set[int]:
     return valid_lines
 
 
+def load_repo_context() -> str:
+    """
+    Reads README.md and todo.md from the workspace so the AI reviewer can check
+    if anything in the roadmap/phase was missed or partially implemented.
+    """
+    chunks: List[str] = []
+    for fname in ("todo.md", "README.md"):
+        if os.path.exists(fname):
+            try:
+                with open(fname, "r", encoding="utf-8", errors="replace") as f:
+                    content = f.read()
+                if len(content) > 5000:
+                    content = content[:5000] + "\n...[kısaltıldı]"
+                chunks.append(f"#### `{fname}` İçeriği:\n{content}")
+            except Exception:
+                pass
+    return "\n\n".join(chunks)
+
+
 def build_prompt(
     pr_number: int,
     pr_title: str,
     pr_body: str,
+    commits_data: List[Dict[str, Any]],
     files_data: List[Dict[str, Any]],
+    repo_context: str,
 ) -> str:
+    # Format commits list
+    commit_lines: List[str] = []
+    for c in commits_data:
+        sha = (c.get("sha") or "")[:7]
+        msg = (c.get("commit", {}).get("message") or "").splitlines()[0]
+        author = (
+            c.get("commit", {}).get("author", {}).get("name")
+            or c.get("author", {}).get("login")
+            or "developer"
+        )
+        commit_lines.append(f"- `{sha}` ({author}): {msg}")
+    commits_text = "\n".join(commit_lines) if commit_lines else "- Commit bilgisi bulunamadı"
+
+    # Format file diffs with exact line numbers
     files_prompt_parts: List[str] = []
     for f in files_data:
         filename = f.get("filename", "")
@@ -226,11 +255,17 @@ def build_prompt(
     all_diffs = "\n\n".join(files_prompt_parts)
 
     return f"""Sen **CodeRabbit Pro** seviyesinde çalışan, kıdemli bir Rust, Yüksek Frekanslı Finansal Sistemler (L2 Orderbook, WebSocket, Piyasa Mikroyapısı) ve Yazılım Mimarisi Kod İnceleme Uzmanısın.
-Aşağıdaki Pull Request'i **tamamen Türkçe** olarak, çok detaylı, yapıcı ve profesyonel şekilde incele.
+Aşağıdaki Pull Request'i, içindeki **her bir commit'i**, **değişen her satırı** ve projenin `todo.md` hedeflerini karşılaştırarak **tamamen Türkçe** olarak incele.
 
 ### PR Bilgileri
 - **PR #{pr_number}:** {pr_title}
 - **PR Açıklaması:** {pr_body or "(Açıklama girilmemiş)"}
+
+### PR İçindeki Commit'ler (Tek Tek İncelenecek)
+{commits_text}
+
+### Proje Bağlamı (`todo.md` ve `README.md`)
+{repo_context}
 
 ### Değişen Dosyalar ve Satır Numaralı Diff'ler
 {all_diffs}
@@ -238,14 +273,33 @@ Aşağıdaki Pull Request'i **tamamen Türkçe** olarak, çok detaylı, yapıcı
 ### Görevin
 Lütfen yanıtını **yalnızca geçerli bir JSON nesnesi** olarak döndür. Şema tam olarak şöyle olmalıdır:
 {{
-  "walkthrough": "PR'ın ne yaptığını, mimariye etkisini ve çözdüğü problemi anlatan 1-2 paragraflık kapsamlı Türkçe özet.",
+  "walkthrough": "PR'ın ne yaptığını, mimariye etkisini ve çözdüğü problemi anlatan kapsamlı Türkçe özet.",
   "effort_score": 2,
   "quality_score": 92,
-  "security_summary": "Güvenlik analizi özeti (örn. Bellek güvenliği, API/TLS kullanımı, DoS/bellek şişmesi riskleri).",
-  "performance_summary": "Performans ve gecikme (latency) analizi özeti (örn. 100ms WebSocket işleme, asenkron görev yönetimi, tahsisatlar).",
+  "security_summary": "Güvenlik analizi özeti (Bellek güvenliği, TLS/WSS, hata yönetimi, DoS/bellek şişmesi riskleri).",
+  "performance_summary": "Performans ve gecikme (latency) analizi özeti (100ms WebSocket işleme, asenkron görev yönetimi, tahsisatlar).",
+  "commit_reviews": [
+    {{
+      "sha": "34362f1",
+      "message": "Commit başlığı",
+      "what_was_done": "Bu committe tam olarak ne yapıldı?",
+      "missing_or_bugs": "Bu committe eksik kalan bir şey veya hata riski var mı?"
+    }}
+  ],
+  "completeness_check": {{
+    "completed_items": [
+      "Bu PR'da başarıyla tamamlanan özellik veya görev maddeleri"
+    ],
+    "missing_or_incomplete": [
+      "Hedeflenen fazda veya kodda eksik kalan, unutulan ya da dikkat edilmesi gereken noktalar (yoksa bir sonraki faz için hazırlık notları)"
+    ],
+    "potential_bugs": [
+      "Kodda çalışma zamanında hata üretebilecek edge-case veya bug noktaları"
+    ]
+  }},
   "file_summaries": [
     {{
-      "file": "dosya/yolu.rs",
+      "file": "src/network.rs",
       "change_type": "Eklendi | Güncellendi | Yapılandırma",
       "summary": "Bu dosyada yapılan değişikliklerin net ve teknik özeti."
     }}
@@ -255,22 +309,25 @@ Lütfen yanıtını **yalnızca geçerli bir JSON nesnesi** olarak döndür. Şe
     {{
       "severity": "Kritik | Uyarı | Öneri | İyileştirme",
       "file": "src/network.rs",
-      "line": 42,
-      "title": "Bulgu başlığı",
-      "explanation": "Neden önemli olduğu ve nasıl iyileştirilebileceğinin detaylı açıklaması.",
-      "suggestion_code": "Varsa önerilen düzeltilmiş Rust/YAML kod bloğu, yoksa boş string"
+      "line": 142,
+      "title": "Bulgu başlığı (nerede hata/eksik var)",
+      "explanation": "Neden önemli olduğu, hangi satırda ne sorun olduğu ve nasıl düzeltilmesi gerektiğinin detaylı açıklaması.",
+      "suggestion_code": "Önerilen düzeltilmiş Rust/YAML/Python kod bloğu",
+      "ai_prompt": "Bu sorunu bir AI kodlama ajanına (Antigravity / Cursor / Claude) tek seferde çözdürmek için kopyalanıp yapıştırılacak net Türkçe talimat. Örn: '@[src/network.rs] 140-155. satırlar arasındaki filter_buffered_deltas fonksiyonunda Binance protokolüne göre ilk paketin first_update_id <= last_update_id + 1 kontrolünü ekle ve birim testini güncelle.'"
     }}
   ],
+  "master_ai_prompt": "Bu PR'daki TÜM eksikleri ve iyileştirmeleri bir AI kodlama asistanına (Antigravity / Cursor) tek seferde yaptırmak için kopyalanıp yapıştırılabilecek kapsamlı, dosya ve satır numaralı Türkçe Master Prompt.",
   "positive_highlights": [
-    "Kodda çok iyi uygulanmış mimari veya Rust pratiklerinden 2-4 maddelik övgü/artı yönler."
+    "Kodda çok iyi uygulanmış mimari veya Rust pratiklerinden 2-4 maddelik artı yönler."
   ],
-  "poem": "Değişiklikleri anlatan 4 satırlık esprili, kafiyeli Türkçe PR şiiri (CodeRabbit tarzı)."
+  "poem": "Değişiklikleri anlatan 4 satırlık esprili, kafiyeli Türkçe PR şiiri (CodeRabbit imzası)."
 }}
 
 Kurallar:
-1. `mermaid_diagram` alanında yalnızca `flowchart TD`, `flowchart LR` veya `sequenceDiagram` kullan ve düğüm etiketlerini çift tırnak içine al (örn. `A["WebSocket Akışı"] --> B["Emir Defteri"]`). Başında ```mermaid yazma, sadece diyagram kodunu yaz.
-2. `findings` dizisinde en az 2, en fazla 6 adet somut, teknik ve gerçek satır numaralarına (`L...` ile gösterilen yeni dosya satırlarına) dayanan inceleme noktası üret.
-3. Tüm metinler akıcı ve teknik Türkçe olmalıdır.
+1. `mermaid_diagram` alanında yalnızca `flowchart TD`, `flowchart LR` veya `sequenceDiagram` kullan ve düğüm etiketlerini çift tırnak içine al (örn. `A["WebSocket Akışı"] --> B["Emir Defteri"]`). Başında ```mermaid yazma.
+2. `findings` dizisinde en az 2, en fazla 6 adet somut, teknik ve gerçek satır numaralarına (`L...` ile gösterilen yeni dosya satırlarına) dayanan inceleme noktası üret. Her birinin içinde mutlaka kopyalanabilir `ai_prompt` olsun!
+3. `commit_reviews` içinde PR'daki her commit'i tek tek değerlendir.
+4. `master_ai_prompt` alanı doğrudan kullanıcının kopyalayıp AI asistana yapıştırabileceği netlikte ve dosya/satır referanslı olsun.
 """
 
 
@@ -287,9 +344,12 @@ def format_coderabbit_markdown(
     quality = review.get("quality_score", 90)
     sec_summary = review.get("security_summary", "Herhangi bir güvenlik açığı tespit edilmedi.")
     perf_summary = review.get("performance_summary", "Düşük gecikmeli asenkron yapı uygun.")
+    commit_reviews = review.get("commit_reviews", [])
+    completeness = review.get("completeness_check", {})
     file_summaries = review.get("file_summaries", [])
     mermaid_code = review.get("mermaid_diagram", "").strip()
     findings = review.get("findings", [])
+    master_ai_prompt = review.get("master_ai_prompt", "").strip()
     highlights = review.get("positive_highlights", [])
     poem = review.get("poem", "").strip()
 
@@ -306,6 +366,51 @@ def format_coderabbit_markdown(
         "",
     ]
 
+    # 1. Commit-by-Commit Review Table
+    if commit_reviews:
+        lines.extend(
+            [
+                "### 📜 Commit Bazlı Analiz (Her Commit'te Ne Yapıldı & Eksik/Hata Kontrolü)",
+                "| Commit | Mesaj | Ne Yapıldı? | Eksik veya Hata Riski |",
+                "| :---: | :--- | :--- | :--- |",
+            ]
+        )
+        for cr in commit_reviews:
+            c_sha = cr.get("sha", "")[:7]
+            c_msg = (cr.get("message") or "").replace("|", "\\|").replace("\n", " ")
+            c_done = (cr.get("what_was_done") or "").replace("|", "\\|").replace("\n", " ")
+            c_miss = (cr.get("missing_or_bugs") or "Eksik yok").replace("|", "\\|").replace("\n", " ")
+            lines.append(f"| `{c_sha}` | {c_msg} | {c_done} | {c_miss} |")
+        lines.append("")
+
+    # 2. Completeness & Bug Check (Ne Yapılmış / Eksik Var mı / Nerede Hata Var?)
+    completed_items = completeness.get("completed_items", [])
+    missing_items = completeness.get("missing_or_incomplete", [])
+    potential_bugs = completeness.get("potential_bugs", [])
+    if completed_items or missing_items or potential_bugs:
+        lines.extend(
+            [
+                "### 🎯 Yol Haritası (`todo.md`) & Eksik / Hata Doğrulaması",
+                "",
+            ]
+        )
+        if completed_items:
+            lines.append("**✅ Tamamlananlar (Ne Yapılmış?):**")
+            for item in completed_items:
+                lines.append(f"- ✔️ {item}")
+            lines.append("")
+        if missing_items:
+            lines.append("**⚠️ Eksik Kalanlar / Dikkat Edilmesi Gerekenler (Eksik Var mı?):**")
+            for item in missing_items:
+                lines.append(f"- ⚠️ {item}")
+            lines.append("")
+        if potential_bugs:
+            lines.append("**🐛 Potansiyel Hata Noktaları / Edge-Case'ler (Nerede Hata Var?):**")
+            for item in potential_bugs:
+                lines.append(f"- 🐛 {item}")
+            lines.append("")
+
+    # 3. Changed Files Table
     if file_summaries:
         lines.extend(
             [
@@ -317,12 +422,12 @@ def format_coderabbit_markdown(
         for fs in file_summaries:
             f_path = fs.get("file", "")
             c_type = fs.get("change_type", "Güncellendi")
-            f_sum = fs.get("summary", "").replace("\n", " ")
+            f_sum = fs.get("summary", "").replace("|", "\\|").replace("\n", " ")
             lines.append(f"| `{f_path}` | `{c_type}` | {f_sum} |")
         lines.append("")
 
+    # 4. Mermaid Diagram
     if mermaid_code:
-        # Clean any accidental markdown fences
         mermaid_code = re.sub(r"^```(?:mermaid)?\s*", "", mermaid_code)
         mermaid_code = re.sub(r"\s*```$", "", mermaid_code)
         lines.extend(
@@ -338,6 +443,7 @@ def format_coderabbit_markdown(
             ]
         )
 
+    # 5. Security, Performance & Effort Table
     lines.extend(
         [
             "### 🛡️ Güvenlik, Performans ve İnceleme Karnesi",
@@ -356,8 +462,11 @@ def format_coderabbit_markdown(
             lines.append(f"- ✅ {h}")
         lines.append("")
 
+    # 6. Actionable Findings + Per-Finding AI Agent Prompts
     if findings:
-        lines.append(f"### 🔍 Detaylı Kod İnceleme Bulguları ({len(findings)} Bulgu)")
+        lines.append(
+            f"### 🔍 Detaylı Kod İnceleme Bulguları & AI Agent Promptları ({len(findings)} Bulgu)"
+        )
         lines.append("")
         severity_icons = {
             "Kritik": "🚨",
@@ -373,11 +482,12 @@ def format_coderabbit_markdown(
             title = item.get("title", "İnceleme Notu")
             expl = item.get("explanation", "")
             sug = item.get("suggestion_code", "").strip()
+            ai_prompt = item.get("ai_prompt", "").strip()
 
             loc = f"`{f_name}:{f_line}`" if f_line else f"`{f_name}`"
             lines.extend(
                 [
-                    f"<details open>",
+                    "<details open>",
                     f"<summary>{icon} <b>[{idx}] [{sev}] {title}</b> ({loc})</summary>",
                     "",
                     expl,
@@ -389,14 +499,43 @@ def format_coderabbit_markdown(
                 sug = re.sub(r"\s*```$", "", sug)
                 lines.extend(
                     [
-                        "**Önerilen Kod / İyileştirme:**",
+                        "**🛠️ Önerilen Kod Düzeltmesi:**",
                         "```rust",
                         sug,
                         "```",
+                        "",
+                    ]
+                )
+            if ai_prompt:
+                lines.extend(
+                    [
+                        "<details open>",
+                        "<summary>🤖 <b>Prompt for AI Agents (Kopyala & AI Asistana Yapıştır)</b></summary>",
+                        "",
+                        "```text",
+                        ai_prompt,
+                        "```",
+                        "</details>",
+                        "",
                     ]
                 )
             lines.extend(["</details>", ""])
 
+    # 7. Master All-in-One AI Prompt
+    if master_ai_prompt:
+        lines.extend(
+            [
+                "### 🤖 Tüm Bulguları Tek Seferde Çözen Master AI Agent Promptu",
+                "> Aşağıdaki kutunun sağ üstündeki **Copy** butonuna tıklayıp doğrudan AI kodlama asistanına (Antigravity / Cursor / Claude) yapıştırarak tüm iyileştirmeleri tek seferde uygulatabilirsin:",
+                "",
+                "```text",
+                master_ai_prompt,
+                "```",
+                "",
+            ]
+        )
+
+    # 8. Poem
     if poem:
         poem_formatted = "\n".join(f"> *{l}*" for l in poem.splitlines() if l.strip())
         lines.extend(
@@ -431,9 +570,9 @@ def post_review_to_github(
 ) -> None:
     """
     1. Posts/Updates the main CodeRabbit summary comment on the PR conversation.
-    2. Posts inline review comments on specific changed lines in the 'Files changed' tab!
+    2. Posts inline review comments on specific changed lines in the 'Files changed' tab,
+       each including a collapsible '🤖 Prompt for AI Agents' block!
     """
-    # 1. Check existing issue comments to update or create
     comments_url = f"{GITHUB_API_BASE}/repos/{repo}/issues/{pr_number}/comments?per_page=100"
     existing_comment_id: Optional[int] = None
     try:
@@ -453,7 +592,6 @@ def post_review_to_github(
         github_request("POST", comments_url, token, {"body": summary_markdown})
         print("[INFO] Ana PR inceleme yorumu oluşturuldu.")
 
-    # 2. Build inline review comments for lines that exist in the diff
     inline_comments: List[Dict[str, Any]] = []
     for item in findings:
         f_path = item.get("file", "")
@@ -461,11 +599,10 @@ def post_review_to_github(
         if not isinstance(line_no, int) or f_path not in valid_lines_by_file:
             continue
         if line_no not in valid_lines_by_file[f_path]:
-            # Try nearest valid line within +/- 3 lines
             candidates = [
-                 candidate
+                candidate
                 for candidate in valid_lines_by_file[f_path]
-                if abs(candidate - line_no) <= 3
+                if abs(candidate - line_no) <= 5
             ]
             if not candidates:
                 continue
@@ -475,12 +612,20 @@ def post_review_to_github(
         title = item.get("title", "İnceleme Notu")
         expl = item.get("explanation", "")
         sug = item.get("suggestion_code", "").strip()
+        ai_prompt = item.get("ai_prompt", "").strip()
 
-        inline_body = f"**[{sev}] {title}**\n\n{expl}"
+        inline_body = f"### 🐰 [{sev}] {title}\n\n{expl}"
         if sug:
             sug_clean = re.sub(r"^```[a-zA-Z]*\s*", "", sug)
             sug_clean = re.sub(r"\s*```$", "", sug_clean)
-            inline_body += f"\n\n```rust\n{sug_clean}\n```"
+            inline_body += f"\n\n**🛠️ Önerilen Kod:**\n```rust\n{sug_clean}\n```"
+        if ai_prompt:
+            inline_body += (
+                "\n\n<details open>\n"
+                "<summary>🤖 <b>Prompt for AI Agents (Kopyala & AI Asistana Yapıştır)</b></summary>\n\n"
+                f"```text\n{ai_prompt}\n```\n"
+                "</details>"
+            )
 
         inline_comments.append(
             {
@@ -495,7 +640,10 @@ def post_review_to_github(
         review_url = f"{GITHUB_API_BASE}/repos/{repo}/pulls/{pr_number}/reviews"
         review_payload = {
             "commit_id": head_sha,
-            "body": f"🔎 **SpoofHound AI** tarafından kod satırlarına **{len(inline_comments)} adet satır içi (inline) inceleme notu** eklendi.",
+            "body": (
+                f"🔎 **SpoofHound AI (CodeRabbit Pro Modu)** tarafından kod satırlarına "
+                f"**{len(inline_comments)} adet satır içi (inline) inceleme notu ve AI Agent Promptu** eklendi."
+            ),
             "event": "COMMENT",
             "comments": inline_comments,
         }
@@ -523,7 +671,6 @@ def main() -> int:
     with open(event_path, "r", encoding="utf-8") as f:
         event = json.load(f)
 
-    # Determine PR number from pull_request event or issue_comment event
     pr_number: Optional[int] = None
     if "pull_request" in event:
         pr_number = event["pull_request"].get("number")
@@ -544,6 +691,9 @@ def main() -> int:
     pr_body = pr_data.get("body") or ""
     head_sha = pr_data.get("head", {}).get("sha", "")
 
+    commits_url = f"{GITHUB_API_BASE}/repos/{repo}/pulls/{pr_number}/commits?per_page=50"
+    commits_data = github_request("GET", commits_url, github_token)
+
     files_url = f"{GITHUB_API_BASE}/repos/{repo}/pulls/{pr_number}/files?per_page=50"
     files_data = github_request("GET", files_url, github_token)
 
@@ -554,7 +704,8 @@ def main() -> int:
         if fname and patch:
             valid_lines_by_file[fname] = extract_valid_diff_lines(patch)
 
-    prompt = build_prompt(pr_number, pr_title, pr_body, files_data)
+    repo_context = load_repo_context()
+    prompt = build_prompt(pr_number, pr_title, pr_body, commits_data, files_data, repo_context)
     review_json, model_used = call_gemini_generate(gemini_key, prompt)
 
     summary_md = format_coderabbit_markdown(review_json, model_used, pr_number, head_sha)
