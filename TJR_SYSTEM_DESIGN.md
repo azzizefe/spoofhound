@@ -183,3 +183,4 @@ Mevcut TUI arayüzünü bozmamak için kullanıcıya opsiyonel bir **TJR Smart M
 * **Adım 4: TUI `[m]` Paneli ve Unit Testleri**
   - Ratatui arayüzüne modal/widget olarak eklenmesi.
   - En az 5 adet kapsamlı birim test (`cargo test`) ile simüle edilmiş sweep senaryolarının doğrulanması.
+
