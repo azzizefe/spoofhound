@@ -1,4 +1,4 @@
-/// Varsayılan hızlı geçiş ve arama havuzundaki popüler yüksek hacimli işlem çiftleri (60+ Parite).
+/// Varsayılan hızlı geçiş ve arama havuzundaki popüler yüksek hacimli işlem çiftleri (110+ Parite).
 pub const DEFAULT_POPULAR_SYMBOLS: &[&str] = &[
     // --- Mega-Cap & Blue Chip L1 ---
     "BTCUSDT",
@@ -32,6 +32,17 @@ pub const DEFAULT_POPULAR_SYMBOLS: &[&str] = &[
     "MANTAUSDT",
     "STXUSDT",
     "RUNEUSDT",
+    "EIGENUSDT",
+    "ZROUSDT",
+    "DYMUSDT",
+    "ALTUSDT",
+    "SAGAUSDT",
+    "OMNIUSDT",
+    "TAIKOUSDT",
+    "SCRUSDT",
+    "AXLUSDT",
+    "SAFEUSDT",
+    "KAIAUSDT",
     // --- Yapay Zeka (AI & DePIN & Compute) ---
     "TAOUSDT",
     "FETUSDT",
@@ -39,6 +50,12 @@ pub const DEFAULT_POPULAR_SYMBOLS: &[&str] = &[
     "WLDUSDT",
     "IOUSDT",
     "ARKMUSDT",
+    "GRASSUSDT",
+    "AIOZUSDT",
+    "ATHUSDT",
+    "SPECUSDT",
+    "NOSUSDT",
+    "GLMUSDT",
     // --- Yeni & Çılgın Hacimli Memecoinler (Balina Manipülasyon Cenneti) ---
     "PEPEUSDT",
     "WIFUSDT",
@@ -51,7 +68,17 @@ pub const DEFAULT_POPULAR_SYMBOLS: &[&str] = &[
     "MEWUSDT",
     "TURBOUSDT",
     "BRETTUSDT",
-    // --- DeFi, Restaking & Kurumsal RWA ---
+    "GOATUSDT",
+    "MOODENGUSDT",
+    "SPXUSDT",
+    "DEGENUSDT",
+    "GIGAUSDT",
+    "PONKEUSDT",
+    "SLERFUSDT",
+    "MYROUSDT",
+    "1000SATSUSDT",
+    "ORDIUSDT",
+    // --- DeFi, Restaking, DEX & Kurumsal RWA ---
     "LINKUSDT",
     "UNIUSDT",
     "AAVEUSDT",
@@ -64,12 +91,35 @@ pub const DEFAULT_POPULAR_SYMBOLS: &[&str] = &[
     "PYTHUSDT",
     "RAYUSDT",
     "WUSDT",
+    "JTOUSDT",
+    "CRVUSDT",
+    "MKRUSDT",
+    "SNXUSDT",
+    "DYDXUSDT",
+    "LDOUSDT",
+    "COMPUSDT",
+    "1INCHUSDT",
+    // --- Tarihi Balina Squeeze & Ani Pump/Dump Tokenları ---
+    "TRBUSDT",
+    "BLZUSDT",
+    "GASUSDT",
+    "LOOMUSDT",
+    "BIGTIMEUSDT",
+    // --- Web3 Gaming & Metaverse / NFT ---
+    "IMXUSDT",
+    "BLURUSDT",
+    "PORTALUSDT",
+    "BEAMUSDT",
+    "PIXELUSDT",
+    "XAIUSDT",
+    "GALAUSDT",
     // --- Telegram / Mini-App Ekosistemi ---
     "NOTUSDT",
     "DOGSUSDT",
     "CATIUSDT",
     "HMSTRUSDT",
-    // --- Depolama & Diğer ---
+    // --- Merkeziyetsiz Depolama & Diğer ---
+    "ARUSDT",
     "FILUSDT",
 ];
 
