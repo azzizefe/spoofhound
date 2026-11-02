@@ -289,6 +289,51 @@ impl OrderBook {
         Some((ask_price + bid_price) * 0.5)
     }
 
+    /// Kuant Seviyesi Adaptif Balina Eşiği Hesaplayıcı:
+    ///
+    /// İlk `depth` kademenin ortalama USD derinliğini hesaplar ve `target_usd_base`
+    /// taban eşiğini tahtanın likidite profiline göre dinamik olarak dengeler:
+    ///
+    /// $$\text{Effective Threshold} = \max\left(\text{target\_usd\_base}, 3.5 \times \text{AvgLevelUSD}\right)$$
+    ///
+    /// Bu formül sayesinde tahta sığken kullanıcı tanımlı taban eşik korunur; tahta çok yoğunlaştığında
+    /// ise normal kademelerin yanlışlıkla balina gibi algılanması engellenir.
+    pub fn calculate_dynamic_whale_threshold(&self, depth: usize, target_usd_base: f64) -> f64 {
+        let effective_depth = depth.clamp(1, 20);
+        let mut total_notional = 0.0;
+        let mut count = 0;
+
+        for (k, &qty) in self.bids.iter().rev().take(effective_depth) {
+            total_notional += k.0 * qty;
+            count += 1;
+        }
+
+        for (k, &qty) in self.asks.iter().take(effective_depth) {
+            total_notional += k.0 * qty;
+            count += 1;
+        }
+
+        if count == 0 {
+            return target_usd_base;
+        }
+
+        let avg_level_usd = total_notional / count as f64;
+        let depth_scaled_usd = avg_level_usd * 3.5;
+
+        // Hem taban hedefi hem de kademe ortalamasının 3.5 katını dikkate alarak kuant eşiği belirle
+        target_usd_base.max(depth_scaled_usd).max(10_000.0)
+    }
+
+    /// Verilen USD balina eşiğini o anki orta fiyata bölerek tahmini adet cinsinden karşılığını döndürür.
+    pub fn estimate_whale_qty(&self, whale_threshold_usd: f64) -> Option<f64> {
+        let mid = self.mid_price()?;
+        if mid > 0.0 {
+            Some(whale_threshold_usd / mid)
+        } else {
+            None
+        }
+    }
+
     /// En iyi `depth` adet alış (Bid) kademesini en yüksek fiyattan aşağı doğru sıralı döndürür.
     /// `whale_threshold_usd` değerini aşan kademeleri `is_whale_wall = true` (`⚠️`) olarak işaretler.
     pub fn top_bids(&self, depth: usize, whale_threshold_usd: f64) -> Vec<PriceLevel> {
@@ -503,5 +548,26 @@ mod tests {
         assert!((bull_snap.obi - 0.60).abs() < 1e-6);
         assert_eq!(bull_snap.bias, MarketBias::Bullish);
         assert_eq!(bull_snap.bias.label_tr(), "YÜKSELİŞ");
+    }
+
+    #[test]
+    fn test_dynamic_whale_threshold_and_estimate_qty() {
+        let mut book = OrderBook::new();
+        // BTC paritesi simülasyonu (~$68,000 orta fiyat)
+        book.apply_snapshot(
+            1,
+            &[(68_000.0, 2.0), (67_900.0, 3.0)],
+            &[(68_100.0, 2.5), (68_200.0, 1.5)],
+        );
+
+        let mid = book.mid_price().expect("Mid price hesaplanabilmeli");
+        assert_eq!(mid, 68_050.0);
+
+        // Taban hedef: $100,000
+        let eff_threshold = book.calculate_dynamic_whale_threshold(5, 100_000.0);
+        assert!(eff_threshold >= 100_000.0);
+
+        let est_qty = book.estimate_whale_qty(eff_threshold).expect("Tahmini adet hesaplanmalı");
+        assert!(est_qty > 1.0 && est_qty < 10.0); // ~1.47 BTC
     }
 }

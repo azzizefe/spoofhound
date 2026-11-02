@@ -75,6 +75,45 @@ impl AppState {
             .unwrap_or(&self.config.symbol)
     }
 
+    /// Aktif balina tespit eşiğini (USD) döndürür:
+    /// - Otomatik Mod (`ThresholdMode::Auto`): Tahtadaki likidite derinliği ve fiyata göre dinamik kuant kalibrasyonu.
+    /// - Manuel Mod (`ThresholdMode::Manual`): `[f]` tuşuyla seçilen sabit USD eşiği.
+    pub fn effective_whale_threshold_usd(&self) -> f64 {
+        match self.config.threshold_mode {
+            crate::config::ThresholdMode::Auto => {
+                self.orderbook
+                    .calculate_dynamic_whale_threshold(self.config.obi_depth, self.config.threshold_usd)
+            }
+            crate::config::ThresholdMode::Manual => self.config.threshold_usd,
+        }
+    }
+
+    /// Aktif eşiğin hem yaklaşık adet hem de USD olarak formatlanmış özetini döndürür.
+    pub fn formatted_effective_threshold(&self) -> String {
+        let eff_usd = self.effective_whale_threshold_usd();
+        let base = self.base_asset();
+        let usd_str = if eff_usd >= 1_000_000.0 {
+            format!("${:.1}M", eff_usd / 1_000_000.0)
+        } else {
+            format!("${:.0}k", eff_usd / 1_000.0)
+        };
+
+        if let Some(qty) = self.orderbook.estimate_whale_qty(eff_usd) {
+            let qty_str = if qty >= 1_000_000.0 {
+                format!("{:.2}M", qty / 1_000_000.0)
+            } else if qty >= 1_000.0 {
+                format!("{:.1}k", qty / 1_000.0)
+            } else if qty >= 1.0 {
+                format!("{:.2}", qty)
+            } else {
+                format!("{:.4}", qty)
+            };
+            format!("≥{} {} (~{}) [{}]", qty_str, base, usd_str, self.config.threshold_mode.label_tr())
+        } else {
+            format!("≥{} [{}]", usd_str, self.config.threshold_mode.label_tr())
+        }
+    }
+
     /// Mevcut `search_query` metnine göre filtrelenmiş sembol adaylarını döndürür.
     pub fn current_search_candidates(&self) -> Vec<String> {
         self.config.filter_symbols(&self.search_query)
@@ -116,6 +155,8 @@ impl AppState {
         let ex_str = self.config.exchange.as_str();
         let sym_str = self.config.symbol.clone();
 
+        let effective_threshold_usd = self.effective_whale_threshold_usd();
+
         match event {
             MarketEvent::DepthSnapshot {
                 symbol,
@@ -127,9 +168,10 @@ impl AppState {
                     return;
                 }
                 self.orderbook.apply_snapshot(last_update_id, &bids, &asks);
+                let eff_usd = self.effective_whale_threshold_usd();
                 self.detector.seed_from_orderbook(
                     &self.orderbook,
-                    self.config.threshold_usd,
+                    eff_usd,
                     now_ms,
                 );
                 self.status_message = format!("[{ex_str}] Canlı L2 akışı aktif ({symbol})");
@@ -152,7 +194,7 @@ impl AppState {
                         if !changes.is_empty() {
                             let spoof_alerts = self.detector.on_depth_changes(
                                 &changes,
-                                self.config.threshold_usd,
+                                effective_threshold_usd,
                                 now_ms,
                                 timestamp_label,
                             );
@@ -202,7 +244,7 @@ impl AppState {
                     quantity,
                     is_buyer_maker,
                     visible_qty,
-                    self.config.threshold_usd,
+                    effective_threshold_usd,
                     effective_ms,
                     timestamp_label,
                 ) {
@@ -268,13 +310,27 @@ impl AppState {
                 self.apply_symbol_switch(new_symbol)
             }
             KeyCode::Char('f') | KeyCode::Char('F') => {
-                let new_threshold = self.config.next_threshold();
+                let _new_threshold = self.config.next_threshold();
                 let now_ms = current_epoch_ms();
+                let eff_usd = self.effective_whale_threshold_usd();
                 self.detector
-                    .seed_from_orderbook(&self.orderbook, new_threshold, now_ms);
+                    .seed_from_orderbook(&self.orderbook, eff_usd, now_ms);
                 self.status_message = format!(
                     "Balina filtre eşiği güncellendi: {}",
-                    self.config.formatted_threshold()
+                    self.formatted_effective_threshold()
+                );
+                None
+            }
+            KeyCode::Char('a') | KeyCode::Char('A') => {
+                let new_mode = self.config.toggle_threshold_mode();
+                let now_ms = current_epoch_ms();
+                let eff_usd = self.effective_whale_threshold_usd();
+                self.detector
+                    .seed_from_orderbook(&self.orderbook, eff_usd, now_ms);
+                self.status_message = format!(
+                    "Eşik modu değiştirildi: [{}] — Aktif: {}",
+                    new_mode.label_tr(),
+                    self.formatted_effective_threshold()
                 );
                 None
             }
@@ -491,10 +547,12 @@ pub fn render_ui(frame: &mut Frame, app: &AppState) {
         Span::raw(" Çift ─ "),
         Span::styled("[/]", Style::default().fg(Color::LightCyan).add_modifier(Modifier::BOLD)),
         Span::raw(" Sembol Ara ─ "),
+        Span::styled("[a]", Style::default().fg(Color::LightGreen).add_modifier(Modifier::BOLD)),
+        Span::raw(format!(" Mod ({}) ─ ", app.config.threshold_mode.label_tr())),
         Span::styled("[f]", Style::default().fg(Color::Magenta).add_modifier(Modifier::BOLD)),
         Span::raw(format!(
-            " Filtre Eşiği ({}) ─ ",
-            app.config.formatted_threshold()
+            " Eşik ({}) ─ ",
+            app.formatted_effective_threshold()
         )),
         Span::styled("[w]", Style::default().fg(Color::LightRed).add_modifier(Modifier::BOLD)),
         Span::raw(" Kayıt ─ "),
@@ -539,12 +597,13 @@ fn render_orderbook_panel(frame: &mut Frame, area: Rect, app: &AppState) {
     let available_rows = inner.height.saturating_sub(4) as usize;
     let depth_per_side = (available_rows / 2).clamp(3, 12);
 
+    let effective_threshold = app.effective_whale_threshold_usd();
     let asks = app
         .orderbook
-        .top_asks(depth_per_side, app.config.threshold_usd);
+        .top_asks(depth_per_side, effective_threshold);
     let bids = app
         .orderbook
-        .top_bids(depth_per_side, app.config.threshold_usd);
+        .top_bids(depth_per_side, effective_threshold);
 
     let max_qty = asks
         .iter()
@@ -678,11 +737,12 @@ fn render_ids_radar_panel(frame: &mut Frame, area: Rect, app: &AppState) {
         lines.push(Line::from(Span::styled(
             format!(
                 " 🛡️  Eşik: {} üzeri balina duvarları ve Iceberg emirleri izleniyor...",
-                app.config.formatted_threshold()
+                app.formatted_effective_threshold()
             ),
             Style::default().fg(Color::DarkGray),
         )));
     } else {
+        let base_asset = app.base_asset();
         let max_entries = ((area.height.saturating_sub(3)) / 4).max(1) as usize;
         for record in app.detector.logs.iter().take(max_entries) {
             let headline_color = match record.kind {
@@ -704,7 +764,7 @@ fn render_ids_radar_panel(frame: &mut Frame, area: Rect, app: &AppState) {
                 ),
             ]));
             lines.push(Line::from(Span::styled(
-                format!("  {}", record.kind.detail_primary()),
+                format!("  {}", record.kind.detail_primary_with_asset(base_asset)),
                 Style::default().fg(Color::White),
             )));
             lines.push(Line::from(Span::styled(
@@ -891,7 +951,13 @@ mod tests {
         let press_f = KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE);
         app.handle_key_event(press_f);
         assert_eq!(app.config.threshold_usd, 1_000_000.0);
-        assert_eq!(app.config.formatted_threshold(), "$1M");
+        assert!(app.config.formatted_threshold().contains("$1M"));
+
+        // [a] tuşuyla otomatik/manuel mod geçişi
+        assert_eq!(app.config.threshold_mode, crate::config::ThresholdMode::Auto);
+        let press_a = KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE);
+        app.handle_key_event(press_a);
+        assert_eq!(app.config.threshold_mode, crate::config::ThresholdMode::Manual);
 
         // [c] tuşuyla IDS kayıtlarını temizleme
         app.detector.on_obi_update(0.5, 1000, "01:00:00.000");

@@ -114,6 +114,33 @@ pub fn split_base_quote(symbol: &str) -> (&str, &str) {
     (symbol, "USDT")
 }
 
+/// Balina duvarı filtreleme modu (Otomatik Dinamik Kuant Kalibrasyonu vs Manuel).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThresholdMode {
+    /// Emir defteri likidite derinliğine ve coin fiyatına göre dinamik USD kalibrasyonu.
+    Auto,
+    /// Kullanıcının `[f]` tuşuyla belirlediği sabit dolar ($) eşiği.
+    Manual,
+}
+
+impl ThresholdMode {
+    /// TUI üzerinde gösterilecek Türkçe mod etiketi.
+    pub fn label_tr(&self) -> &'static str {
+        match self {
+            ThresholdMode::Auto => "OTO",
+            ThresholdMode::Manual => "MAN",
+        }
+    }
+
+    /// Modu tersine çevirir (`[a]` tuşu için).
+    pub fn toggle(self) -> Self {
+        match self {
+            ThresholdMode::Auto => ThresholdMode::Manual,
+            ThresholdMode::Manual => ThresholdMode::Auto,
+        }
+    }
+}
+
 /// Ağ katmanının (`network.rs`) dinleyeceği aktif borsa ve sembol hedefi.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StreamTarget {
@@ -140,6 +167,8 @@ pub struct AppConfig {
     pub available_thresholds: Vec<f64>,
     /// Aktif eşik indeksi
     pub threshold_index: usize,
+    /// Balina eşiği çalışma modu (`Auto` veya `Manual`)
+    pub threshold_mode: ThresholdMode,
     /// OBI hesaplamasında dikkate alınacak kademe derinliği
     pub obi_depth: usize,
 }
@@ -161,6 +190,7 @@ impl Default for AppConfig {
             threshold_usd: available_thresholds[2], // Varsayılan: $500k
             available_thresholds,
             threshold_index: 2,
+            threshold_mode: ThresholdMode::Auto, // Faz 11: Varsayılan olarak Akıllı Kuant Modu Açık
             obi_depth: 10,
         }
     }
@@ -288,13 +318,20 @@ impl AppConfig {
         self.threshold_usd
     }
 
-    /// Aktif filtre eşiğini okunabilir metin olarak döndürür (örn. "$500k", "$1M").
+    /// `[a]` tuşuna basıldığında otomatik kalibrasyon ile manuel mod arasında geçiş yapar.
+    pub fn toggle_threshold_mode(&mut self) -> ThresholdMode {
+        self.threshold_mode = self.threshold_mode.toggle();
+        self.threshold_mode
+    }
+
+    /// Aktif filtre eşiğini okunabilir metin olarak döndürür (örn. "$100k [OTO]", "$250k [MAN]").
     pub fn formatted_threshold(&self) -> String {
-        if self.threshold_usd >= 1_000_000.0 {
+        let val_str = if self.threshold_usd >= 1_000_000.0 {
             format!("${:.0}M", self.threshold_usd / 1_000_000.0)
         } else {
             format!("${:.0}k", self.threshold_usd / 1_000.0)
-        }
+        };
+        format!("{} [{}]", val_str, self.threshold_mode.label_tr())
     }
 }
 
