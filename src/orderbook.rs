@@ -106,6 +106,123 @@ impl MarketBias {
     }
 }
 
+/// Gerçek zamanlı Kümülatif Hacim Deltası (CVD) ve 60 saniyelik agresif emir akışı durumu.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CvdTracker {
+    /// Kümülatif piyasa alım ve satım farkı (Dolar cinsinden):
+    /// CVD = Sum(Market Buy USD) - Sum(Market Sell USD)
+    pub cumulative_usd: f64,
+    /// Kümülatif piyasa alım miktarı (USD)
+    pub total_buy_usd: f64,
+    /// Kümülatif piyasa satım miktarı (USD)
+    pub total_sell_usd: f64,
+    /// Son 60 saniyelik kayan penceredeki işlemler: `(timestamp_ms, is_buy, notional_usd)`
+    recent_trades: std::collections::VecDeque<(u64, bool, f64)>,
+}
+
+impl Default for CvdTracker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CvdTracker {
+    pub fn new() -> Self {
+        Self {
+            cumulative_usd: 0.0,
+            total_buy_usd: 0.0,
+            total_sell_usd: 0.0,
+            recent_trades: std::collections::VecDeque::with_capacity(1_000),
+        }
+    }
+
+    /// Yeni bir agresif piyasa işlemini (`Trade`) işler ve CVD'yi günceller.
+    ///
+    /// - `is_buyer_maker == false`: Agresif Piyasa Alıcısı (Taker Buy) -> Delta `+notional`
+    /// - `is_buyer_maker == true`: Agresif Piyasa Satıcısı (Taker Sell) -> Delta `-notional`
+    pub fn on_trade(&mut self, notional_usd: f64, is_buyer_maker: bool, timestamp_ms: u64) {
+        if !notional_usd.is_finite() || notional_usd <= 0.0 {
+            return;
+        }
+
+        let is_taker_buy = !is_buyer_maker;
+        if is_taker_buy {
+            self.cumulative_usd += notional_usd;
+            self.total_buy_usd += notional_usd;
+        } else {
+            self.cumulative_usd -= notional_usd;
+            self.total_sell_usd += notional_usd;
+        }
+
+        self.recent_trades.push_back((timestamp_ms, is_taker_buy, notional_usd));
+        self.prune_stale(timestamp_ms);
+    }
+
+    /// 60 saniyeden eski işlemleri kayan pencereden temizler.
+    pub fn prune_stale(&mut self, now_ms: u64) {
+        let cutoff = now_ms.saturating_sub(60_000);
+        while let Some(&(ts, _, _)) = self.recent_trades.front() {
+            if ts < cutoff {
+                self.recent_trades.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+
+    /// Son 60 saniyedeki alıcı ve satıcı hacim oranını (`(buyer_pct, seller_pct)`) döndürür.
+    /// Eğer işlem yoksa varsayılan `(50.0, 50.0)` döner.
+    pub fn rolling_60s_ratio(&self, now_ms: u64) -> (f64, f64) {
+        let cutoff = now_ms.saturating_sub(60_000);
+        let mut buy_sum = 0.0;
+        let mut sell_sum = 0.0;
+
+        for &(ts, is_buy, notional) in &self.recent_trades {
+            if ts >= cutoff {
+                if is_buy {
+                    buy_sum += notional;
+                } else {
+                    sell_sum += notional;
+                }
+            }
+        }
+
+        let total = buy_sum + sell_sum;
+        if total <= 1e-6 {
+            (50.0, 50.0)
+        } else {
+            let buy_pct = (buy_sum / total) * 100.0;
+            let sell_pct = 100.0 - buy_pct;
+            (buy_pct, sell_pct)
+        }
+    }
+
+    /// CVD sayacını ve kayan pencereyi sıfırlar (`[d]` kısayolu için).
+    pub fn reset(&mut self) {
+        self.cumulative_usd = 0.0;
+        self.total_buy_usd = 0.0;
+        self.total_sell_usd = 0.0;
+        self.recent_trades.clear();
+    }
+
+    /// TUI üzerinde gösterilecek özet metni üretir (örn. `+$1.4M (%68 Alıcı)` veya `-$450k (%38 Alıcı)`).
+    pub fn formatted_summary(&self, now_ms: u64) -> String {
+        let (buy_pct, _) = self.rolling_60s_ratio(now_ms);
+        let abs_val = self.cumulative_usd.abs();
+        let sign = if self.cumulative_usd >= 0.0 { "+" } else { "-" };
+
+        let val_str = if abs_val >= 1_000_000.0 {
+            format!("{sign}${:.1}M", abs_val / 1_000_000.0)
+        } else if abs_val >= 1_000.0 {
+            format!("{sign}${:.0}k", abs_val / 1_000.0)
+        } else {
+            format!("{sign}${:.0}", abs_val)
+        };
+
+        format!("{val_str} ({:.0}% Alıcı)", buy_pct)
+    }
+}
+
 /// Hesaplanan anlık OBI metrik özeti.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ObiSnapshot {
@@ -115,7 +232,7 @@ pub struct ObiSnapshot {
     pub bias: MarketBias,
 }
 
-/// Yerel Seviye 2 (L2) Emir Defteri durumu ve OBI hesaplama motoru.
+/// Yerel Seviye 2 (L2) Emir Defteri durumu, OBI ve CVD hesaplama motoru.
 #[derive(Debug, Default, Clone)]
 pub struct OrderBook {
     pub last_update_id: u64,
@@ -123,6 +240,8 @@ pub struct OrderBook {
     has_applied_delta_since_snapshot: bool,
     pub bids: BTreeMap<OrderedPrice, f64>,
     pub asks: BTreeMap<OrderedPrice, f64>,
+    /// Kümülatif Hacim Deltası takipçisi
+    pub cvd: CvdTracker,
 }
 
 impl OrderBook {
@@ -137,6 +256,7 @@ impl OrderBook {
         self.has_applied_delta_since_snapshot = false;
         self.bids.clear();
         self.asks.clear();
+        self.cvd.reset();
     }
 
     /// REST API'den alınan başlangıç L2 Snapshot verisini emir defterine uygular.
@@ -569,5 +689,31 @@ mod tests {
 
         let est_qty = book.estimate_whale_qty(eff_threshold).expect("Tahmini adet hesaplanmalı");
         assert!(est_qty > 1.0 && est_qty < 10.0); // ~1.47 BTC
+    }
+
+    #[test]
+    fn test_cvd_tracker_calculation_rolling_ratio_and_reset() {
+        let mut cvd = CvdTracker::new();
+        // 1. İşlem: 100,000 USD Taker Buy (is_buyer_maker = false) @ t=1000
+        cvd.on_trade(100_000.0, false, 1_000);
+        assert_eq!(cvd.cumulative_usd, 100_000.0);
+
+        // 2. İşlem: 40,000 USD Taker Sell (is_buyer_maker = true) @ t=2000
+        cvd.on_trade(40_000.0, true, 2_000);
+        assert_eq!(cvd.cumulative_usd, 60_000.0);
+
+        // 60s oranı: Alıcı = 100k / 140k ≈ %71.4, Satıcı ≈ %28.6
+        let (buy_pct, sell_pct) = cvd.rolling_60s_ratio(2_500);
+        assert!(buy_pct > 70.0 && buy_pct < 72.0);
+        assert!(sell_pct > 28.0 && sell_pct < 30.0);
+
+        let summary = cvd.formatted_summary(2_500);
+        assert!(summary.contains("+$60k"));
+        assert!(summary.contains("71% Alıcı"));
+
+        // Reset testi
+        cvd.reset();
+        assert_eq!(cvd.cumulative_usd, 0.0);
+        assert_eq!(cvd.total_buy_usd, 0.0);
     }
 }

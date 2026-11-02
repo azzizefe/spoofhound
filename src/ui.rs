@@ -228,18 +228,23 @@ impl AppState {
                 if !symbol.eq_ignore_ascii_case(&sym_str) {
                     return;
                 }
+                let effective_ms = if timestamp_ms > 0 {
+                    timestamp_ms
+                } else {
+                    now_ms
+                };
+
+                // Kümülatif Hacim Deltasını (CVD) gerçek işlemle güncelle
+                let trade_notional_usd = price * quantity;
+                self.orderbook.cvd.on_trade(trade_notional_usd, is_buyer_maker, effective_ms);
+
                 let resting_side = if is_buyer_maker {
                     BookSide::Bid
                 } else {
                     BookSide::Ask
                 };
                 let visible_qty = self.orderbook.visible_quantity(resting_side, price);
-                let effective_ms = if timestamp_ms > 0 {
-                    timestamp_ms
-                } else {
-                    now_ms
-                };
-                if let Some(iceberg_alert) = self.detector.on_trade(
+                if let Some(trade_alert) = self.detector.on_trade(
                     price,
                     quantity,
                     is_buyer_maker,
@@ -248,7 +253,7 @@ impl AppState {
                     effective_ms,
                     timestamp_label,
                 ) {
-                    let _ = self.recorder.record(ex_str, &sym_str, &iceberg_alert);
+                    let _ = self.recorder.record(ex_str, &sym_str, &trade_alert);
                 }
             }
             MarketEvent::Status(status) => {
@@ -352,10 +357,16 @@ impl AppState {
                 self.load_replay_file(path);
                 None
             }
+            KeyCode::Char('d') | KeyCode::Char('D') => {
+                self.orderbook.cvd.reset();
+                self.status_message = "Kümülatif Hacim Deltası (CVD) sıfırlandı.".to_string();
+                None
+            }
             KeyCode::Char('c') | KeyCode::Char('C') => {
                 self.detector.clear_logs();
                 self.recorder.stats.reset();
-                self.status_message = "IDS anomali kayıtları ve oturum sayaçları temizlendi.".to_string();
+                self.orderbook.cvd.reset();
+                self.status_message = "IDS anomali kayıtları, sayaçlar ve CVD temizlendi.".to_string();
                 None
             }
             _ => None,
@@ -496,12 +507,20 @@ pub fn render_volume_bar(quantity: f64, max_quantity: f64, width: usize) -> Stri
 /// SpoofHound çift panelli terminal arayüzünü (`README.md` tasarımına birebir sadık kalarak) çizer.
 pub fn render_ui(frame: &mut Frame, app: &AppState) {
     let area = frame.area();
+    let now_ms = current_epoch_ms();
 
     let obi_snap = app.orderbook.obi_snapshot(app.config.obi_depth);
     let obi_color = match obi_snap.bias {
         MarketBias::Bullish => Color::Green,
         MarketBias::Bearish => Color::Red,
         MarketBias::Neutral => Color::Yellow,
+    };
+
+    let cvd_text = app.orderbook.cvd.formatted_summary(now_ms);
+    let cvd_color = if app.orderbook.cvd.cumulative_usd >= 0.0 {
+        Color::LightGreen
+    } else {
+        Color::LightRed
     };
 
     let header_title = Line::from(vec![
@@ -527,13 +546,13 @@ pub fn render_ui(frame: &mut Frame, app: &AppState) {
         ),
         Span::raw(" ── "),
         Span::styled(
-            format!("[ Akış: {} ]", app.config.stream_interval),
-            Style::default().fg(Color::Green),
-        ),
-        Span::raw(" ──── "),
-        Span::styled(
-            format!("[ OBI: {:+.2} ({}) ] ", obi_snap.obi, obi_snap.bias.label_tr()),
+            format!("[ OBI: {:+.2} ({}) ]", obi_snap.obi, obi_snap.bias.label_tr()),
             Style::default().fg(obi_color).add_modifier(Modifier::BOLD),
+        ),
+        Span::raw(" ── "),
+        Span::styled(
+            format!("[ CVD: {} ] ", cvd_text),
+            Style::default().fg(cvd_color).add_modifier(Modifier::BOLD),
         ),
     ]);
 
@@ -554,6 +573,8 @@ pub fn render_ui(frame: &mut Frame, app: &AppState) {
             " Eşik ({}) ─ ",
             app.formatted_effective_threshold()
         )),
+        Span::styled("[d]", Style::default().fg(Color::LightCyan).add_modifier(Modifier::BOLD)),
+        Span::raw(" CVD Sıfırla ─ "),
         Span::styled("[w]", Style::default().fg(Color::LightRed).add_modifier(Modifier::BOLD)),
         Span::raw(" Kayıt ─ "),
         Span::styled("[r]", Style::default().fg(Color::Blue).add_modifier(Modifier::BOLD)),
@@ -749,6 +770,7 @@ fn render_ids_radar_panel(frame: &mut Frame, area: Rect, app: &AppState) {
                 AnomalyKind::Spoof { .. } => Color::LightRed,
                 AnomalyKind::Iceberg { .. } => Color::Cyan,
                 AnomalyKind::ObiShift { .. } => Color::Yellow,
+                AnomalyKind::MarketSweep { .. } => Color::LightMagenta,
             };
 
             lines.push(Line::from(vec![
