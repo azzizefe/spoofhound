@@ -242,6 +242,112 @@ Aşağıdaki 5 yeni faz (**Faz 11 – Faz 15**), mevcut çalışan sistemi **hi�
 | **PR #13** | `feat/phase13-liquidity-walls` | `src/orderbook.rs`, `src/ui.rs`, `todo.md` (`🛡️ Destek` & `⚔️ Direnç` Kaleleri) | ✅ Merge Edildi |
 | **PR #14** | `feat/phase14-latency-telemetry` | `src/network.rs`, `src/ui.rs`, `src/main.rs`, `todo.md` (`[l]` Gecikme Takibi & Operasyonel Titizlik) | ✅ Merge Edildi |
 | **PR #15** | `feat/phase15-operational-control-tests` | `src/ui.rs`, `README.md`, `todo.md` (`[Space]` Dondurma, `[?]` Rehber & Testler) | 🚀 Açıldı |
+| **PR #16** | `feat/phase16-whale-fingerprinting` | `src/detector.rs`, `src/ui.rs`, `todo.md` (Balina Algoritma İmzası & Profilleme) | ⏳ Bekliyor |
+| **PR #17** | `feat/phase17-cross-exchange-lead-lag` | `src/network.rs`, `src/orderbook.rs`, `src/ui.rs`, `todo.md` (`[x]` Çapraz Borsa Arbitraj & Fiyat Öncülüğü) | ⏳ Bekliyor |
+| **PR #18** | `feat/phase18-microstructure-regimes` | `src/detector.rs`, `src/ui.rs`, `todo.md` (Short/Long Squeeze & Kurumsal Emilim Rejimi) | ⏳ Bekliyor |
+| **PR #19** | `feat/phase19-audio-visual-alarms` | `src/ui.rs`, `src/config.rs`, `todo.md` (`[b]` Taktik Sesli Zil & Görsel Flaş Alarmı) | ⏳ Bekliyor |
+| **PR #20** | `feat/phase20-shadow-pnl-alpha-engine` | `src/detector.rs`, `src/ui.rs`, `README.md`, `todo.md` (`[t]` Gölge PnL & Canlı Alfa Karnesi) | ⏳ Bekliyor |
 
 > **🛡️ Altın Kural (Sıfır Çakışma):**
 > Yeni bir faza geçmeden önce her zaman `git checkout main && git pull origin main` çalıştırılır ve yeni branch güncel `main` üzerinden (`git checkout -b <yeni-branch>`) açılır.
+
+---
+---
+
+# 🚀 BÖLÜM 4: İleri Düzey Kuant Analitiği, Algoritmik Balina Profilleme ve Alfa Doğrulayıcı (v0.4.0 — Faz 16..20)
+
+Aşağıdaki 5 yeni faz (**Faz 16 – Faz 20**), SpoofHound'un mevcut çalışan sağlam mimarisini **hiç bozmadan**, hiçbir harici ağır kütüphane dayatmadan ve sıfır gecikmeli HFT tasarımına sadık kalarak sistemi gerçek bir kurumsal Kuant Ticaret ve Prop Trading Masası yetenekleriyle donatır:
+1. **Algoritmik Balina Profilleme:** Piyasa yapıcı ve avcı botların iptal hızı ve sipariş geometrisine göre sınıflandırılması,
+2. **Çapraz Borsa Arbitraj & Fiyat Öncülüğü:** 4 borsa arasındaki anlık arbitraj makası ve Lead-Lag liderinin tespiti (`[x]`),
+3. **Mikroyapı Rejimi & Sıkışma Radarı:** OBI, CVD ve likidite erimesi ile Short/Long Squeeze ve kurumsal emilim rejimlerinin belirlenmesi,
+4. **Taktik Sesli & Görsel Alarm Motoru:** Kritik balina manipülasyonlarında terminal zili, görsel flaş ve webhook desteği (`[b]`),
+5. **Gölge PnL & Sinyal Alfa Doğrulayıcı:** Tespit edilen her anomalinin ardından fiyat hareketini takip eden sanal emir simülasyonu ve canlı kâr/zarar oranı (`[t]`).
+
+---
+
+## 🧬 Faz 16: Balina Algoritma İmzası & Profilleyici (Whale Fingerprinting & Ghost Wall Tracker)
+- [ ] **16.1. Algoritmik İmza Kümeleme Motoru (`detector.rs`):**
+  - İptal edilen sahte duvarların (Spoof) ve gizli emirlerin (Iceberg) mikrosaniyelik yaşam döngüsünü (`cancellation_latency_ms`, `order_size_variance`, `depth_distance_bps`) analiz ederek balinanın algoritma türünü belirleme:
+    1. `🤖 HFT Market Maker` (Ultra Hızlı İptal: $\le 150\text{ ms}$, fiyata yakın kademe oyunu)
+    2. `🐋 Kurumsal TWAP/VWAP` (Eşit aralıklı, gizli emilimli Iceberg birikimi)
+    3. `🎣 Katmanlı Avcı (Layering Spoof)` (Aynı anda birden fazla kademeye sahte yığınak yapan avcı)
+- [ ] **16.2. Radar Panelinde Balina İmzası Gösterimi (`ui.rs`):**
+  - IDS anomali kayıtlarının altında balina profilini net bir rozetle gösterme:
+    `[01:02:11.402] 👻 SPOOF TESPİT EDİLDİ (ASK) ── [İmza: 🤖 HFT Market Maker (85ms)]`.
+
+> **💡 Bu Faz Ne İşe Yarar? (Kuant ve Trader Katkısı)**
+> Tahtadaki hareketin arkasında basit bir panikleyen bireysel yatırımcı mı, kurumsal bir fon mu yoksa piyasa yapıcı bot mu olduğunu anında deşifre eder.
+
+---
+
+## ⚡ Faz 17: Çapraz Borsa Arbitraj & Fiyat Öncülüğü Radarı (Lead-Lag & Spread Radar — `[x]` Kısayolu)
+- [ ] **17.1. Çoklu Borsa Çapraz Fiyat İzleyicisi (`network.rs` & `orderbook.rs`):**
+  - Arka planda bağlı olunan borsalar (Binance, Bybit, OKX, Coinbase) arasındaki anlık en iyi alış (Best Bid) ve en iyi satış (Best Ask) makasını ($\Delta P$) hesaplama.
+  - Hangi borsanın fiyat hareketini ilk başlattığını (Lead-Lag Relationship) mikrosaniyelik zaman damgalarıyla tespit ederek "Öncü Borsa" (Price Discovery Leader) etiketleme.
+- [ ] **17.2. Üst Barda Arbitraj Rozeti ve `[x]` Detay Modalı (`ui.rs`):**
+  - Üst barda minimalist özet: `[ ⚡ Arb: +$12.50 (Coinbase Öncü) ]`.
+  - **`[x]`** kısayolu ile tüm 4 borsanın anlık fiyatlarını, makas farklarını ve arbitraj derinliğini gösteren karşılaştırma penceresini açma.
+
+> **💡 Bu Faz Ne İşe Yarar? (Kuant ve Trader Katkısı)**
+> Kriptoda fiyat genellikle kurumsal borsalarda (Coinbase/Binance) önce kırılır, diğer borsalar saniyeler sonra takip eder. Bu faz, trader'a fırtınanın hangi borsadan başladığını göstererek önceden pozisyon alma üstünlüğü sağlar.
+
+---
+
+## 🌪️ Faz 18: Mikroyapı Rejim Tespiti & Sıkışma Radarı (Short/Long Squeeze & Absorption Detector)
+- [ ] **18.1. Piyasa Rejimi Sınıflandırıcı (`detector.rs`):**
+  - OBI (Pasif tahta), CVD (Aktif emir akışı) ve Likidite Kaleleri arasındaki uyuşmazlıkları (divergence) tarayan rejim motoru:
+    1. `💥 SHORT SQUEEZE TEHLİKESİ:` Pasif satış kaleleri hızla çekilirken CVD'de devasa taker alım patlaması.
+    2. `💥 LONG SQUEEZE TEHLİKESİ:` Destek duvarları silinirken taker satışların panikle artması.
+    3. `🛡️ GİZLİ KURUMSAL EMİLİM (Absorption):` Dirençte devasa taker alımlara rağmen fiyatın yukarı gidememesi (gizli büyük satıcı karşılaması).
+    4. `🕳️ LİKİDİTE BOŞLUĞU (Vacuum):` İlk 10 kademedeki toplam derinliğin medyanın %30 altına düşmesi (Flash Crash riski).
+- [ ] **18.2. Sol Panel Canlı Rejim Rozeti (`ui.rs`):**
+  - Emir defterinin üst başlığında dikkat çekici piyasa modu rozeti:
+    `[ REJİM: 💥 SHORT SQUEEZE BEKLENTİSİ ]` veya `[ REJİM: 🛡️ GİZLİ EMİLİM ]`.
+
+> **💡 Bu Faz Ne İşe Yarar? (Kuant ve Trader Katkısı)**
+> Trader'ın sahte kırılımlara (fakeout) atlamasını önler ve piyasanın ne zaman bir squeeze ile patlayacağını önceden haber verir.
+
+---
+
+## 🔔 Faz 19: Taktik Sesli & Görsel Alarm Motoru (Audio Bell & Visual Flash — `[b]` Kısayolu)
+- [ ] **19.1. Düşük Gecikmeli Terminal & Sistem Zili (`ui.rs`):**
+  - Sıfır dış kütüphane bağımlılığı ile ANSI Terminal Bell (`\x07`) ve opsiyonel frekanslı ses sinyali motoru.
+  - Yalnızca kritik önemdeki olaylarda (örneğin $\ge \$1\text{M}$ büyüklüğünde devasa spoofing veya `💥 Whale Market Sweep`) tetiklenen akıllı frekans filtresi (cooldown / spam koruması).
+- [ ] **19.2. `[b]` Kısayolu ve Görsel Flaş (Visual Bell):**
+  - **`[b]`** tuşu ile sesli alarmı açma/kapama (`🔔 Ses: AÇIK (≥$1M)` ⇄ `🔕 Ses: KAPALI`).
+  - Terminal çubuğunda göz alıcı anlık renk değişimi (Visual Flash) ile sessiz çalışan profesyoneller için görsel alarm.
+
+> **💡 Bu Faz Ne İşe Yarar? (Operasyonel Konfor ve Tepki Hızı)**
+> Trader başka bir ekranda grafik incelerken veya başka bir işle meşgulken arkada milyon dolarlık bir manipülasyon olduğunda terminalden anında sesli/görsel uyarı alarak fırsatı veya tehlikeyi kaçırmaz.
+
+---
+
+## 🎯 Faz 20: Kuant Alfa Doğrulayıcı & Gölge PnL Simülatörü (Shadow Execution & Signal Efficacy — `[t]` Kısayolu)
+- [ ] **20.1. Gölge Emir ve Alfa Takip Motoru (`detector.rs`):**
+  - Tespit edilen her anomalinin ardından teorik bir işlem açarak sinyalin başarısını ölçen sanal masası:
+    - `ASK Spoof Kalktı` $\implies$ Sanal Long açılır.
+    - `BID Spoof Kalktı` $\implies$ Sanal Short açılır.
+    - `💥 Alım Baskını` $\implies$ Sanal Momentum Long açılır.
+  - Sinyalden sonraki $5\text{s}$, $30\text{s}$ ve $60\text{s}$ içerisindeki fiyat değişimini ($\Delta P$) ölçerek sanal kâr/zarar (Shadow PnL) ve başarı yüzdesi (Win Rate %) hesaplama.
+- [ ] **20.2. `[t]` Kuant Alfa Performans Modalı (`ui.rs`):**
+  - **`[t]`** tuşu ile açılan şeffaf alfa karnesi:
+    - Toplam Sanal İşlem Sayısı: `142`
+    - Sinyal İsabet Oranı (Win Rate): `%76.8`
+    - Ortalama Alfa Kazancı: `+18.4 bps (Baz Puan)`
+    - Kümülatif Sanal PnL: `+$6,420`
+    - En Başarılı Sinyal Türü: `💥 Whale Market Sweep (%84.2 İsabet)`
+
+> **💡 Bu Faz Ne İşe Yarar? (Kuant ve Strateji Üstünlüğü)**
+> SpoofHound'un ürettiği alarmların sadece süslü yazılar olmadığını; gerçek piyasada tutarlı olarak fiyata yön verdiğini matematiksel olarak kanıtlar. Trader hangi sinyale ne kadar güvenebileceğini sayısal verilerle görür.
+
+---
+
+# 📊 Hangi Faz Bize Ne Kazandıracak? (v0.4.0 Karşılaştırma Tablosu)
+
+| Faz / Özellik | Önceki Durum (v0.3.0) | Yapıldığında Ne Olacak? (v0.4.0) | Kuant, Trader ve Mühendise Katkısı |
+| :--- | :--- | :--- | :--- |
+| **Faz 16: Balina İmzası** | Sadece emir boyutu ve süresi var. | Balina algoritma türü etiketlenir (`HFT Bot`, `TWAP`, `Layering`). | Karşıdaki piyasa aktörünün niyetini ve kimliğini deşifre eder. |
+| **Faz 17: Çapraz Borsa Lead-Lag (`[x]`)** | Tek borsa izleniyor. | 4 borsa arası anlık arb makası ve öncü borsa radarı. | Fiyat kırılımını ilk başlatan öncü borsayı anında yakalar. |
+| **Faz 18: Squeeze & Rejim Radarı** | Metrikler ayrı ayrı okunuyor. | Birleşik rejim sınıflandırması (`Short Squeeze`, `Emilim`, `Vakum`). | Sahte kırılımlardan korur ve patlama anlarını önceden haber verir. |
+| **Faz 19: Sesli & Görsel Alarm (`[b]`)** | Sadece ekrana bakınca görülüyor. | Milyon dolarlık olaylarda sesli zil (`\x07`) ve görsel flaş. | Ekrana bakılmadığında bile kritik balina tuzaklarını kaçırmaz. |
+| **Faz 20: Gölge PnL & Alfa (`[t]`)** | Sinyallerin başarısı bilinmiyor. | Canlı sanal işlem simülatörü ve şeffaf Win Rate / PnL karnesi. | Alarmların para kazandırma oranını matematiksel olarak kanıtlar. |
