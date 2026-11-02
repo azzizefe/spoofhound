@@ -138,3 +138,4 @@ Bu özellikleri mevcut v0.3.0 sistemine eklerken şu mimari ilkeler korunacaktı
 * [ ] **Faz A:** `src/alpha/absorption.rs` modülü ile CVD Absorption Climax tespiti.
 * [ ] **Faz B:** `src/alpha/lead_lag.rs` ile Binance - Bybit - OKX arası fiyat gecikmesi radarının kodlanması.
 * [ ] **Faz C:** TUI üzerinde `[a]` tuşu ile çalışan **Whale Alpha Dashboard** ekranının tasarlanması.
+
