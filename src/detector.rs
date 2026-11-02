@@ -617,7 +617,7 @@ impl AnomalyDetector {
         let mut sweep_alert: Option<AnomalyRecord> = None;
 
         if let Some(cluster) = &mut self.active_sweep {
-            if cluster.side == aggressor_side && now_ms.saturating_sub(cluster.last_ms) <= 1500 {
+            if cluster.side == aggressor_side && now_ms.saturating_sub(cluster.start_ms) <= 1500 {
                 cluster.last_ms = now_ms;
                 cluster.price_end = price;
                 if !cluster.prices_seen.contains(&price_key) {
@@ -676,6 +676,7 @@ impl AnomalyDetector {
         }
 
         if let Some(alert) = sweep_alert {
+            self.active_sweep = None;
             self.push_record(alert.clone());
             return Some(alert);
         }
