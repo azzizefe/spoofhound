@@ -44,6 +44,10 @@ pub struct AppState {
     pub search_selected_idx: usize,
     /// `[l]` telemetri penceresi açık mı?
     pub show_telemetry_modal: bool,
+    /// `[Space]` canlı akış donduruldu mu?
+    pub is_frozen: bool,
+    /// `[?]` / `[h]` Türkçe kuant yardım penceresi açık mı?
+    pub show_help_modal: bool,
 }
 
 impl AppState {
@@ -66,6 +70,8 @@ impl AppState {
             search_query: String::new(),
             search_selected_idx: 0,
             show_telemetry_modal: false,
+            is_frozen: false,
+            show_help_modal: false,
         }
     }
 
@@ -167,6 +173,11 @@ impl AppState {
             | MarketEvent::Status(_) => {
                 self.telemetry.record_packet();
             }
+        }
+
+        // Akış dondurulduysa (Freeze Mode) tahta ve anomali durumunu güncelleme
+        if self.is_frozen {
+            return;
         }
 
         let ex_str = self.config.exchange.as_str();
@@ -301,7 +312,7 @@ impl AppState {
             return self.handle_search_key_event(key);
         }
 
-        // Telemetri penceresi (`[l]`) açıksa modalı kapat
+        // Telemetri penceresi (`[l]`) açıksa girdi izolasyonu sağla
         if self.show_telemetry_modal {
             if matches!(
                 key.code,
@@ -313,8 +324,25 @@ impl AppState {
                     | KeyCode::Char('Q')
             ) {
                 self.show_telemetry_modal = false;
-                return None;
             }
+            return None;
+        }
+
+        // Kuant rehber penceresi (`[?]`/`[h]`) açıksa girdi izolasyonu sağla
+        if self.show_help_modal {
+            if matches!(
+                key.code,
+                KeyCode::Char('?')
+                    | KeyCode::Char('h')
+                    | KeyCode::Char('H')
+                    | KeyCode::Esc
+                    | KeyCode::Enter
+                    | KeyCode::Char('q')
+                    | KeyCode::Char('Q')
+            ) {
+                self.show_help_modal = false;
+            }
+            return None;
         }
 
         match key.code {
@@ -397,6 +425,22 @@ impl AppState {
             }
             KeyCode::Char('l') | KeyCode::Char('L') => {
                 self.show_telemetry_modal = !self.show_telemetry_modal;
+                None
+            }
+            KeyCode::Char(' ') => {
+                self.is_frozen = !self.is_frozen;
+                if self.is_frozen {
+                    self.status_message =
+                        "⏸️ AKIŞ DONDURULDU — Devam ettirmek için [Space] tuşuna basın.".to_string();
+                } else {
+                    self.resync_requested = true;
+                    self.status_message =
+                        "▶️ Canlı akış devam ediyor — Defter yeniden senkronize ediliyor...".to_string();
+                }
+                None
+            }
+            KeyCode::Char('?') | KeyCode::Char('h') | KeyCode::Char('H') => {
+                self.show_help_modal = !self.show_help_modal;
                 None
             }
             KeyCode::Char('c') | KeyCode::Char('C') => {
@@ -569,13 +613,25 @@ pub fn render_ui(frame: &mut Frame, app: &AppState) {
         Color::Red
     };
 
-    let header_title = Line::from(vec![
+    let mut header_spans = vec![
         Span::styled(
-            "─ SpoofHound v0.1.0 ",
+            concat!("─ SpoofHound v", env!("CARGO_PKG_VERSION"), " "),
             Style::default()
                 .fg(Color::Cyan)
                 .add_modifier(Modifier::BOLD),
         ),
+    ];
+    if app.is_frozen {
+        header_spans.push(Span::styled(
+            "[ ⏸️ DONDURULDU ]",
+            Style::default()
+                .fg(Color::White)
+                .bg(Color::Red)
+                .add_modifier(Modifier::BOLD),
+        ));
+        header_spans.push(Span::raw(" "));
+    }
+    header_spans.extend(vec![
         Span::raw("── "),
         Span::styled(
             format!("[ Borsa: {} ]", app.config.exchange.as_str()),
@@ -606,6 +662,7 @@ pub fn render_ui(frame: &mut Frame, app: &AppState) {
             Style::default().fg(badge_color).add_modifier(Modifier::BOLD),
         ),
     ]);
+    let header_title = Line::from(header_spans);
 
     let footer_title = Line::from(vec![
         Span::raw("─ "),
@@ -628,6 +685,10 @@ pub fn render_ui(frame: &mut Frame, app: &AppState) {
         Span::raw(" CVD Sıfırla ─ "),
         Span::styled("[l]", Style::default().fg(Color::LightGreen).add_modifier(Modifier::BOLD)),
         Span::raw(" Telemetri ─ "),
+        Span::styled("[Space]", Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
+        Span::raw(if app.is_frozen { " Devam ─ " } else { " Dondur ─ " }),
+        Span::styled("[?]", Style::default().fg(Color::LightCyan).add_modifier(Modifier::BOLD)),
+        Span::raw(" Rehber ─ "),
         Span::styled("[w]", Style::default().fg(Color::LightRed).add_modifier(Modifier::BOLD)),
         Span::raw(" Kayıt ─ "),
         Span::styled("[r]", Style::default().fg(Color::Blue).add_modifier(Modifier::BOLD)),
@@ -656,6 +717,8 @@ pub fn render_ui(frame: &mut Frame, app: &AppState) {
 
     if app.is_searching_symbol {
         render_symbol_search_modal(frame, area, app);
+    } else if app.show_help_modal {
+        render_help_modal(frame, area, app);
     } else if app.show_telemetry_modal {
         render_telemetry_modal(frame, area, app);
     }
@@ -994,6 +1057,122 @@ fn render_symbol_search_modal(frame: &mut Frame, area: Rect, app: &AppState) {
     frame.render_widget(paragraph, inner);
 }
 
+/// `[?]` / `[h]` tuşuna basıldığında açılan İnteraktif Türkçe Kuant ve Kullanım Rehberi (Modal Popup).
+fn render_help_modal(frame: &mut Frame, area: Rect, app: &AppState) {
+    let popup_width = area.width.min(84).max(48);
+    let popup_height = area.height.min(27).max(18);
+    let popup_area = Rect {
+        x: area.x + area.width.saturating_sub(popup_width) / 2,
+        y: area.y + area.height.saturating_sub(popup_height) / 2,
+        width: popup_width,
+        height: popup_height,
+    };
+
+    frame.render_widget(Clear, popup_area);
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD))
+        .title_top(Line::from(Span::styled(
+            " 📖 SPOOFHOUND v0.3.0 KUANT TİCARET & MİKROYAPI REHBERİ ",
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        )))
+        .title_bottom(Line::from(Span::styled(
+            " [?] / [h] / [Esc] / [Enter] Kapat ",
+            Style::default().fg(Color::Gray),
+        )));
+
+    let inner = block.inner(popup_area);
+    frame.render_widget(block, popup_area);
+
+    let mut lines: Vec<Line> = Vec::new();
+
+    lines.push(Line::from(Span::styled(
+        " ── ⌨️ KLAVYE KISAYOLLARI (KONTROL VE NAVİGASYON) ─────────────────────",
+        Style::default().fg(Color::DarkGray),
+    )));
+    lines.push(Line::from(vec![
+        Span::styled("   • [Space]  : ", Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
+        Span::styled("Canlı ekranı dondur / devam ettir (Freeze)", Style::default().fg(Color::White)),
+        Span::styled(if app.is_frozen { " [⏸️ DONDURULDU]" } else { "" }, Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)),
+    ]));
+    lines.push(Line::from(vec![
+        Span::styled("   • [/]      : ", Style::default().fg(Color::LightCyan).add_modifier(Modifier::BOLD)),
+        Span::styled("Canlı sembol ara (32+ popüler coin veya özel çift girişi)", Style::default().fg(Color::White)),
+    ]));
+    lines.push(Line::from(vec![
+        Span::styled("   • [e]      : ", Style::default().fg(Color::LightYellow).add_modifier(Modifier::BOLD)),
+        Span::styled("Borsa değiştir (Binance ⇄ Bybit ⇄ OKX ⇄ Coinbase)", Style::default().fg(Color::White)),
+    ]));
+    lines.push(Line::from(vec![
+        Span::styled("   • [s / p]  : ", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
+        Span::styled("Sonraki / önceki işlem çiftine geçiş yap", Style::default().fg(Color::White)),
+    ]));
+    lines.push(Line::from(vec![
+        Span::styled("   • [a]      : ", Style::default().fg(Color::LightGreen).add_modifier(Modifier::BOLD)),
+        Span::styled("Eşik Modu: [OTO] Otomatik Kuant Kalibrasyonu ⇄ [MANUEL]", Style::default().fg(Color::White)),
+    ]));
+    lines.push(Line::from(vec![
+        Span::styled("   • [f]      : ", Style::default().fg(Color::Magenta).add_modifier(Modifier::BOLD)),
+        Span::styled("Balina tespit filtre eşiğini değiştir ($100k, $250k, $500k, $1M, $5M)", Style::default().fg(Color::White)),
+    ]));
+    lines.push(Line::from(vec![
+        Span::styled("   • [d]      : ", Style::default().fg(Color::LightCyan).add_modifier(Modifier::BOLD)),
+        Span::styled("CVD Kümülatif Hacim Deltasını oturum için sıfırla", Style::default().fg(Color::White)),
+    ]));
+    lines.push(Line::from(vec![
+        Span::styled("   • [l]      : ", Style::default().fg(Color::LightGreen).add_modifier(Modifier::BOLD)),
+        Span::styled("Düşük Gecikmeli Telemetri & Tampon Sağlık Monitörü", Style::default().fg(Color::White)),
+    ]));
+    lines.push(Line::from(vec![
+        Span::styled("   • [w] / [r]: ", Style::default().fg(Color::LightRed).add_modifier(Modifier::BOLD)),
+        Span::styled("Diske canlı anomali kaydı (CSV/JSONL) / Geçmişi Replay ile oynat", Style::default().fg(Color::White)),
+    ]));
+    lines.push(Line::from(vec![
+        Span::styled("   • [c]      : ", Style::default().fg(Color::Green).add_modifier(Modifier::BOLD)),
+        Span::styled("Sağ paneldeki IDS anomali kayıtlarını, CVD ve sayaçları temizle", Style::default().fg(Color::White)),
+    ]));
+    lines.push(Line::from(vec![
+        Span::styled("   • [q] / ESC: ", Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
+        Span::styled("Uygulamadan güvenli çıkış yap ve terminali geri yükle", Style::default().fg(Color::White)),
+    ]));
+
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        " ── 📊 KUANT GÖSTERGELERİ & MİKROYAPI ANOMALİLERİ ─────────────────────",
+        Style::default().fg(Color::DarkGray),
+    )));
+    lines.push(Line::from(vec![
+        Span::styled("   • OBI (Order Book Imbalance)  : ", Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
+        Span::styled("Pasif tahtadaki alıcı/satıcı hacim dengesizliği [-1, +1]", Style::default().fg(Color::White)),
+    ]));
+    lines.push(Line::from(vec![
+        Span::styled("   • CVD (Cumulative Vol. Delta) : ", Style::default().fg(Color::LightGreen).add_modifier(Modifier::BOLD)),
+        Span::styled("Piyasa emirlerinin alım/satım kümülatif baskısı & 60s oranı", Style::default().fg(Color::White)),
+    ]));
+    lines.push(Line::from(vec![
+        Span::styled("   • 💥 Whale Market Sweep       : ", Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)),
+        Span::styled("≤1500ms'de birden fazla kademeyi süpüren agresif kurumsal baskın", Style::default().fg(Color::White)),
+    ]));
+    lines.push(Line::from(vec![
+        Span::styled("   • 🛡️ Destek / ⚔️ Direnç Kaleleri : ", Style::default().fg(Color::LightCyan).add_modifier(Modifier::BOLD)),
+        Span::styled("Tahtadaki en yoğun kurumsal likidite seviyeleri ve fiyata uzaklığı", Style::default().fg(Color::White)),
+    ]));
+    lines.push(Line::from(vec![
+        Span::styled("   • 👻 Whale Spoofing           : ", Style::default().fg(Color::Magenta).add_modifier(Modifier::BOLD)),
+        Span::styled("Doldurulmadan (%5 altı) milisaniyeler içinde çekilen sahte duvar", Style::default().fg(Color::White)),
+    ]));
+    lines.push(Line::from(vec![
+        Span::styled("   • 🧊 Iceberg Gizli Emir       : ", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
+        Span::styled("Görünen derinliğin en az 3 katı gizlice emilen kurumsal işlem", Style::default().fg(Color::White)),
+    ]));
+
+    let paragraph = Paragraph::new(lines).alignment(Alignment::Left);
+    frame.render_widget(paragraph, inner);
+}
+
 /// `[l]` tuşuna basıldığında açılan Düşük Gecikmeli Telemetri ve Sistem Sağlık Paneli (Modal Popup).
 fn render_telemetry_modal(frame: &mut Frame, area: Rect, app: &AppState) {
     let popup_width = area.width.min(74).max(40);
@@ -1295,7 +1474,7 @@ mod tests {
             rendered_text.push('\n');
         }
 
-        assert!(rendered_text.contains("SpoofHound v0.1.0"));
+        assert!(rendered_text.contains(concat!("SpoofHound v", env!("CARGO_PKG_VERSION"))));
         assert!(rendered_text.contains("Borsa: BINANCE"));
         assert!(rendered_text.contains("Sembol: BTCUSDT"));
         assert!(rendered_text.contains("CANLI L2 EMİR DEFTERİ"));
@@ -1492,5 +1671,89 @@ mod tests {
         assert_eq!(app.telemetry.total_packets, 2);
         let badge = app.telemetry.formatted_header_badge();
         assert!(badge.contains("30ms"));
+    }
+
+    #[test]
+    fn test_freeze_mode_toggle_resync_and_render() {
+        let config = AppConfig::default();
+        let mut app = AppState::new(config);
+        assert!(!app.is_frozen);
+
+        // [Space] ile akışı dondur
+        app.handle_key_event(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
+        assert!(app.is_frozen);
+        assert!(app.status_message.contains("DONDURULDU"));
+
+        // Dondurulmuşken gelen olaylar emir defterini değiştirmemeli
+        let now_ms = 1_700_000_100;
+        app.handle_market_event(
+            MarketEvent::DepthSnapshot {
+                symbol: "BTCUSDT".to_string(),
+                last_update_id: 100,
+                bids: vec![(67000.0, 10.0)],
+                asks: vec![(67100.0, 10.0)],
+            },
+            now_ms,
+            "12:00:00.100",
+        );
+        assert!(app.orderbook.bids.is_empty()); // Defter değişmemeli!
+
+        // [Space] ile devam ettir -> yeniden senkronizasyon istemeli
+        app.handle_key_event(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
+        assert!(!app.is_frozen);
+        assert!(app.resync_requested);
+        assert!(app.status_message.contains("Canlı akış devam ediyor"));
+
+        // Çizim testi: dondurulmuş durumdaki rozet
+        app.is_frozen = true;
+        let backend = TestBackend::new(140, 40);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| render_ui(frame, &app))
+            .expect("Dondurulmuş arayüz çizimi hatasız olmalı");
+    }
+
+    #[test]
+    fn test_help_modal_toggle_and_render() {
+        let config = AppConfig::default();
+        let mut app = AppState::new(config);
+        assert!(!app.show_help_modal);
+
+        // [?] ile rehber aç
+        app.handle_key_event(KeyEvent::new(KeyCode::Char('?'), KeyModifiers::NONE));
+        assert!(app.show_help_modal);
+
+        // [Esc] ile kapat
+        app.handle_key_event(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(!app.show_help_modal);
+
+        // [h] ile aç, [Enter] ile kapat
+        app.handle_key_event(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::NONE));
+        assert!(app.show_help_modal);
+        app.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(!app.show_help_modal);
+
+        // Modal açıkken basılan rastgele tuşlar (örn. 's', ' ') arka planı etkilememeli (Girdi İzolasyonu)
+        app.handle_key_event(KeyEvent::new(KeyCode::Char('?'), KeyModifiers::NONE));
+        assert!(app.show_help_modal);
+        let current_symbol = app.config.symbol.clone();
+        let ret = app.handle_key_event(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE));
+        assert_eq!(ret, None);
+        assert_eq!(app.config.symbol, current_symbol);
+        assert!(!app.is_frozen);
+        let ret_space = app.handle_key_event(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
+        assert_eq!(ret_space, None);
+        assert!(!app.is_frozen);
+        assert!(app.show_help_modal);
+        app.handle_key_event(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(!app.show_help_modal);
+
+        // Çizim testi: yardım penceresi
+        app.show_help_modal = true;
+        let backend = TestBackend::new(140, 40);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| render_ui(frame, &app))
+            .expect("Yardım modalı çizimi hatasız olmalı");
     }
 }

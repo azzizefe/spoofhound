@@ -102,13 +102,18 @@ $$\text{OBI} = \frac{\sum_{i=1}^{N} V_{\text{bid}, i} - \sum_{i=1}^{N} V_{\text{
 | Tuş | İşlev | Açıklama |
 | :---: | :--- | :--- |
 | **`[q]`** / **`Esc`** / **`Ctrl+C`** | **Çıkış** | Uygulamayı güvenli şekilde kapatır ve terminali eski haline döndürür. |
+| **`[Space]`** | **Dondur / Devam Et** | Canlı piyasa akışını dondurur (`⏸️ AKIŞ DONDURULDU`) veya yeniden senkronize ederek devam ettirir. |
+| **`[?]`** / **`[h]`** | **Kuant Rehberi** | Tüm kısayolların ve mikroyapı göstergelerinin (`OBI`, `CVD`, `Sweep`, `Spoof`, `Iceberg`) dahili Türkçe yardım penceresini açar. |
 | **`[e]`** | **Borsa Değiştir** | Canlı veri akışını 4 büyük borsa arasında değiştirir: **`BINANCE`** $\rightarrow$ **`BYBIT`** $\rightarrow$ **`OKX`** $\rightarrow$ **`COINBASE`**. |
 | **`[s]`** / **`[p]`** | **Çift Değiştir** | 32+ popüler parite (`BTC`, `ETH`, `SOL`, `BNB`, `XRP`, `DOGE`, `PEPE`, `SUI`, `WIF`, `ARB` vb.) arasında ileri/geri geçiş yapar. |
 | **`[/]`** | **Canlı Sembol Ara** | Ekran ortasında interaktif arama kutusu açar; yazdığınız herhangi bir coini (örn. `pepe`, `sui`, `ena` $\rightarrow$ `ENAUSDT`) filtreleyip `Enter` ile bağlanır. |
+| **`[a]`** | **Eşik Kalibrasyon Modu** | `[OTO]` Dinamik Dolar/derinlik adaptif kuant kalibrasyonu ile `[MANUEL]` mod arasında geçiş yapar. |
 | **`[f]`** | **Filtre Eşiği** | Balina ve Spoof tespit eşiğini `$100k` $\rightarrow$ `$250k` $\rightarrow$ `$500k` $\rightarrow$ `$1M` $\rightarrow$ `$5M` arasında değiştirir. |
+| **`[d]`** | **CVD Sıfırla** | Kümülatif Hacim Deltası (CVD) oturum sayacını sıfırlar. |
+| **`[l]`** | **Gecikme & Telemetri** | Uçtan uca mikrosaniyelik/milisaniyelik gecikme (Avg/P99), paket hızı ve tampon sağlık monitörünü açar. |
 | **`[w]`** | **Disk Kaydı (CSV/JSONL)** | Yakalanan anomalilerin `logs/anomalies.csv` ve `logs/anomalies.jsonl` dosyalarına canlı kaydını açıp kapatır. |
 | **`[r]`** | **Geri Sarma (Replay)** | `logs/anomalies.jsonl` dosyasındaki geçmiş anomali kayıtlarını ve istatistikleri IDS radarına geri yükler. |
-| **`[c]`** | **Kayıtları Temizle** | Sağ paneldeki IDS anomali geçmişini ve oturum sayaçlarını sıfırlar. |
+| **`[c]`** | **Kayıtları Temizle** | Sağ paneldeki IDS anomali geçmişini, sayaçları ve CVD'yi sıfırlar. |
 
 ---
 

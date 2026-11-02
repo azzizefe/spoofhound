@@ -1,6 +1,6 @@
 [package]
 name = "spoofhound"
-version = "0.1.0"
+version = "0.3.0"
 edition = "2021"
 description = "Gerçek Zamanlı L2 Emir Defteri Anomalisi, Balina Spoofing ve Piyasa Manipülasyonu Tespit TUI'si"
 license = "MIT"
