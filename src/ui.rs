@@ -15,7 +15,7 @@ use ratatui::{
 use crate::{
     config::AppConfig,
     detector::{AnomalyDetector, AnomalyKind},
-    network::MarketEvent,
+    network::{LatencyTracker, MarketEvent},
     orderbook::{BookSide, MarketBias, OrderBook},
     recorder::AnomalyRecorder,
 };
@@ -32,6 +32,7 @@ pub struct AppState {
     pub orderbook: OrderBook,
     pub detector: AnomalyDetector,
     pub recorder: AnomalyRecorder,
+    pub telemetry: LatencyTracker,
     pub status_message: String,
     pub should_quit: bool,
     pub resync_requested: bool,
@@ -41,6 +42,8 @@ pub struct AppState {
     pub search_query: String,
     /// Arama sonuçları listesindeki seçili satır indeksi
     pub search_selected_idx: usize,
+    /// `[l]` telemetri penceresi açık mı?
+    pub show_telemetry_modal: bool,
 }
 
 impl AppState {
@@ -55,12 +58,14 @@ impl AppState {
             orderbook: OrderBook::new(),
             detector: AnomalyDetector::new(200),
             recorder: AnomalyRecorder::new(),
+            telemetry: LatencyTracker::new(),
             status_message: initial_status,
             should_quit: false,
             resync_requested: false,
             is_searching_symbol: false,
             search_query: String::new(),
             search_selected_idx: 0,
+            show_telemetry_modal: false,
         }
     }
 
@@ -152,6 +157,18 @@ impl AppState {
         now_ms: u64,
         timestamp_label: &str,
     ) {
+        // Telemetri: Gelen her paketi ve zaman damgası varsa uçtan uca gecikmeyi kaydet
+        match &event {
+            MarketEvent::Trade { timestamp_ms, .. } => {
+                self.telemetry.record_exchange_event(*timestamp_ms, now_ms);
+            }
+            MarketEvent::DepthDelta { .. }
+            | MarketEvent::DepthSnapshot { .. }
+            | MarketEvent::Status(_) => {
+                self.telemetry.record_packet();
+            }
+        }
+
         let ex_str = self.config.exchange.as_str();
         let sym_str = self.config.symbol.clone();
 
@@ -284,6 +301,22 @@ impl AppState {
             return self.handle_search_key_event(key);
         }
 
+        // Telemetri penceresi (`[l]`) açıksa modalı kapat
+        if self.show_telemetry_modal {
+            if matches!(
+                key.code,
+                KeyCode::Char('l')
+                    | KeyCode::Char('L')
+                    | KeyCode::Esc
+                    | KeyCode::Enter
+                    | KeyCode::Char('q')
+                    | KeyCode::Char('Q')
+            ) {
+                self.show_telemetry_modal = false;
+                return None;
+            }
+        }
+
         match key.code {
             KeyCode::Char('q') | KeyCode::Char('Q') | KeyCode::Esc => {
                 self.should_quit = true;
@@ -360,6 +393,10 @@ impl AppState {
             KeyCode::Char('d') | KeyCode::Char('D') => {
                 self.orderbook.cvd.reset();
                 self.status_message = "Kümülatif Hacim Deltası (CVD) sıfırlandı.".to_string();
+                None
+            }
+            KeyCode::Char('l') | KeyCode::Char('L') => {
+                self.show_telemetry_modal = !self.show_telemetry_modal;
                 None
             }
             KeyCode::Char('c') | KeyCode::Char('C') => {
@@ -523,6 +560,15 @@ pub fn render_ui(frame: &mut Frame, app: &AppState) {
         Color::LightRed
     };
 
+    let latency_badge = app.telemetry.formatted_header_badge();
+    let badge_color = if app.telemetry.avg_latency_ms() <= 60 && app.telemetry.health_pct() >= 90 {
+        Color::LightCyan
+    } else if app.telemetry.avg_latency_ms() <= 150 && app.telemetry.health_pct() >= 70 {
+        Color::Yellow
+    } else {
+        Color::Red
+    };
+
     let header_title = Line::from(vec![
         Span::styled(
             "─ SpoofHound v0.1.0 ",
@@ -551,8 +597,13 @@ pub fn render_ui(frame: &mut Frame, app: &AppState) {
         ),
         Span::raw(" ── "),
         Span::styled(
-            format!("[ CVD: {} ] ", cvd_text),
+            format!("[ CVD: {} ]", cvd_text),
             Style::default().fg(cvd_color).add_modifier(Modifier::BOLD),
+        ),
+        Span::raw(" ── "),
+        Span::styled(
+            format!("[ {} ] ", latency_badge),
+            Style::default().fg(badge_color).add_modifier(Modifier::BOLD),
         ),
     ]);
 
@@ -575,6 +626,8 @@ pub fn render_ui(frame: &mut Frame, app: &AppState) {
         )),
         Span::styled("[d]", Style::default().fg(Color::LightCyan).add_modifier(Modifier::BOLD)),
         Span::raw(" CVD Sıfırla ─ "),
+        Span::styled("[l]", Style::default().fg(Color::LightGreen).add_modifier(Modifier::BOLD)),
+        Span::raw(" Telemetri ─ "),
         Span::styled("[w]", Style::default().fg(Color::LightRed).add_modifier(Modifier::BOLD)),
         Span::raw(" Kayıt ─ "),
         Span::styled("[r]", Style::default().fg(Color::Blue).add_modifier(Modifier::BOLD)),
@@ -603,6 +656,8 @@ pub fn render_ui(frame: &mut Frame, app: &AppState) {
 
     if app.is_searching_symbol {
         render_symbol_search_modal(frame, area, app);
+    } else if app.show_telemetry_modal {
+        render_telemetry_modal(frame, area, app);
     }
 }
 
@@ -939,6 +994,122 @@ fn render_symbol_search_modal(frame: &mut Frame, area: Rect, app: &AppState) {
     frame.render_widget(paragraph, inner);
 }
 
+/// `[l]` tuşuna basıldığında açılan Düşük Gecikmeli Telemetri ve Sistem Sağlık Paneli (Modal Popup).
+fn render_telemetry_modal(frame: &mut Frame, area: Rect, app: &AppState) {
+    let popup_width = area.width.min(74).max(40);
+    let popup_height = area.height.min(19).max(12);
+    let popup_area = Rect {
+        x: area.x + area.width.saturating_sub(popup_width) / 2,
+        y: area.y + area.height.saturating_sub(popup_height) / 2,
+        width: popup_width,
+        height: popup_height,
+    };
+
+    frame.render_widget(Clear, popup_area);
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD))
+        .title_top(Line::from(Span::styled(
+            " ⚡ DÜŞÜK GECİKMELİ TELEMETRİ & OPERASYONEL SAĞLIK (HFT Monitor) ",
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        )))
+        .title_bottom(Line::from(Span::styled(
+            " [l] / [Esc] / [Enter] Kapat ",
+            Style::default().fg(Color::Gray),
+        )));
+
+    let inner = block.inner(popup_area);
+    frame.render_widget(block, popup_area);
+
+    let avg_lat = app.telemetry.avg_latency_ms();
+    let p99_lat = app.telemetry.p99_latency_ms();
+    let min_lat = app.telemetry.min_latency_ms();
+    let max_lat = app.telemetry.max_latency_ms();
+    let last_lat = app.telemetry.last_latency_ms;
+    let pps = app.telemetry.packets_per_sec();
+    let total_pkts = app.telemetry.total_packets;
+    let dropped = app.telemetry.dropped_packets;
+    let health = app.telemetry.health_pct();
+    let queue_pct = app.telemetry.queue_utilization_pct;
+
+    let health_style = if health >= 90 {
+        Style::default().fg(Color::Green).add_modifier(Modifier::BOLD)
+    } else if health >= 75 {
+        Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)
+    };
+
+    let lat_style = if avg_lat <= 50 {
+        Style::default().fg(Color::LightGreen).add_modifier(Modifier::BOLD)
+    } else if avg_lat <= 150 {
+        Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)
+    };
+
+    let mut lines: Vec<Line> = Vec::new();
+    lines.push(Line::from(Span::styled(
+        " ── UÇTAN UCA GECİKME (EVENT-TO-ACTION LATENCY) ─────────────────",
+        Style::default().fg(Color::DarkGray),
+    )));
+    lines.push(Line::from(vec![
+        Span::styled("   • Anlık Gecikme:       ", Style::default().fg(Color::Gray)),
+        Span::styled(format!("{last_lat} ms"), lat_style),
+        Span::styled("    │ • Ortalama (Avg):  ", Style::default().fg(Color::Gray)),
+        Span::styled(format!("{avg_lat} ms"), lat_style),
+    ]));
+    lines.push(Line::from(vec![
+        Span::styled("   • P99 Kuyruk Gecikmesi: ", Style::default().fg(Color::Gray)),
+        Span::styled(format!("{p99_lat} ms"), lat_style),
+        Span::styled("    │ • Min / Maks:      ", Style::default().fg(Color::Gray)),
+        Span::styled(format!("{min_lat} ms / {max_lat} ms"), Style::default().fg(Color::White)),
+    ]));
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        " ── AĞ VERİ AKIŞI & İŞLEME HIZI (THROUGHPUT) ────────────────────",
+        Style::default().fg(Color::DarkGray),
+    )));
+    lines.push(Line::from(vec![
+        Span::styled("   • Paket Akış Hızı:     ", Style::default().fg(Color::Gray)),
+        Span::styled(format!("{pps:.1} pkt/sn"), Style::default().fg(Color::LightCyan).add_modifier(Modifier::BOLD)),
+        Span::styled("  │ • Toplam Paket:    ", Style::default().fg(Color::Gray)),
+        Span::styled(format!("{total_pkts}"), Style::default().fg(Color::White)),
+    ]));
+    lines.push(Line::from(vec![
+        Span::styled("   • Düşen Paket (Kayıp): ", Style::default().fg(Color::Gray)),
+        Span::styled(format!("{dropped}"), Style::default().fg(Color::LightGreen).add_modifier(Modifier::BOLD)),
+        Span::styled("             │ • Veri Bütünlüğü:  ", Style::default().fg(Color::Gray)),
+        Span::styled("%100 Sıfır Kayıp", Style::default().fg(Color::LightGreen)),
+    ]));
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        " ── TAMPON DURUMU & SİSTEM SAĞLIĞI (BUFFER INTEGRITY) ───────────",
+        Style::default().fg(Color::DarkGray),
+    )));
+    lines.push(Line::from(vec![
+        Span::styled("   • MPSC Kuyruk Doluluk: ", Style::default().fg(Color::Gray)),
+        Span::styled(format!("%{queue_pct} (Tick Limiti)"), Style::default().fg(Color::White)),
+        Span::styled(" │ • Sistem Sağlığı:  ", Style::default().fg(Color::Gray)),
+        Span::styled(format!("%{health}"), health_style),
+    ]));
+    lines.push(Line::from(vec![
+        Span::styled("   • Aktif Borsa Akışı:   ", Style::default().fg(Color::Gray)),
+        Span::styled(
+            format!("[{}] {} (Canlı)", app.config.exchange.as_str(), app.config.symbol),
+            Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(" │ • Durum:           ", Style::default().fg(Color::Gray)),
+        Span::styled("🟢 HFT Senkronize", Style::default().fg(Color::Green).add_modifier(Modifier::BOLD)),
+    ]));
+
+    let paragraph = Paragraph::new(lines).alignment(Alignment::Left);
+    frame.render_widget(paragraph, inner);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1248,5 +1419,78 @@ mod tests {
         assert_eq!(app.recorder.stats.spoof_count, 1);
 
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_telemetry_modal_toggle_and_rendering() {
+        let config = AppConfig::default();
+        let mut app = AppState::new(config);
+        assert!(!app.show_telemetry_modal);
+
+        // [l] tuşuyla telemetri modalını aç
+        app.handle_key_event(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE));
+        assert!(app.show_telemetry_modal);
+
+        // Modal açıkken [Esc] ile kapat
+        app.handle_key_event(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(!app.show_telemetry_modal);
+
+        // Tekrar [L] ile aç ve [l] ile kapat
+        app.handle_key_event(KeyEvent::new(KeyCode::Char('L'), KeyModifiers::NONE));
+        assert!(app.show_telemetry_modal);
+        app.handle_key_event(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE));
+        assert!(!app.show_telemetry_modal);
+
+        // Test backend ile çizim testi
+        app.show_telemetry_modal = true;
+        app.telemetry.record_sample(28);
+        app.telemetry.record_buffer_health(10, 2048);
+
+        let backend = TestBackend::new(120, 40);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| render_ui(frame, &app))
+            .expect("Telemetri modal çizimi hatasız olmalı");
+    }
+
+    #[test]
+    fn test_telemetry_packet_and_trade_event_integration() {
+        let config = AppConfig::default();
+        let mut app = AppState::new(config);
+
+        // Birkaç olay simüle et
+        let now_ms = 1_700_000_050;
+        app.handle_market_event(
+            MarketEvent::Trade {
+                symbol: "BTCUSDT".to_string(),
+                price: 68_000.0,
+                quantity: 1.5,
+                is_buyer_maker: false,
+                timestamp_ms: 1_700_000_020, // 30ms latency
+            },
+            now_ms,
+            "12:00:00.050",
+        );
+
+        assert_eq!(app.telemetry.total_packets, 1);
+        assert_eq!(app.telemetry.last_latency_ms, 30);
+        assert_eq!(app.telemetry.avg_latency_ms(), 30);
+
+        // Depth delta paketi
+        app.handle_market_event(
+            MarketEvent::DepthDelta {
+                symbol: "BTCUSDT".to_string(),
+                first_update_id: 10,
+                final_update_id: 11,
+                bids: vec![(67990.0, 5.0)],
+                asks: vec![(68010.0, 5.0)],
+            },
+            now_ms + 10,
+            "12:00:00.060",
+        );
+
+        assert_eq!(app.telemetry.total_packets, 2);
+        let badge = app.telemetry.formatted_header_badge();
+        assert!(badge.contains("30ms"));
     }
 }

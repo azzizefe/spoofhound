@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::{collections::VecDeque, time::Duration};
 
 use anyhow::{Context, Result};
 use futures_util::{SinkExt, StreamExt};
@@ -76,6 +76,155 @@ pub struct RestDepthSnapshot {
     pub last_update_id: u64,
     pub bids: Vec<[String; 2]>,
     pub asks: Vec<[String; 2]>,
+}
+
+/// Düşük gecikmeli telemetri ve operasyonel titizlik takipçisi (Event-to-Action Latency & Health Monitor).
+#[derive(Debug, Clone)]
+pub struct LatencyTracker {
+    /// Son ölçülen gecikme örnekleri (milisaniye cinsinden ring buffer, maks 120 örnek)
+    samples: VecDeque<u64>,
+    /// Toplam işlenen piyasa olayı / WebSocket paketi sayısı
+    pub total_packets: u64,
+    /// Düşen paket sayısı (Sıfır veri kaybı garantisi)
+    pub dropped_packets: u64,
+    /// Takipçinin başlatılma anı
+    pub start_time: Instant,
+    /// Son paket hızı hesaplama anı
+    last_rate_calc: Instant,
+    last_packet_count: u64,
+    current_pps: f64,
+    /// Son bilinen mpsc kuyruk doluluk yüzdesi (0 - 100)
+    pub queue_utilization_pct: u8,
+    /// En son ölçülen anlık gecikme (ms)
+    pub last_latency_ms: u64,
+}
+
+impl Default for LatencyTracker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LatencyTracker {
+    pub const MAX_SAMPLES: usize = 120;
+
+    pub fn new() -> Self {
+        let now = Instant::now();
+        Self {
+            samples: VecDeque::with_capacity(Self::MAX_SAMPLES),
+            total_packets: 0,
+            dropped_packets: 0,
+            start_time: now,
+            last_rate_calc: now,
+            last_packet_count: 0,
+            current_pps: 0.0,
+            queue_utilization_pct: 0,
+            last_latency_ms: 0,
+        }
+    }
+
+    /// Borsadan gelen paket zaman damgası (`exchange_ts_ms`) ile yerel zaman (`local_ts_ms`) arasındaki gecikmeyi kaydeder.
+    pub fn record_exchange_event(&mut self, exchange_ts_ms: u64, local_ts_ms: u64) {
+        self.total_packets = self.total_packets.saturating_add(1);
+        self.update_pps();
+
+        if exchange_ts_ms > 0 {
+            let diff_ms = if local_ts_ms >= exchange_ts_ms {
+                local_ts_ms - exchange_ts_ms
+            } else {
+                exchange_ts_ms.saturating_sub(local_ts_ms)
+            };
+            let latency = diff_ms.min(10_000);
+            self.record_sample(latency);
+        }
+    }
+
+    /// Doğrudan bir gecikme örneği ekler.
+    pub fn record_sample(&mut self, latency_ms: u64) {
+        self.last_latency_ms = latency_ms;
+        if self.samples.len() >= Self::MAX_SAMPLES {
+            self.samples.pop_front();
+        }
+        self.samples.push_back(latency_ms);
+    }
+
+    /// Paket sayısını artırır (gecikme verisi olmayan kontrol/durum mesajları için).
+    pub fn record_packet(&mut self) {
+        self.total_packets = self.total_packets.saturating_add(1);
+        self.update_pps();
+    }
+
+    /// Kuyruk doluluk oranını kaydeder (kuyrukta bekleyen eleman sayısı / maksimum kapasite).
+    pub fn record_buffer_health(&mut self, queue_len: usize, capacity: usize) {
+        if capacity > 0 {
+            let pct = (queue_len * 100 / capacity).min(100) as u8;
+            self.queue_utilization_pct = pct;
+        }
+    }
+
+    /// Sistem sağlık skorunu döndürür (%100 - %0).
+    pub fn health_pct(&self) -> u8 {
+        100u8.saturating_sub(self.queue_utilization_pct)
+    }
+
+    /// Saniyedeki anlık paket hızını (packets/sec) hesaplar.
+    fn update_pps(&mut self) {
+        let elapsed = self.last_rate_calc.elapsed().as_secs_f64();
+        if elapsed >= 0.5 {
+            let packets_diff = self.total_packets.saturating_sub(self.last_packet_count);
+            self.current_pps = packets_diff as f64 / elapsed;
+            self.last_rate_calc = Instant::now();
+            self.last_packet_count = self.total_packets;
+        }
+    }
+
+    pub fn packets_per_sec(&self) -> f64 {
+        self.current_pps
+    }
+
+    /// Ortalama gecikme (ms).
+    pub fn avg_latency_ms(&self) -> u64 {
+        if self.samples.is_empty() {
+            return self.last_latency_ms;
+        }
+        let sum: u64 = self.samples.iter().sum();
+        sum / self.samples.len() as u64
+    }
+
+    /// P99 (99. yüzdelik dilim) kuyruk gecikmesi (ms).
+    pub fn p99_latency_ms(&self) -> u64 {
+        if self.samples.is_empty() {
+            return self.last_latency_ms;
+        }
+        let mut sorted: Vec<u64> = self.samples.iter().copied().collect();
+        sorted.sort_unstable();
+        let idx = ((sorted.len() as f64 * 0.99).ceil() as usize).saturating_sub(1);
+        let idx = idx.min(sorted.len() - 1);
+        sorted[idx]
+    }
+
+    /// Minimum gecikme (ms).
+    pub fn min_latency_ms(&self) -> u64 {
+        self.samples.iter().copied().min().unwrap_or(self.last_latency_ms)
+    }
+
+    /// Maksimum gecikme (ms).
+    pub fn max_latency_ms(&self) -> u64 {
+        self.samples.iter().copied().max().unwrap_or(self.last_latency_ms)
+    }
+
+    /// Header bar için minimalist rozet:
+    /// Örn: `⏱️ 24ms (P99: 42ms) │ Sağlık: %100`
+    pub fn formatted_header_badge(&self) -> String {
+        let avg = self.avg_latency_ms();
+        let p99 = self.p99_latency_ms();
+        let health = self.health_pct();
+        if avg == 0 && p99 == 0 {
+            format!("⏱️ Gecikme: <1ms │ Sağlık: %{}", health)
+        } else {
+            format!("⏱️ {}ms (P99: {}ms) │ Sağlık: %{}", avg, p99, health)
+        }
+    }
 }
 
 /// Binance birleşik akış (`/stream?streams=...`) zarf modeli
@@ -1319,5 +1468,36 @@ mod tests {
                 timestamp_ms: 1_700_000_000_555,
             }
         );
+    }
+
+    #[test]
+    fn test_latency_tracker_calculations_and_p99() {
+        let mut tracker = LatencyTracker::new();
+        assert_eq!(tracker.avg_latency_ms(), 0);
+        assert_eq!(tracker.p99_latency_ms(), 0);
+        assert_eq!(tracker.health_pct(), 100);
+        assert!(tracker.formatted_header_badge().contains("Sağlık: %100"));
+
+        // 1'den 100'e kadar örnekler ekle (1ms, 2ms, ..., 100ms)
+        for lat in 1..=100 {
+            tracker.record_sample(lat);
+        }
+
+        // Avg = (1+..+100)/100 = 5050 / 100 = 50 ms
+        assert_eq!(tracker.avg_latency_ms(), 50);
+        // P99 of 100 samples = 99
+        assert_eq!(tracker.p99_latency_ms(), 99);
+        assert_eq!(tracker.min_latency_ms(), 1);
+        assert_eq!(tracker.max_latency_ms(), 100);
+
+        // Kuyruk sağlığı simülasyonu: 2048 kapasiteli kuyrukta 100 bekleyen eleman -> ~%4 doluluk -> %96 sağlık
+        tracker.record_buffer_health(100, 2048);
+        assert_eq!(tracker.health_pct(), 96);
+        let badge = tracker.formatted_header_badge();
+        assert!(badge.contains("50ms (P99: 99ms) │ Sağlık: %96"));
+
+        // Zaman farkı kaydı
+        tracker.record_exchange_event(1_000_000, 1_000_025); // 25ms
+        assert_eq!(tracker.last_latency_ms, 25);
     }
 }

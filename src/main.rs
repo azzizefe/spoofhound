@@ -109,14 +109,17 @@ fn run_app_loop(
         // 1. Kuyrukta bekleyen borsa olaylarını (`DepthSnapshot`, `DepthDelta`, `Trade`) işle
         let now_ms = current_epoch_ms();
         let timestamp_label = AnomalyDetector::format_now_timestamp();
+        let mut events_in_tick: usize = 0;
         for _ in 0..MAX_EVENTS_PER_TICK {
             match event_rx.try_recv() {
                 Ok(market_event) => {
+                    events_in_tick += 1;
                     app.handle_market_event(market_event, now_ms, &timestamp_label);
                 }
                 Err(_) => break,
             }
         }
+        app.telemetry.record_buffer_health(events_in_tick, MAX_EVENTS_PER_TICK);
 
         // Sıra boşluğu (sequence gap) tespit edildiyse akışı yeniden senkronize et
         if app.resync_requested {
