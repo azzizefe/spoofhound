@@ -312,7 +312,7 @@ impl AppState {
             return self.handle_search_key_event(key);
         }
 
-        // Telemetri penceresi (`[l]`) açıksa modalı kapat
+        // Telemetri penceresi (`[l]`) açıksa girdi izolasyonu sağla
         if self.show_telemetry_modal {
             if matches!(
                 key.code,
@@ -324,11 +324,11 @@ impl AppState {
                     | KeyCode::Char('Q')
             ) {
                 self.show_telemetry_modal = false;
-                return None;
             }
+            return None;
         }
 
-        // Kuant rehber penceresi (`[?]`/`[h]`) açıksa modalı kapat
+        // Kuant rehber penceresi (`[?]`/`[h]`) açıksa girdi izolasyonu sağla
         if self.show_help_modal {
             if matches!(
                 key.code,
@@ -341,8 +341,8 @@ impl AppState {
                     | KeyCode::Char('Q')
             ) {
                 self.show_help_modal = false;
-                return None;
             }
+            return None;
         }
 
         match key.code {
@@ -1731,6 +1731,21 @@ mod tests {
         app.handle_key_event(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::NONE));
         assert!(app.show_help_modal);
         app.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(!app.show_help_modal);
+
+        // Modal açıkken basılan rastgele tuşlar (örn. 's', ' ') arka planı etkilememeli (Girdi İzolasyonu)
+        app.handle_key_event(KeyEvent::new(KeyCode::Char('?'), KeyModifiers::NONE));
+        assert!(app.show_help_modal);
+        let current_symbol = app.config.symbol.clone();
+        let ret = app.handle_key_event(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE));
+        assert_eq!(ret, None);
+        assert_eq!(app.config.symbol, current_symbol);
+        assert!(!app.is_frozen);
+        let ret_space = app.handle_key_event(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
+        assert_eq!(ret_space, None);
+        assert!(!app.is_frozen);
+        assert!(app.show_help_modal);
+        app.handle_key_event(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         assert!(!app.show_help_modal);
 
         // Çizim testi: yardım penceresi
