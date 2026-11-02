@@ -24,8 +24,10 @@ pub struct SessionStats {
     pub spoof_count: usize,
     pub iceberg_count: usize,
     pub obi_shift_count: usize,
+    pub sweep_count: usize,
     pub total_spoof_usd: f64,
     pub total_iceberg_usd: f64,
+    pub total_sweep_usd: f64,
 }
 
 impl SessionStats {
@@ -52,6 +54,12 @@ impl SessionStats {
             AnomalyKind::ObiShift { .. } => {
                 self.obi_shift_count += 1;
             }
+            AnomalyKind::MarketSweep { total_usd, .. } => {
+                self.sweep_count += 1;
+                if total_usd.is_finite() && *total_usd > 0.0 {
+                    self.total_sweep_usd += *total_usd;
+                }
+            }
         }
     }
 
@@ -68,11 +76,11 @@ impl SessionStats {
             "KAPALI"
         };
         format!(
-            "👻 Spoof: {} ({}) │ 🧊 Iceberg: {} │ ⚖️ OBI: {} │ 💾 Kayıt: {}",
+            "👻 Spoof: {} ({}) │ 🧊 Ice: {} │ 💥 Sweep: {} │ 💾 Kayıt: {}",
             self.spoof_count,
             format_usd_compact(self.total_spoof_usd),
             self.iceberg_count,
-            self.obi_shift_count,
+            self.sweep_count,
             rec_tag
         )
     }
@@ -156,6 +164,27 @@ impl PersistedAnomalyEntry {
                 duration_ms: 0,
                 fill_rate_pct: 0.0,
             },
+            AnomalyKind::MarketSweep {
+                side,
+                price_start,
+                price_end,
+                total_qty,
+                total_usd,
+                duration_ms,
+                level_count,
+            } => Self {
+                timestamp: record.timestamp.clone(),
+                exchange: exchange.to_string(),
+                symbol: symbol.to_string(),
+                anomaly_type: "MARKET_SWEEP".to_string(),
+                side: side.as_str().to_string(),
+                price: *price_start,
+                primary_qty: *total_qty,
+                secondary_qty: *price_end,
+                notional_usd: *total_usd,
+                duration_ms: *duration_ms,
+                fill_rate_pct: *level_count as f64,
+            },
         }
     }
 
@@ -181,6 +210,15 @@ impl PersistedAnomalyEntry {
                 price: self.price,
                 visible_qty: self.primary_qty,
                 executed_qty: self.secondary_qty,
+            },
+            "MARKET_SWEEP" => AnomalyKind::MarketSweep {
+                side: parsed_side,
+                price_start: self.price,
+                price_end: self.secondary_qty,
+                total_qty: self.primary_qty,
+                total_usd: self.notional_usd,
+                duration_ms: self.duration_ms,
+                level_count: self.fill_rate_pct.round() as usize,
             },
             _ => AnomalyKind::ObiShift {
                 previous_obi: self.primary_qty,

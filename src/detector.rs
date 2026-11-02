@@ -83,6 +83,16 @@ pub enum AnomalyKind {
         previous_obi: f64,
         current_obi: f64,
     },
+    /// 💥 Agresif Balina Piyasa Baskını (Market Sweep)
+    MarketSweep {
+        side: Side,
+        price_start: f64,
+        price_end: f64,
+        total_qty: f64,
+        total_usd: f64,
+        duration_ms: u64,
+        level_count: usize,
+    },
 }
 
 impl AnomalyKind {
@@ -96,6 +106,13 @@ impl AnomalyKind {
                 format!("🧊 ICEBERG TESPİT EDİLDİ ({})", side.as_str())
             }
             AnomalyKind::ObiShift { .. } => "⚖️ ANİ OBI KAYMASI TESPİT EDİLDİ".to_string(),
+            AnomalyKind::MarketSweep { side, .. } => {
+                let dir = match side {
+                    Side::Bid => "ALIM",
+                    Side::Ask => "SATIŞ",
+                };
+                format!("💥 AGRESİF {} BASKINI (SWEEP)", dir)
+            }
         }
     }
 
@@ -162,6 +179,29 @@ impl AnomalyKind {
                     previous_obi, current_obi
                 )
             }
+            AnomalyKind::MarketSweep {
+                total_qty,
+                total_usd,
+                duration_ms,
+                level_count,
+                ..
+            } => {
+                let qty_str = if *total_qty >= 1_000_000.0 {
+                    format!("{:.2}M", total_qty / 1_000_000.0)
+                } else if *total_qty >= 1_000.0 {
+                    format!("{:.1}k", total_qty / 1_000.0)
+                } else {
+                    format!("{:.2}", total_qty)
+                };
+                format!(
+                    "└─ {} {} ({}) {} kademe {}ms'de süpürüldü",
+                    qty_str,
+                    base_asset,
+                    format_usd_compact(*total_usd),
+                    level_count,
+                    duration_ms
+                )
+            }
         }
     }
 
@@ -188,6 +228,12 @@ impl AnomalyKind {
                     "Alıcı baskısı aniden kontrolü ele aldı.".to_string()
                 } else {
                     "Satıcı baskısı aniden kontrolü ele aldı.".to_string()
+                }
+            }
+            AnomalyKind::MarketSweep { side, price_start, price_end, .. } => {
+                match side {
+                    Side::Bid => format!("Agresif piyasa alıcısı tahtayı ${:.2} -> ${:.2} aralığında deldi!", price_start, price_end),
+                    Side::Ask => format!("Agresif piyasa satıcısı tahtayı ${:.2} -> ${:.2} aralığında deldi!", price_start, price_end),
                 }
             }
         }
@@ -236,6 +282,19 @@ pub struct IcebergState {
     pub last_updated_ms: u64,
 }
 
+/// Agresif kademe süpürme (Market Sweep) tespiti için kısa pencereli işlem kümesi.
+#[derive(Debug, Clone)]
+struct SweepCluster {
+    side: Side,
+    start_ms: u64,
+    last_ms: u64,
+    price_start: f64,
+    price_end: f64,
+    prices_seen: Vec<OrderedPrice>,
+    total_qty: f64,
+    total_usd: f64,
+}
+
 /// Manipülasyon ve Anomali Tespit Motoru (IDS).
 #[derive(Debug)]
 pub struct AnomalyDetector {
@@ -249,6 +308,8 @@ pub struct AnomalyDetector {
     iceberg_states: BTreeMap<(Side, OrderedPrice), IcebergState>,
     last_obi_anchor: Option<(f64, u64)>,
     last_obi_alert_ms: Option<u64>,
+    active_sweep: Option<SweepCluster>,
+    last_sweep_alert_ms: Option<u64>,
 }
 
 impl Default for AnomalyDetector {
@@ -271,6 +332,8 @@ impl AnomalyDetector {
             iceberg_states: BTreeMap::new(),
             last_obi_anchor: None,
             last_obi_alert_ms: None,
+            active_sweep: None,
+            last_sweep_alert_ms: None,
         }
     }
 
@@ -286,6 +349,8 @@ impl AnomalyDetector {
         self.iceberg_states.clear();
         self.last_obi_anchor = None;
         self.last_obi_alert_ms = None;
+        self.active_sweep = None;
+        self.last_sweep_alert_ms = None;
     }
 
     /// Mevcut sistem saatinden milisaniye hassasiyetli (`HH:MM:SS.mmm`) zaman damgası üretir.
@@ -542,6 +607,79 @@ impl AnomalyDetector {
             return Some(record);
         }
 
+        // 3. Agresif Piyasa Baskını (Whale Market Sweep) Tespiti:
+        // Kısa pencerede (<= 1500ms) birden fazla farklı kademeyi süpüren ve
+        // toplamda balina eşiğini aşan agresif piyasa emirlerini tespit eder.
+        let aggressor_side = if is_buyer_maker { Side::Ask } else { Side::Bid };
+        let trade_notional = price * quantity;
+        let price_key = OrderedPrice::new(price);
+
+        let mut sweep_alert: Option<AnomalyRecord> = None;
+
+        if let Some(cluster) = &mut self.active_sweep {
+            if cluster.side == aggressor_side && now_ms.saturating_sub(cluster.last_ms) <= 1500 {
+                cluster.last_ms = now_ms;
+                cluster.price_end = price;
+                if !cluster.prices_seen.contains(&price_key) {
+                    cluster.prices_seen.push(price_key);
+                }
+                cluster.total_qty += quantity;
+                cluster.total_usd += trade_notional;
+
+                let level_count = cluster.prices_seen.len();
+                let duration_ms = cluster.last_ms.saturating_sub(cluster.start_ms);
+
+                let cooldown_ok = match self.last_sweep_alert_ms {
+                    Some(last_alert) => now_ms.saturating_sub(last_alert) > 3_000,
+                    None => true,
+                };
+
+                if level_count >= 3 && cluster.total_usd >= threshold_usd && cooldown_ok {
+                    self.last_sweep_alert_ms = Some(now_ms);
+                    sweep_alert = Some(AnomalyRecord {
+                        timestamp: timestamp_label.to_string(),
+                        kind: AnomalyKind::MarketSweep {
+                            side: cluster.side,
+                            price_start: cluster.price_start,
+                            price_end: cluster.price_end,
+                            total_qty: cluster.total_qty,
+                            total_usd: cluster.total_usd,
+                            duration_ms: duration_ms.max(1),
+                            level_count,
+                        },
+                    });
+                }
+            } else {
+                // Yön değişti veya zaman aşımı oldu; yeni küme başlat
+                self.active_sweep = Some(SweepCluster {
+                    side: aggressor_side,
+                    start_ms: now_ms,
+                    last_ms: now_ms,
+                    price_start: price,
+                    price_end: price,
+                    prices_seen: vec![price_key],
+                    total_qty: quantity,
+                    total_usd: trade_notional,
+                });
+            }
+        } else {
+            self.active_sweep = Some(SweepCluster {
+                side: aggressor_side,
+                start_ms: now_ms,
+                last_ms: now_ms,
+                price_start: price,
+                price_end: price,
+                prices_seen: vec![price_key],
+                total_qty: quantity,
+                total_usd: trade_notional,
+            });
+        }
+
+        if let Some(alert) = sweep_alert {
+            self.push_record(alert.clone());
+            return Some(alert);
+        }
+
         None
     }
 
@@ -746,5 +884,31 @@ mod tests {
         assert_eq!(shift.kind.headline(), "⚖️ ANİ OBI KAYMASI TESPİT EDİLDİ");
         assert!(shift.kind.detail_primary().contains("+0.45"));
         assert!(shift.kind.detail_primary().contains("-0.64"));
+    }
+
+    #[test]
+    fn test_market_sweep_detected_on_multi_level_aggressive_trades() {
+        let mut detector = AnomalyDetector::new(50);
+        let threshold_usd = 100_000.0;
+
+        // 3 farklı kademede art arda gelen agresif piyasa alışları (is_buyer_maker = false)
+        // Kademe 1: 68,000.0'de 1.0 BTC (~$68,000)
+        assert!(detector
+            .on_trade(68_000.0, 1.0, false, 0.0, threshold_usd, 1_000, "01:00:00.000")
+            .is_none());
+
+        // Kademe 2: 68,010.0'da 0.5 BTC (~$34,000)
+        assert!(detector
+            .on_trade(68_010.0, 0.5, false, 0.0, threshold_usd, 1_200, "01:00:00.200")
+            .is_none());
+
+        // Kademe 3: 68,020.0'de 0.8 BTC (~$54,400) -> Toplam 3 kademe ve $156,400 >= $100k
+        let sweep = detector
+            .on_trade(68_020.0, 0.8, false, 0.0, threshold_usd, 1_400, "01:00:00.400")
+            .expect("Agresif piyasa baskını tespit edilmeli");
+
+        assert_eq!(sweep.kind.headline(), "💥 AGRESİF ALIM BASKINI (SWEEP)");
+        assert!(sweep.kind.detail_primary().contains("3 kademe"));
+        assert!(sweep.kind.detail_secondary().contains("tahtayı"));
     }
 }
