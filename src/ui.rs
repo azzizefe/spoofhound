@@ -1092,7 +1092,7 @@ fn render_telemetry_modal(frame: &mut Frame, area: Rect, app: &AppState) {
     )));
     lines.push(Line::from(vec![
         Span::styled("   • MPSC Kuyruk Doluluk: ", Style::default().fg(Color::Gray)),
-        Span::styled(format!("%{queue_pct} (2048 Kapasite)"), Style::default().fg(Color::White)),
+        Span::styled(format!("%{queue_pct} (Tick Limiti)"), Style::default().fg(Color::White)),
         Span::styled(" │ • Sistem Sağlığı:  ", Style::default().fg(Color::Gray)),
         Span::styled(format!("%{health}"), health_style),
     ]));

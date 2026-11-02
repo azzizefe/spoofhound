@@ -119,7 +119,7 @@ fn run_app_loop(
                 Err(_) => break,
             }
         }
-        app.telemetry.record_buffer_health(events_in_tick, 2_048);
+        app.telemetry.record_buffer_health(events_in_tick, MAX_EVENTS_PER_TICK);
 
         // Sıra boşluğu (sequence gap) tespit edildiyse akışı yeniden senkronize et
         if app.resync_requested {
