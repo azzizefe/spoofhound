@@ -86,3 +86,4 @@ Yeni bir özellik veya kod bloğu eklenirken aşağıdaki 6 soruya "EVET" denmel
 - [ ] **Birim ve simülasyon testleri yazıldı mı?** Sahte WebSocket paketleriyle edge-case'ler test edilmelidir.
 - [ ] **Hata durumlarında sistem hayatta kalıyor mu?** Ağ koptuğunda, borsadan geçersiz JSON geldiğinde veya sayısal taşmalarda (`NaN`, `Inf`) sistem panic üretmeden toparlanmalıdır.
 - [ ] **Dokümantasyon güncel mi?** Kod içi Rustdoc açıklamaları ve `todo.md` PR takip tablosu eksiksiz güncellenmelidir.
+

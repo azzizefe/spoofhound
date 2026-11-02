@@ -53,3 +53,4 @@ Kuant masalarında emir defteri ve işlem akışı 4 ana rejimde sınıflandır�
 - **Destek Kalesi (`🛡️ Destek`):** Mevcut fiyata en yakın ve tahtadaki toplam alış derinliğinin önemli bir yüzdesini oluşturan en büyük alış kümelenmesi.
 - **Direnç Kalesi (`⚔️ Direnç`):** Fiyatın önünü kesen en büyük kurumsal satış kümelenmesi.
 - **Analitik Kriter:** Kale büyüklükleri mutlak adet yerine anlık Dolar ($) değeri ve orta fiyata olan yüzdesel uzaklığı ($\pm\%$) ile takip edilir.
+
