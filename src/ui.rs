@@ -615,7 +615,7 @@ pub fn render_ui(frame: &mut Frame, app: &AppState) {
 
     let mut header_spans = vec![
         Span::styled(
-            "─ SpoofHound v0.1.0 ",
+            concat!("─ SpoofHound v", env!("CARGO_PKG_VERSION"), " "),
             Style::default()
                 .fg(Color::Cyan)
                 .add_modifier(Modifier::BOLD),
@@ -1474,7 +1474,7 @@ mod tests {
             rendered_text.push('\n');
         }
 
-        assert!(rendered_text.contains("SpoofHound v0.1.0"));
+        assert!(rendered_text.contains(concat!("SpoofHound v", env!("CARGO_PKG_VERSION"))));
         assert!(rendered_text.contains("Borsa: BINANCE"));
         assert!(rendered_text.contains("Sembol: BTCUSDT"));
         assert!(rendered_text.contains("CANLI L2 EMİR DEFTERİ"));
