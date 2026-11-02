@@ -232,6 +232,28 @@ pub struct ObiSnapshot {
     pub bias: MarketBias,
 }
 
+/// Tahtadaki en güçlü kurumsal likidite kalesi (Destek veya Direnç duvarı).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LiquidityFortress {
+    /// Kalenin bulunduğu fiyat kademesi
+    pub price: f64,
+    /// Kademede bekleyen miktar
+    pub quantity: f64,
+    /// Dolar ($) cinsinden toplam büyüklük
+    pub notional_usd: f64,
+    /// Anlık orta fiyata göre yüzdesel uzaklık: `((fiyat - mid_price) / mid_price) * 100.0`
+    pub distance_pct: f64,
+}
+
+/// Tahtadaki en güçlü alış (Destek) ve satış (Direnç) kaleleri özeti.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct LiquidityClusters {
+    /// En güçlü alış duvarı (Destek Kalesi)
+    pub support: Option<LiquidityFortress>,
+    /// En güçlü satış duvarı (Direnç Kalesi)
+    pub resistance: Option<LiquidityFortress>,
+}
+
 /// Yerel Seviye 2 (L2) Emir Defteri durumu, OBI ve CVD hesaplama motoru.
 #[derive(Debug, Default, Clone)]
 pub struct OrderBook {
@@ -493,6 +515,68 @@ impl OrderBook {
             .collect()
     }
 
+    /// Tahtadaki en yüksek likidite yoğunlaşmasına sahip **En Güçlü Alış Duvarı (Destek Kalesi)**
+    /// ve **En Güçlü Satış Duvarını (Direnç Kalesi)** tespit eder.
+    ///
+    /// İlk `search_depth` kademe (varsayılan: 50) taranarak Dolar ($) notional büyüklüğü en tepe olan
+    /// seviyeler belirlenir ve anlık orta fiyata göre yüzdesel uzaklıkları hesaplanır.
+    pub fn find_liquidity_fortresses(&self, search_depth: usize) -> LiquidityClusters {
+        let mid = match self.mid_price() {
+            Some(m) if m > 0.0 => m,
+            _ => return LiquidityClusters::default(),
+        };
+
+        let depth = search_depth.clamp(5, 200);
+
+        // Destek Kalesi: Bids içerisindeki en yüksek notional USD kademesi
+        let support = self
+            .bids
+            .iter()
+            .rev()
+            .take(depth)
+            .map(|(k, &qty)| {
+                let price = k.0;
+                let notional = price * qty;
+                (price, qty, notional)
+            })
+            .max_by(|a, b| a.2.total_cmp(&b.2))
+            .map(|(price, quantity, notional_usd)| {
+                let distance_pct = ((price - mid) / mid) * 100.0;
+                LiquidityFortress {
+                    price,
+                    quantity,
+                    notional_usd,
+                    distance_pct,
+                }
+            });
+
+        // Direnç Kalesi: Asks içerisindeki en yüksek notional USD kademesi
+        let resistance = self
+            .asks
+            .iter()
+            .take(depth)
+            .map(|(k, &qty)| {
+                let price = k.0;
+                let notional = price * qty;
+                (price, qty, notional)
+            })
+            .max_by(|a, b| a.2.total_cmp(&b.2))
+            .map(|(price, quantity, notional_usd)| {
+                let distance_pct = ((price - mid) / mid) * 100.0;
+                LiquidityFortress {
+                    price,
+                    quantity,
+                    notional_usd,
+                    distance_pct,
+                }
+            });
+
+        LiquidityClusters {
+            support,
+            resistance,
+        }
+    }
+
     /// İlk `depth` fiyat kademesindeki Alış ve Satış hacmine göre
     /// **Emir Defteri Dengesizliği (OBI)** oranını hesaplar:
     ///
@@ -715,5 +799,30 @@ mod tests {
         cvd.reset();
         assert_eq!(cvd.cumulative_usd, 0.0);
         assert_eq!(cvd.total_buy_usd, 0.0);
+    }
+
+    #[test]
+    fn test_find_liquidity_fortresses_support_and_resistance() {
+        let mut book = OrderBook::new();
+        // Bids: 68,000'de 2.0 BTC ($136k), 67,500'de 15.0 BTC ($1.01M -> En büyük Destek!)
+        // Asks: 68,100'de 1.5 BTC ($102k), 68,500'de 20.0 BTC ($1.37M -> En büyük Direnç!)
+        book.apply_snapshot(
+            10,
+            &[(68_000.0, 2.0), (67_500.0, 15.0)],
+            &[(68_100.0, 1.5), (68_500.0, 20.0)],
+        );
+
+        let clusters = book.find_liquidity_fortresses(20);
+        let support = clusters.support.expect("Destek kalesi bulunmalı");
+        assert_eq!(support.price, 67_500.0);
+        assert_eq!(support.quantity, 15.0);
+        assert!(support.notional_usd > 1_000_000.0);
+        assert!(support.distance_pct < 0.0); // fiyattan daha düşük
+
+        let resistance = clusters.resistance.expect("Direnç kalesi bulunmalı");
+        assert_eq!(resistance.price, 68_500.0);
+        assert_eq!(resistance.quantity, 20.0);
+        assert!(resistance.notional_usd > 1_300_000.0);
+        assert!(resistance.distance_pct > 0.0); // fiyattan daha yüksek
     }
 }
