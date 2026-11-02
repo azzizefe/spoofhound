@@ -101,6 +101,12 @@ impl AnomalyKind {
 
     /// TUI IDS radarı için ağaç yapısındaki (`└─ ...`) birinci detay satırını üretir.
     pub fn detail_primary(&self) -> String {
+        self.detail_primary_with_asset("BTC")
+    }
+
+    /// TUI IDS radarı için aktif baz varlık simgesini (örn. `"ETH"`, `"SOL"`, `"PEPE"`)
+    /// kullanarak ağaç yapısındaki birinci detay satırını üretir.
+    pub fn detail_primary_with_asset(&self, base_asset: &str) -> String {
         match self {
             AnomalyKind::Spoof {
                 pulled_qty,
@@ -108,9 +114,17 @@ impl AnomalyKind {
                 duration_ms,
                 ..
             } => {
+                let qty_str = if *pulled_qty >= 1_000_000.0 {
+                    format!("{:.2}M", pulled_qty / 1_000_000.0)
+                } else if *pulled_qty >= 1_000.0 {
+                    format!("{:.1}k", pulled_qty / 1_000.0)
+                } else {
+                    format!("{:.1}", pulled_qty)
+                };
                 format!(
-                    "└─ {:.1} BTC ({}) {}ms'de çekildi",
-                    pulled_qty,
+                    "└─ {} {} ({}) {}ms'de çekildi",
+                    qty_str,
+                    base_asset,
                     format_usd_compact(*notional_usd),
                     duration_ms
                 )
@@ -120,9 +134,23 @@ impl AnomalyKind {
                 executed_qty,
                 ..
             } => {
+                let vis_str = if *visible_qty >= 1_000_000.0 {
+                    format!("{:.2}M", visible_qty / 1_000_000.0)
+                } else if *visible_qty >= 1_000.0 {
+                    format!("{:.1}k", visible_qty / 1_000.0)
+                } else {
+                    format!("{:.1}", visible_qty)
+                };
+                let exec_str = if *executed_qty >= 1_000_000.0 {
+                    format!("{:.2}M", executed_qty / 1_000_000.0)
+                } else if *executed_qty >= 1_000.0 {
+                    format!("{:.1}k", executed_qty / 1_000.0)
+                } else {
+                    format!("{:.1}", executed_qty)
+                };
                 format!(
-                    "└─ Görünür: {:.1} BTC | Gerçekleşen: {:.1} BTC",
-                    visible_qty, executed_qty
+                    "└─ Görünür: {} {} | Gerçekleşen: {} {}",
+                    vis_str, base_asset, exec_str, base_asset
                 )
             }
             AnomalyKind::ObiShift {

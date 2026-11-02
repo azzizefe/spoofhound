@@ -151,13 +151,13 @@ Aşağıdaki 5 yeni faz (**Faz 11 – Faz 15**), mevcut çalışan sistemi **hi�
 ---
 
 ## 🎯 Faz 11: Kuant Düzeyinde Dinamik Balina Eşiği (USD & İstatistiksel Derinlik — `[a]` Kısayolu)
-- [ ] **11.1. Dolar Bazlı (USD Notional) ve Derinlik Adaptasyonu (`orderbook.rs` & `config.rs`):**
+- [x] **11.1. Dolar Bazlı (USD Notional) ve Derinlik Adaptasyonu (`orderbook.rs` & `config.rs`):**
   - Kuant analistlerinin standart kabul ettiği `$ USD Notional` bazlı dinamik eşik motoru.
-  - Sabit adet (`50.0`) kısıtını kaldırıp anlık orta fiyat (`mid_price`) ve ilk 20 kademedeki medyan likidite derinliğini çarpan olarak kullanan adaptif kalibrasyon (Örn: BTC'de `$150,000`, PEPE'de `$75,000` hedef eşiği).
-- [ ] **11.2. `[a]` Kısayolu ve USD Değeri Gösterimi (`ui.rs`):**
-  - **`[a]`** tuşu ile `🤖 Otomatik Dinamik Eşik (Auto-Calibrate)` ile `🖐️ Manuel Eşik` arasında kesintisiz geçiş.
-  - **`[f]`** tuşu ile hedef USD büyüklükleri (`$50K`, `$100K`, `$250K`, `$500K`, `$1M`) arasında kolay geçiş.
-  - Üst çubukta kuant bilgilendirmesi: `Eşik: ≥1.45 BTC (~$100K) [OTO]`.
+  - Sabit adet kısıtını kaldırıp anlık orta fiyat (`mid_price`) ve ilk 20 kademedeki medyan likidite derinliğini çarpan olarak kullanan adaptif kalibrasyon (`calculate_dynamic_whale_threshold`).
+- [x] **11.2. `[a]` Kısayolu ve USD Değeri Gösterimi (`ui.rs`):**
+  - **`[a]`** tuşu ile `🤖 Otomatik Dinamik Eşik (Auto-Calibrate)` ile `🖐️ Manuel Eşik` arasında kesintisiz geçiş (`ThresholdMode::Auto` vs `Manual`).
+  - **`[f]`** tuşu ile hedef USD büyüklükleri (`$100K`, `$250K`, `$500K`, `$1M`, `$5M`) arasında dinamik geçiş.
+  - Üst çubukta ve alt panelde kuant bilgilendirmesi: `Eşik (≥1.47 BTC (~$100k) [OTO])`.
 
 > **💡 Bu Faz Ne İşe Yarar? (Kuant ve Trader Katkısı)**
 > Farklı fiyat ve hacim skalasındaki coinlerde (`BTC` ~\$68,000 vs `PEPE` ~\$0.000009) manuel ayar yapma yükünü sıfırlayarak sahte balina alarmlarını (false positive) engeller.
@@ -237,7 +237,7 @@ Aşağıdaki 5 yeni faz (**Faz 11 – Faz 15**), mevcut çalışan sistemi **hi�
 | **PR #8** | `feat/phase8-multi-exchange` | Bybit, OKX, Coinbase & `[e]` Geçişi | ✅ Merge Edildi |
 | **PR #9** | `feat/phase9-recorder-replay` | CSV/JSONL Kayıt, İstatistik & Replay | ✅ Merge Edildi |
 | **PR #10** | `feat/phase10-simulation-tests` | Simülasyon Testleri & v0.2.0 Dokümantasyon | ✅ Merge Edildi |
-| **PR #11** | `feat/phase11-auto-whale-threshold` | `src/config.rs`, `src/orderbook.rs`, `src/ui.rs`, `todo.md` (`[a]` Kuant Eşik Kalibrasyonu) | ⏳ Bekliyor |
+| **PR #11** | `feat/phase11-auto-whale-threshold` | `src/config.rs`, `src/orderbook.rs`, `src/detector.rs`, `src/ui.rs`, `todo.md` (`[a]` Kuant Eşik Kalibrasyonu) | 🚀 Açıldı |
 | **PR #12** | `feat/phase12-cvd-market-sweep` | `src/orderbook.rs`, `src/detector.rs`, `src/ui.rs`, `todo.md` (CVD & `💥 Market Sweep`) | ⏳ Bekliyor |
 | **PR #13** | `feat/phase13-liquidity-walls` | `src/orderbook.rs`, `src/ui.rs`, `todo.md` (`🛡️ Destek` & `⚔️ Direnç` Kaleleri) | ⏳ Bekliyor |
 | **PR #14** | `feat/phase14-latency-telemetry` | `src/network.rs`, `src/ui.rs`, `todo.md` (`[l]` Gecikme Takibi & Operasyonel Titizlik) | ⏳ Bekliyor |
