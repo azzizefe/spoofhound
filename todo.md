@@ -180,12 +180,12 @@ Aşağıdaki 5 yeni faz (**Faz 11 – Faz 15**), mevcut çalışan sistemi **hi�
 ---
 
 ## 🏰 Faz 13: Likidite Kaleleri Analizörü (En Güçlü Destek & Direnç Duvarları)
-- [ ] **13.1. En Yüksek Hacimli Seviye Tespiti (`orderbook.rs`):**
-  - Tüm emir defterini tarayarak en büyük likidite yoğunlaşmasına sahip **En Güçlü Alış Duvarı (Destek Kalesi)** ve **En Güçlü Satış Duvarını (Direnç Kalesi)** tespit etme.
+- [x] **13.1. En Yüksek Hacimli Seviye Tespiti (`orderbook.rs`):**
+  - Tüm emir defterini tarayarak en büyük likidite yoğunlaşmasına sahip **En Güçlü Alış Duvarı (Destek Kalesi)** ve **En Güçlü Satış Duvarını (Direnç Kalesi)** tespit etme (`find_liquidity_fortresses`).
   - Mevcut fiyata olan yüzdesel uzaklığı ($\pm\%\Delta$) ve toplam Dolar büyüklüğünü anlık hesaplama.
-- [ ] **13.2. Sol Panel Alt Özeti (`ui.rs`):**
-  - Sol panelin altında tek satırda temiz gösterim:
-    `🛡️ Destek: 67,420.00 ($2.4M | -%0.35) │ ⚔️ Direnç: 68,150.00 ($3.1M | +%0.72)`.
+- [x] **13.2. Sol Panel Alt Özeti (`ui.rs`):**
+  - Sol panelin altında tek satırda temiz ve şık kurumsal gösterim:
+    `🛡️ Destek: 67,420.00 ($2.4M | -0.35%) │ ⚔️ Direnç: 68,150.00 ($3.1M | +0.72%)`.
 
 > **💡 Bu Faz Ne İşe Yarar? (Kuant ve Trader Katkısı)**
 > Trader'ların saniyeler içinde karar verirken fiyatın nerede takılabileceğini veya nerede büyük kurumsal likidite beklediğini tek bakışta görmesini sağlar.
@@ -238,8 +238,8 @@ Aşağıdaki 5 yeni faz (**Faz 11 – Faz 15**), mevcut çalışan sistemi **hi�
 | **PR #9** | `feat/phase9-recorder-replay` | CSV/JSONL Kayıt, İstatistik & Replay | ✅ Merge Edildi |
 | **PR #10** | `feat/phase10-simulation-tests` | Simülasyon Testleri & v0.2.0 Dokümantasyon | ✅ Merge Edildi |
 | **PR #11** | `feat/phase11-auto-whale-threshold` | `src/config.rs`, `src/orderbook.rs`, `src/detector.rs`, `src/ui.rs`, `todo.md` (`[a]` Kuant Eşik Kalibrasyonu) | ✅ Merge Edildi |
-| **PR #12** | `feat/phase12-cvd-market-sweep` | `src/orderbook.rs`, `src/detector.rs`, `src/recorder.rs`, `src/ui.rs`, `todo.md` (CVD & `💥 Market Sweep`) | 🚀 Açıldı |
-| **PR #13** | `feat/phase13-liquidity-walls` | `src/orderbook.rs`, `src/ui.rs`, `todo.md` (`🛡️ Destek` & `⚔️ Direnç` Kaleleri) | ⏳ Bekliyor |
+| **PR #12** | `feat/phase12-cvd-market-sweep` | `src/orderbook.rs`, `src/detector.rs`, `src/recorder.rs`, `src/ui.rs`, `todo.md` (CVD & `💥 Market Sweep`) | ✅ Merge Edildi |
+| **PR #13** | `feat/phase13-liquidity-walls` | `src/orderbook.rs`, `src/ui.rs`, `todo.md` (`🛡️ Destek` & `⚔️ Direnç` Kaleleri) | 🚀 Açıldı |
 | **PR #14** | `feat/phase14-latency-telemetry` | `src/network.rs`, `src/ui.rs`, `todo.md` (`[l]` Gecikme Takibi & Operasyonel Titizlik) | ⏳ Bekliyor |
 | **PR #15** | `feat/phase15-operational-control-tests` | `src/ui.rs`, `README.md`, `todo.md` (`[Space]` Dondurma, `[?]` Rehber & Testler) | ⏳ Bekliyor |
 

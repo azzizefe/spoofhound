@@ -614,8 +614,8 @@ fn render_orderbook_panel(frame: &mut Frame, area: Rect, app: &AppState) {
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
-    // Başlık + ayırıcı + MAKAS satırı dışında kalan yüksekliği ASK ve BID arasında paylaştır
-    let available_rows = inner.height.saturating_sub(4) as usize;
+    // Başlık + ayırıcı + MAKAS + Kaleler satırı için ayrılan alan
+    let available_rows = inner.height.saturating_sub(5) as usize;
     let depth_per_side = (available_rows / 2).clamp(3, 12);
 
     let effective_threshold = app.effective_whale_threshold_usd();
@@ -633,7 +633,7 @@ fn render_orderbook_panel(frame: &mut Frame, area: Rect, app: &AppState) {
         .fold(0.0_f64, f64::max);
 
     let base_asset = app.base_asset();
-    let mut lines: Vec<Line> = Vec::with_capacity(depth_per_side * 2 + 4);
+    let mut lines: Vec<Line> = Vec::with_capacity(depth_per_side * 2 + 6);
 
     // Panel Başlığı
     lines.push(Line::from(Span::styled(
@@ -723,6 +723,43 @@ fn render_orderbook_panel(frame: &mut Frame, area: Rect, app: &AppState) {
             ),
         ]));
     }
+
+    // Alt Bölüm: Likidite Kaleleri (En Güçlü Destek & Direnç Duvarları)
+    let clusters = app.orderbook.find_liquidity_fortresses(50);
+    let support_str = match clusters.support {
+        Some(s) => format!(
+            "🛡️ Destek: {} ({} | {:+.2}%)",
+            format_price_with_commas(s.price),
+            crate::detector::format_usd_compact(s.notional_usd),
+            s.distance_pct
+        ),
+        None => "🛡️ Destek: --".to_string(),
+    };
+    let resistance_str = match clusters.resistance {
+        Some(r) => format!(
+            "⚔️ Direnç: {} ({} | {:+.2}%)",
+            format_price_with_commas(r.price),
+            crate::detector::format_usd_compact(r.notional_usd),
+            r.distance_pct
+        ),
+        None => "⚔️ Direnç: --".to_string(),
+    };
+
+    lines.push(Line::from(Span::styled(
+        " ──────────────────────────────────────────",
+        Style::default().fg(Color::DarkGray),
+    )));
+    lines.push(Line::from(vec![
+        Span::styled(
+            format!(" {}", support_str),
+            Style::default().fg(Color::LightGreen).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(" │ ", Style::default().fg(Color::DarkGray)),
+        Span::styled(
+            resistance_str,
+            Style::default().fg(Color::LightRed).add_modifier(Modifier::BOLD),
+        ),
+    ]));
 
     let paragraph = Paragraph::new(lines).alignment(Alignment::Left);
     frame.render_widget(paragraph, inner);
