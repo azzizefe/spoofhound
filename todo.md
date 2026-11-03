@@ -243,8 +243,8 @@ Aşağıdaki 5 yeni faz (**Faz 11 – Faz 15**), mevcut çalışan sistemi **hi�
 | **PR #14** | `feat/phase14-latency-telemetry` | `src/network.rs`, `src/ui.rs`, `src/main.rs`, `todo.md` (`[l]` Gecikme Takibi & Operasyonel Titizlik) | ✅ Merge Edildi |
 | **PR #15** | `feat/phase15-operational-control-tests` | `src/ui.rs`, `README.md`, `todo.md` (`[Space]` Dondurma, `[?]` Rehber & Testler) | ✅ Merge Edildi |
 | **PR #16** | `feat/phase16-whale-fingerprinting` | `src/detector.rs`, `src/ui.rs`, `src/recorder.rs`, `todo.md` (Balina Algoritma İmzası & Profilleme) | ✅ Merge Edildi |
-| **PR #17** | `feat/phase17-cross-exchange-lead-lag` | `src/network.rs`, `src/orderbook.rs`, `src/ui.rs`, `todo.md` (`[x]` Çapraz Borsa Arbitraj & Fiyat Öncülüğü) | 🚀 Açıldı |
-| **PR #18** | `feat/phase18-microstructure-regimes` | `src/detector.rs`, `src/ui.rs`, `todo.md` (Short/Long Squeeze & Kurumsal Emilim Rejimi) | ⏳ Bekliyor |
+| **PR #17** | `feat/phase17-cross-exchange-lead-lag` | `src/network.rs`, `src/orderbook.rs`, `src/ui.rs`, `todo.md` (`[x]` Çapraz Borsa Arbitraj & Fiyat Öncülüğü) | ✅ Merge Edildi |
+| **PR #18** | `feat/phase18-microstructure-regimes` | `src/detector.rs`, `src/ui.rs`, `todo.md` (Short/Long Squeeze & Kurumsal Emilim Rejimi) | 🚀 Açıldı |
 | **PR #19** | `feat/phase19-audio-visual-alarms` | `src/ui.rs`, `src/config.rs`, `todo.md` (`[b]` Taktik Sesli Zil & Görsel Flaş Alarmı) | ⏳ Bekliyor |
 | **PR #20** | `feat/phase20-shadow-pnl-alpha-engine` | `src/detector.rs`, `src/ui.rs`, `README.md`, `todo.md` (`[t]` Gölge PnL & Canlı Alfa Karnesi) | ⏳ Bekliyor |
 
@@ -300,13 +300,13 @@ Aşağıdaki 5 yeni faz (**Faz 16 – Faz 20**), SpoofHound'un mevcut çalışan
 ---
 
 ## 🌪️ Faz 18: Spot Likidite Vakumu ve Kurumsal Emilim Radarı (Spot Liquidity Vacuum & Absorption Detector)
-- [ ] **18.1. Spot Mikro Yapı Rejim Sınıflandırıcı (`detector.rs`):**
+- [x] **18.1. Spot Mikro Yapı Rejim Sınıflandırıcı (`detector.rs`):**
   - Spot piyasanın gerçeklerine uygun doğru finansal modelleme (vadeli piyasa verisi olmadan "Short Squeeze" yanılgısına düşmeyen kuant sınıflandırması):
     1. `💥 LİKİDİTE VAKUMU & BASKIN (Vacuum Cascade):` Pasif direnç/destek kaleleri aniden çekilirken CVD'de agresif alıcı/satıcı baskınının kademeleri süpürmesi (Sert yönlü patlama).
     2. `🛡️ GİZLİ KURUMSAL EMİLİM (Institutional Absorption):` Direnç kalesinde rekor taker alım hacmine rağmen fiyatın yukarı gidememesi (Görünmeyen devasa arz bloğu $\rightarrow$ Boğa Tuzağı riski).
     3. `🕳️ ANİ DERİNLİK ÇÖKMESİ (Flash Thinning):` İlk 10 kademedeki toplam derinliğin tarihsel medyanın %25 altına inmesi (Aşırı kayma ve ani iğne atma riski).
     4. `⚖️ DENGELİ PİYASA YAPICILIĞI (Two-Sided Consolidation):` OBI ve CVD'nin nötr bantta dengelendiği stabil rejim.
-- [ ] **18.2. Sol Panel Canlı Rejim Rozeti (`ui.rs`):**
+- [x] **18.2. Sol Panel Canlı Rejim Rozeti (`ui.rs`):**
   - Emir defterinin üst başlığında dikkat çekici piyasa rejimi rozeti:
     `[ REJİM: 🛡️ GİZLİ EMİLİM (Dirençte Satış) ]` veya `[ REJİM: 💥 LİKİDİTE VAKUMU ]`.
 

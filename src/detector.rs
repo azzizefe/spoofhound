@@ -36,8 +36,90 @@ const OBI_ALERT_COOLDOWN_MS: u64 = 3_000;
 const MAX_TRACKED_LEVELS: usize = 1_000;
 const STALE_LEVEL_TTL_MS: u64 = 60_000;
 
-/// Emir yönü (Alış veya Satış kademesi).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+/// Spot mikro yapı rejimi (Faz 18) için tarihsel derinlik medyan penceresi kapasitesi.
+const DEPTH_HISTORY_CAPACITY: usize = 128;
+
+/// Anomali tetikli rejimlerin (Likidite Vakumu / Kurumsal Emilim) aktif kalma süresi (ms).
+const REGIME_ACTIVE_TTL_MS: u64 = 8_000;
+
+/// Spot Piyasa Mikro Yapı Rejimi Sınıflandırması (Faz 18).
+///
+/// Vadeli piyasa verisi (Open Interest / Funding) olmadan "Short Squeeze" yanılgısına
+/// düşmeyen, doğrudan Spot L2 derinlik + CVD + Iceberg/Sweep dinamiklerine dayalı kuant modeli.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SpotRegimeKind {
+    /// 💥 LİKİDİTE VAKUMU & BASKIN (Vacuum Cascade):
+    /// Pasif kaleler çekilirken veya kademeler boşalırken agresif emirlerin tahtayı süpürmesi.
+    VacuumCascade { side: Side },
+    /// 🛡️ GİZLİ KURUMSAL EMİLİM (Institutional Absorption):
+    /// Yüksek agresif alım/satım hacmine rağmen gizli arz/talep bloğunun fiyatı tutması (Boğa/Ayı Tuzağı riski).
+    InstitutionalAbsorption { side: Side },
+    /// 🕳️ ANİ DERİNLİK ÇÖKMESİ (Flash Thinning):
+    /// İlk 10 kademedeki toplam derinliğin tarihsel medyanın %25 altına inmesi (Aşırı kayma riski).
+    FlashThinning { depth_ratio_pct: u8 },
+    /// ⚖️ DENGELİ PİYASA YAPICILIĞI (Two-Sided Consolidation):
+    /// OBI ve CVD'nin nötr bantta dengelendiği stabil piyasa yapıcılığı rejimi.
+    TwoSidedConsolidation,
+}
+
+impl Default for SpotRegimeKind {
+    fn default() -> Self {
+        SpotRegimeKind::TwoSidedConsolidation
+    }
+}
+
+/// Spot mikro yapı rejiminin anlık ölçüm özeti ve UI rozet üreticisi (Faz 18).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SpotRegimeState {
+    pub kind: SpotRegimeKind,
+    pub updated_at_ms: u64,
+    pub top10_depth_usd: f64,
+    pub median_depth_usd: f64,
+    pub obi: f64,
+    pub buy_ratio_pct: f64,
+}
+
+impl Default for SpotRegimeState {
+    fn default() -> Self {
+        Self {
+            kind: SpotRegimeKind::TwoSidedConsolidation,
+            updated_at_ms: 0,
+            top10_depth_usd: 0.0,
+            median_depth_usd: 0.0,
+            obi: 0.0,
+            buy_ratio_pct: 50.0,
+        }
+    }
+}
+
+impl SpotRegimeState {
+    /// Sol panelin üst başlığında gösterilecek dikkat çekici canlı rejim rozetini üretir.
+    pub fn badge(&self) -> String {
+        match self.kind {
+            SpotRegimeKind::VacuumCascade { side: Side::Bid } => {
+                "[ REJİM: 💥 LİKİDİTE VAKUMU (Alım Baskını) ]".to_string()
+            }
+            SpotRegimeKind::VacuumCascade { side: Side::Ask } => {
+                "[ REJİM: 💥 LİKİDİTE VAKUMU (Satış Baskını) ]".to_string()
+            }
+            SpotRegimeKind::InstitutionalAbsorption { side: Side::Ask } => {
+                "[ REJİM: 🛡️ GİZLİ EMİLİM (Dirençte Satış) ]".to_string()
+            }
+            SpotRegimeKind::InstitutionalAbsorption { side: Side::Bid } => {
+                "[ REJİM: 🛡️ GİZLİ EMİLİM (Destekte Alış) ]".to_string()
+            }
+            SpotRegimeKind::FlashThinning { depth_ratio_pct } => {
+                format!("[ REJİM: 🕳️ ANİ DERİNLİK ÇÖKMESİ (%{depth_ratio_pct} Medyan) ]")
+            }
+            SpotRegimeKind::TwoSidedConsolidation => {
+                "[ REJİM: ⚖️ DENGELİ PİYASA YAPICILIĞI ]".to_string()
+            }
+        }
+    }
+}
+
+    /// Emir yönü (Alış veya Satış kademesi).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum Side {
     Bid,
     Ask,
@@ -371,6 +453,13 @@ pub struct AnomalyDetector {
     last_obi_alert_ms: Option<u64>,
     active_sweep: Option<SweepCluster>,
     last_sweep_alert_ms: Option<u64>,
+    /// Faz 18: İlk 10 kademe toplam USD derinliğinin tarihsel penceresi (Flash Thinning medyanı için)
+    depth_history_usd: VecDeque<f64>,
+    last_spoof_event: Option<(Side, u64)>,
+    last_iceberg_event: Option<(Side, u64)>,
+    last_sweep_event: Option<(Side, u64)>,
+    /// Faz 18: Güncel Spot Piyasa Mikro Yapı Rejimi
+    pub current_regime: SpotRegimeState,
 }
 
 impl Default for AnomalyDetector {
@@ -395,6 +484,11 @@ impl AnomalyDetector {
             last_obi_alert_ms: None,
             active_sweep: None,
             last_sweep_alert_ms: None,
+            depth_history_usd: VecDeque::with_capacity(DEPTH_HISTORY_CAPACITY),
+            last_spoof_event: None,
+            last_iceberg_event: None,
+            last_sweep_event: None,
+            current_regime: SpotRegimeState::default(),
         }
     }
 
@@ -572,6 +666,11 @@ impl AnomalyDetector {
         self.last_obi_alert_ms = None;
         self.active_sweep = None;
         self.last_sweep_alert_ms = None;
+        self.depth_history_usd.clear();
+        self.last_spoof_event = None;
+        self.last_iceberg_event = None;
+        self.last_sweep_event = None;
+        self.current_regime = SpotRegimeState::default();
     }
 
     /// Mevcut sistem saatinden milisaniye hassasiyetli (`HH:MM:SS.mmm`) zaman damgası üretir.
@@ -722,6 +821,7 @@ impl AnomalyDetector {
                             },
                             fingerprint: Some(fingerprint),
                         };
+                        self.last_spoof_event = Some((side, now_ms));
                         self.push_record(record.clone());
                         detected.push(record);
                     } else if new_notional >= threshold_usd {
@@ -835,6 +935,7 @@ impl AnomalyDetector {
                 },
                 fingerprint: Some(fingerprint),
             };
+            self.last_iceberg_event = Some((resting_side, now_ms));
             self.push_record(record.clone());
             return Some(record);
         }
@@ -912,6 +1013,9 @@ impl AnomalyDetector {
         }
 
         if let Some(alert) = sweep_alert {
+            if let AnomalyKind::MarketSweep { side, .. } = alert.kind {
+                self.last_sweep_event = Some((side, now_ms));
+            }
             self.active_sweep = None;
             self.push_record(alert.clone());
             return Some(alert);
@@ -986,6 +1090,154 @@ impl AnomalyDetector {
             self.iceberg_states
                 .retain(|_, s| now_ms.saturating_sub(s.last_updated_ms) <= STALE_LEVEL_TTL_MS);
         }
+    }
+
+    /// İlk 10 alış ve satış kademesindeki toplam USD derinliğini hesaplar.
+    pub fn calculate_top10_depth_usd(book: &OrderBook) -> f64 {
+        let bid_usd: f64 = book
+            .bids
+            .iter()
+            .rev()
+            .take(10)
+            .map(|(p, q)| p.0 * (*q))
+            .sum();
+        let ask_usd: f64 = book
+            .asks
+            .iter()
+            .take(10)
+            .map(|(p, q)| p.0 * (*q))
+            .sum();
+        bid_usd + ask_usd
+    }
+
+    /// Tarihsel derinlik penceresinin medyan USD değerini döndürür.
+    pub fn median_top10_depth_usd(&self) -> f64 {
+        if self.depth_history_usd.is_empty() {
+            return 0.0;
+        }
+        let mut sorted: Vec<f64> = self
+            .depth_history_usd
+            .iter()
+            .copied()
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .collect();
+        if sorted.is_empty() {
+            return 0.0;
+        }
+        sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let mid = sorted.len() / 2;
+        if sorted.len() % 2 == 1 {
+            sorted[mid]
+        } else {
+            (sorted[mid - 1] + sorted[mid]) * 0.5
+        }
+    }
+
+    /// Spot piyasa mikro yapı rejimini (`VacuumCascade`, `InstitutionalAbsorption`, `FlashThinning`,
+    /// `TwoSidedConsolidation`) canlı L2 emir defteri, OBI, 60s CVD akışı ve son anomalilere göre sınıflandırır.
+    pub fn evaluate_spot_regime(&mut self, book: &OrderBook, now_ms: u64) -> SpotRegimeState {
+        let top10_depth_usd = Self::calculate_top10_depth_usd(book);
+        let median_before = self.median_top10_depth_usd();
+
+        if top10_depth_usd > 0.0 {
+            if self.depth_history_usd.len() >= DEPTH_HISTORY_CAPACITY {
+                self.depth_history_usd.pop_front();
+            }
+            self.depth_history_usd.push_back(top10_depth_usd);
+        }
+
+        let median_depth_usd = if median_before > 0.0 {
+            median_before
+        } else {
+            self.median_top10_depth_usd()
+        };
+
+        let obi = book.calculate_obi(10);
+        let (buy_ratio_pct, _sell_ratio_pct) = book.cvd.rolling_60s_ratio(now_ms);
+        let recent_vol_usd = book.cvd.total_buy_usd + book.cvd.total_sell_usd;
+
+        // 1. Öncelik: 💥 LİKİDİTE VAKUMU & BASKIN (Vacuum Cascade)
+        // Yakın zamanda agresif bir Market Sweep gerçekleştiyse VEYA pasif bir Spoof kalesi
+        // aniden çekilirken karşı yönde güçlü agresif baskın / OBI kırılımı oluştuysa.
+        let recent_sweep = self.last_sweep_event.and_then(|(side, ts)| {
+            if now_ms.saturating_sub(ts) <= REGIME_ACTIVE_TTL_MS {
+                Some(side)
+            } else {
+                None
+            }
+        });
+        let recent_spoof_vacuum = self.last_spoof_event.and_then(|(spoof_side, ts)| {
+            if now_ms.saturating_sub(ts) <= REGIME_ACTIVE_TTL_MS {
+                // Ask kalesi çekilip alıcılar (OBI > 0.35 veya Buy Ratio > %65) tahtaya saldırıyorsa -> Alım Vakumu
+                if spoof_side == Side::Ask && (obi >= 0.35 || buy_ratio_pct >= 65.0) {
+                    return Some(Side::Bid);
+                }
+                // Bid kalesi çekilip satıcılar (OBI < -0.35 veya Buy Ratio < %35) saldırıyorsa -> Satış Vakumu
+                if spoof_side == Side::Bid && (obi <= -0.35 || buy_ratio_pct <= 35.0) {
+                    return Some(Side::Ask);
+                }
+            }
+            None
+        });
+
+        // 2. Öncelik: 🛡️ GİZLİ KURUMSAL EMİLİM (Institutional Absorption)
+        // Yakın zamanda bir Iceberg gizli emir tespit edildiyse VEYA OBI ile CVD arasında
+        // belirgin kurumsal emilim uyuşmazlığı (Divergence) varsa:
+        // - Dirençte Satış (Ask Absorption): Agresif alıcı oranı yüksek (>= %65) olmasına rağmen
+        //   satış duvarı erimiyor ve pasif Ask baskısı (OBI <= -0.25) fiyatı bastırıyor.
+        // - Destekte Alış (Bid Absorption): Agresif satıcı oranı yüksek (Buy <= %35) olmasına rağmen
+        //   alış duvarı erimiyor ve pasif Bid baskısı (OBI >= +0.25) fiyatı tutuyor.
+        let recent_iceberg = self.last_iceberg_event.and_then(|(resting_side, ts)| {
+            if now_ms.saturating_sub(ts) <= REGIME_ACTIVE_TTL_MS {
+                Some(resting_side)
+            } else {
+                None
+            }
+        });
+        let divergence_absorption = if recent_vol_usd > 0.0 {
+            if buy_ratio_pct >= 65.0 && obi <= -0.25 {
+                Some(Side::Ask)
+            } else if buy_ratio_pct <= 35.0 && obi >= 0.25 {
+                Some(Side::Bid)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        // 3. Öncelik: 🕳️ ANİ DERİNLİK ÇÖKMESİ (Flash Thinning)
+        // İlk 10 kademedeki toplam derinlik tarihsel medyanın %25 altına indiyse.
+        let is_flash_thinning = self.depth_history_usd.len() >= 5
+            && median_depth_usd > 0.0
+            && top10_depth_usd > 0.0
+            && top10_depth_usd < median_depth_usd * 0.25;
+
+        let kind = if let Some(sweep_side) = recent_sweep.or(recent_spoof_vacuum) {
+            SpotRegimeKind::VacuumCascade { side: sweep_side }
+        } else if let Some(abs_side) = recent_iceberg.or(divergence_absorption) {
+            SpotRegimeKind::InstitutionalAbsorption { side: abs_side }
+        } else if is_flash_thinning {
+            let ratio_pct = ((top10_depth_usd / median_depth_usd) * 100.0)
+                .round()
+                .clamp(1.0, 24.0) as u8;
+            SpotRegimeKind::FlashThinning {
+                depth_ratio_pct: ratio_pct,
+            }
+        } else {
+            SpotRegimeKind::TwoSidedConsolidation
+        };
+
+        let state = SpotRegimeState {
+            kind,
+            updated_at_ms: now_ms,
+            top10_depth_usd,
+            median_depth_usd,
+            obi,
+            buy_ratio_pct,
+        };
+        self.current_regime = state;
+        state
     }
 }
 
@@ -1247,5 +1499,64 @@ mod tests {
         assert_eq!(fp.signature, WhaleSignatureKind::InstitutionalTwap);
         assert!(fp.confidence_pct >= 80);
         assert!(fp.badge().contains("🐋 Kurumsal TWAP/VWAP"));
+    }
+
+    #[test]
+    fn test_spot_microstructure_regime_classifier_all_regimes() {
+        let mut detector = AnomalyDetector::new(50);
+        let mut book = OrderBook::new();
+
+        // 1. Dengeli Piyasa Yapıcılığı (Two-Sided Consolidation)
+        let normal_bids = vec![(68_000.0, 10.0), (67_990.0, 10.0), (67_980.0, 10.0)];
+        let normal_asks = vec![(68_010.0, 10.0), (68_020.0, 10.0), (68_030.0, 10.0)];
+        book.apply_snapshot(1, &normal_bids, &normal_asks);
+
+        for step in 0..6 {
+            let state = detector.evaluate_spot_regime(&book, 1_000 + step * 100);
+            assert_eq!(state.kind, SpotRegimeKind::TwoSidedConsolidation);
+            assert!(state.badge().contains("DENGELİ PİYASA YAPICILIĞI"));
+        }
+
+        // 2. Ani Derinlik Çökmesi (Flash Thinning): İlk 10 kademe derinliği medyanın %25 altına (%10'a) düşüyor
+        let thin_bids = vec![(68_000.0, 1.0), (67_990.0, 1.0), (67_980.0, 1.0)];
+        let thin_asks = vec![(68_010.0, 1.0), (68_020.0, 1.0), (68_030.0, 1.0)];
+        book.apply_snapshot(2, &thin_bids, &thin_asks);
+        let thin_state = detector.evaluate_spot_regime(&book, 2_000);
+        assert!(matches!(
+            thin_state.kind,
+            SpotRegimeKind::FlashThinning { .. }
+        ));
+        assert!(thin_state.badge().contains("ANİ DERİNLİK ÇÖKMESİ"));
+
+        // Derinliği normale döndür
+        book.apply_snapshot(3, &normal_bids, &normal_asks);
+
+        // 3. Gizli Kurumsal Emilim (Institutional Absorption - Dirençte Satış):
+        // Ask kademesinde Iceberg gizli satıcı tespit edildiğinde
+        detector.on_trade(68_010.0, 35.0, false, 2.0, 200_000.0, 3_000, "01:00:03.000");
+        let abs_state = detector.evaluate_spot_regime(&book, 3_100);
+        assert_eq!(
+            abs_state.kind,
+            SpotRegimeKind::InstitutionalAbsorption { side: Side::Ask }
+        );
+        assert_eq!(
+            abs_state.badge(),
+            "[ REJİM: 🛡️ GİZLİ EMİLİM (Dirençte Satış) ]"
+        );
+
+        // 4. Likidite Vakumu & Baskın (Vacuum Cascade):
+        // 3 kademeyi süpüren agresif alım baskını (Market Sweep)
+        detector.on_trade(68_010.0, 1.0, false, 0.0, 100_000.0, 4_000, "01:00:04.000");
+        detector.on_trade(68_020.0, 1.0, false, 0.0, 100_000.0, 4_100, "01:00:04.100");
+        detector.on_trade(68_030.0, 1.0, false, 0.0, 100_000.0, 4_200, "01:00:04.200");
+        let vac_state = detector.evaluate_spot_regime(&book, 4_300);
+        assert_eq!(
+            vac_state.kind,
+            SpotRegimeKind::VacuumCascade { side: Side::Bid }
+        );
+        assert_eq!(
+            vac_state.badge(),
+            "[ REJİM: 💥 LİKİDİTE VAKUMU (Alım Baskını) ]"
+        );
     }
 }
