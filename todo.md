@@ -247,6 +247,11 @@ Aşağıdaki 5 yeni faz (**Faz 11 – Faz 15**), mevcut çalışan sistemi **hi�
 | **PR #18** | `feat/phase18-microstructure-regimes` | `src/detector.rs`, `src/ui.rs`, `todo.md` (Short/Long Squeeze & Kurumsal Emilim Rejimi) | ✅ Merge Edildi |
 | **PR #19** | `feat/phase19-audio-visual-alarms` | `src/ui.rs`, `src/config.rs`, `todo.md` (`[b]` Taktik Sesli Zil & Görsel Flaş Alarmı) | ✅ Merge Edildi |
 | **PR #20** | `feat/phase20-shadow-pnl-alpha-engine` | `src/detector.rs`, `src/ui.rs`, `README.md`, `todo.md` (`[t]` Gölge PnL & Canlı Alfa Karnesi) | 🚀 Açıldı |
+| **PR #21** | `feat/phase21-confluence-sniper-engine` | `src/detector.rs`, `src/orderbook.rs`, `src/ui.rs`, `todo.md` (Çoklu Faktör `A+` Sniper Sinyal & R:R Planlayıcı) | ⏳ Bekliyor |
+| **PR #22** | `feat/phase22-kelly-2x-compounding-vault` | `src/config.rs`, `src/detector.rs`, `src/ui.rs`, `todo.md` (`[k]` 60 Günde 2x Bileşik Kasa, Kelly Boyutlandırma & Zarar Kesici) | ⏳ Bekliyor |
+| **PR #23** | `feat/phase23-session-sweep-vwap-reclaim` | `src/orderbook.rs`, `src/detector.rs`, `src/ui.rs`, `todo.md` (TJR Likidite Avı, Seans High/Low Sweep & VWAP Mıknatısı) | ⏳ Bekliyor |
+| **PR #24** | `feat/phase24-multi-symbol-whale-radar` | `src/network.rs`, `src/ui.rs`, `todo.md` (`[m]` Çoklu Parite Fırsat Tarayıcı & Sıcak Coin Radarı) | ⏳ Bekliyor |
+| **PR #25** | `feat/phase25-trade-ticket-equity-curve` | `src/recorder.rs`, `src/ui.rs`, `README.md`, `todo.md` (`[g]` Tek Tuş İşlem Bileti & 60 Günlük 2x Hedef Eğrisi) | ⏳ Bekliyor |
 
 > **🛡️ Altın Kural (Sıfır Çakışma):**
 > Yeni bir faza geçmeden önce her zaman `git checkout main && git pull origin main` çalıştırılır ve yeni branch güncel `main` üzerinden (`git checkout -b <yeni-branch>`) açılır.
@@ -357,3 +362,104 @@ Aşağıdaki 5 yeni faz (**Faz 16 – Faz 20**), SpoofHound'un mevcut çalışan
 | **Faz 18: Spot Likidite Vakumu** | Metrikler ayrı ayrı okunuyordu. | Spot piyasa dinamiklerine uygun rejim tespiti (`Likidite Vakumu`, `Gizli Emilim`). | Sahte kırılımları (boğa/ayı tuzakları) önceden haber verir. |
 | **Faz 19: Akıllı Alarm (`[b]`)** | Sadece ekrana bakınca görülüyordu. | Üstel soğuma (15s cooldown) korumalı sesli zil ve görsel flaş (Visual Flash). | Alarm kirliliği yaratmadan kritik balina manipülasyonlarını bildirir. |
 | **Faz 20: Net Alfa & Gölge PnL (`[t]`)** | Sinyallerin başarısı bilinmiyordu. | Komisyon (Taker fee) ve kayma (Slippage) cezalı net sanal PnL karnesi. | Kağıt üstü hayalleri silip gerçekte kâr bırakan alarmları kanıtlar. |
+
+---
+---
+
+# 💰 BÖLÜM 5: 60 Günde 2x Sermaye Büyüme Motoru, A+ Sniper Tetiği ve Kelly Risk Kalkanı (v0.5.0 — Faz 21..25)
+
+**Matematiksel Hedef ($100 $\rightarrow$ $200 / 2 Ayda 2x):**
+60 günde sermayeyi **2 katına (`+100%`)** çıkarmak için kumar oynamaya veya 50x kaldıraçla kasa sıfırlamaya gerek yoktur. Bileşik büyüme formülüyle:
+$$(1 + r)^{60} = 2.0 \implies r = 2^{1/60} - 1 \approx \mathbf{+1.16\% / \text{gün}}$$
+Günde ortalama sadece **`+1.16%`** net bileşik getiri (veya işlem yapılan 35 aktif günde ortalama **`+2.0%`**), `$100` kasayı 60. günün sonunda **`$200.15`** seviyesine taşır.
+
+Aşağıdaki **5 yeni faz (Faz 21 – Faz 25)**, mevcut sıfır gecikmeli HFT mimarisini **hiç bozmadan**, ham anomalileri doğrudan **Giriş (Entry) + Stop-Loss (SL) + Kâr Al (TP1/TP2) + Pozisyon Büyüklüğü ($)** içeren eksiksiz bir **2x Sermaye Büyütme Makinesine** dönüştürür:
+
+---
+
+## 🎯 Faz 21: Çoklu Faktör Konfluens & `A+` Sniper İşlem Planlayıcı (Multi-Factor Confluence & R:R Trade Planner)
+- [ ] **21.1. 5-Faktörlü Kurumsal Konfluens Puanlayıcı (`detector.rs` & `orderbook.rs`):**
+  - Tekil alarmlara körü körüne girmek yerine 5 bağımsız kuant sinyalini `0..100` puanlık bir **Konviksiyon Skoru** altında birleştirme:
+    1. **Manipülasyon Kanıtı (+30p):** Karşı tarafta `👻 Spoof` duvarının çekilmesi veya aynı yönde `🧊 Iceberg` emilimi.
+    2. **Agresif Akış Onayı (+25p):** `💥 Market Sweep` veya 60s `CVD` alıcı/satıcı oranının $\ge \%65$ ile yönü desteklemesi.
+    3. **Pasif Kale Koruması (+20p):** Giriş fiyatının hemen arkasında güçlü bir `🛡️ Destek` veya `⚔️ Direnç` kalesinin bulunması (Stop-Loss zırhı).
+    4. **Çapraz Borsa Öncülüğü (+15p):** Faz 17 `Lead-Lag` radarında öncü borsanın (`👑 Coinbase/Binance`) hareketi onaylaması.
+    5. **Mikro Yapı Rejimi Uyumu (+10p):** Faz 18 rejiminin `💥 Likidite Vakumu` veya `🛡️ Gizli Emilim` olması.
+  - Yalnızca **Skor $\ge 80/100$** olan kurulumları **`🔥 A+ SNIPER SETUP`** olarak işaretleme (düşük kaliteli gürültü sinyallerini filtreleme).
+- [ ] **21.2. Otomatik Giriş, Yapısal Stop-Loss ve `1:2.5 R:R` Hedef Hesaplayıcı (`ui.rs`):**
+  - Her `A+` sinyalde emir defterindeki likidite kalelerine göre milimetrik işlem planı üretme:
+    - **Giriş (Entry):** Anlık `Best Ask / Best Bid` veya `Mid Price`.
+    - **Yapısal Stop-Loss (SL):** Destek/Direnç kalesinin hemen arkası (`Kale Fiyatı ∓ %0.15 tampon`), maksimum kayıp sınırı ile korumalı.
+    - **Kâr Al Hedefleri (TP1 & TP2):** Karşıt likidite kalesi önünde minimum **`1:2.0 R:R` (`TP1`)** ve **`1:3.5 R:R` (`TP2`)** net hedefler.
+  - Sağ panelin üst kısmında canlı **`🎯 AKTİF A+ İŞLEM PLANI`** kutusu gösterimi.
+
+> **💡 Bu Faz Ne İşe Yarar? (2 Ayda 2x Katkısı)**
+> "Anomaliyi gördüm ama nereden girip nerede stop olacağım?" sorusunu tamamen bitirir. Sadece en yüksek kazanma ihtimalli (`A+`) kurulumlarda, balina kalesini sırtına zırh olarak alan düşük riskli / yüksek ödüllü (`1:2.5+ R:R`) hazır işlem planı verir.
+
+---
+
+## 🛡️ Faz 22: 60 Günde 2x Bileşik Kasa Yöneticisi, Kesirli Kelly ve Günlük Şalter (`[k]` Kısayolu)
+- [ ] **22.1. Dinamik 2x Bileşik Büyüme ve Kesirli Kelly Pozisyon Boyutlandırıcı (`config.rs` & `detector.rs`):**
+  - Başlangıç sermayesi (örn. `$100.00`, `$300.00`, `$1,000.00` — ayarlardan veya modaldan değiştirilebilir) ve **60 Günlük `2x` (`+1.16%/gün`) Hedef Yörüngesi** motoru.
+  - **Kesirli Kelly (Quarter-Kelly) & Sabit Risk Formülü:**
+    - İşlem başına kasa riskini otomatik olarak **`%1.5 - %2.0`** ile sınırlar (Örn: `$100` kasada işlem başına maksimum `-$1.50` stop riski).
+    - Stop-Loss mesafesine göre (örn. `%0.50` stop mesafesi) girilmesi gereken **Tam Pozisyon Büyüklüğünü (`$300` Notional / `3x` İzole Kaldıraç veya Spot Miktar)** otomatik hesaplar:
+      $$\text{Pozisyon Büyüklüğü (\$)} = \frac{\text{Kasa} \times \text{Risk \%}}{\text{Stop Mesafesi \% + Komisyon \%}}$$
+- [ ] **22.2. Günlük Zarar Kesici Şalter (Daily Drawdown Circuit Breaker) ve `[k]` Kasa Modalı (`ui.rs`):**
+  - **Sermaye Koruma Kalkanı:** Günlük net zarar **`-%3.5`** sınırına ulaşırsa sistem o gün için **`🔒 GÜNLÜK RİSK ŞALTERİ ATILDI (Sermaye Korumada)`** uyarısı vererek intikam işlemlerini (revenge trading) ve kasa erimesini engeller.
+  - Günlük **`+1.16%` (veya `+2.0%`)** hedef tamamlandığında **`✅ GÜNLÜK 2X BİLEŞİK HEDEF TAMAMLANDI`** rozeti.
+  - **`[k]`** kısayolu ile açılan **60 Günde 2x Kasa & Kelly Risk Yönetimi Modalı** (`Başlangıç: $100.00 -> Güncel: $134.20 | Gün 24/60 | Hedefin +%4.1 Önünde`).
+
+> **💡 Bu Faz Ne İşe Yarar? (2 Ayda 2x Katkısı)**
+> Küçük kasaların (`$100 - $500`) 2x yapamamasının 1 numaralı sebebi yanlış pozisyon boyutu ve tek bir kötü günde tüm haftanın kârını geri vermektir. Bu faz, her işlemde kaç dolarlık pozisyon açacağını matematiksel olarak hesaplar ve kötü günlerde şalteri indirerek 60 günlük bileşik büyümeyi garanti altına alır.
+
+---
+
+## 🧲 Faz 23: Seans Likidite Avı (TJR Sweep & Reclaim) ve Kurumsal VWAP Mıknatısı (`orderbook.rs` & `detector.rs`)
+- [ ] **23.1. Seans Tepe/Dip Likidite Havuzu Süpürme (Liquidity Sweep & Reclaim) Dedektörü (`orderbook.rs`):**
+  - Son `15dk / 1s / Seans` yüksek (`Session High`) ve düşük (`Session Low`) fiyat seviyelerini ve bu seviyelerdeki stop/likidite birikimini izleme.
+  - **TJR / Kurumsal Tuzak Kırılımı (Turtle Soup / Liquidity Sweep):** Fiyatın seans tepesini/dibini birkaç baz puan delip stopları patlattıktan hemen sonra ters yönde `🧊 Iceberg` veya `💥 Market Sweep` ile kanal içine geri dönmesini (**Sweep & Reclaim**) yakalama.
+- [ ] **23.2. Canlı Oturum VWAP (Hacim Ağırlıklı Ortalama Fiyat) ve Standart Sapma Bantları (`detector.rs` & `ui.rs`):**
+  - Gerçekleşen tüm işlemlerden canlı $\text{VWAP} = \frac{\sum (P_i \cdot V_i)}{\sum V_i}$ ve $\pm 1\sigma, \pm 2\sigma$ standart sapma bantlarını hesaplama.
+  - Fiyat $\pm 2\sigma$ aşırı sapma bandındayken gelen Spoof/Iceberg sinyallerini **"Yüksek İhtimalli Ortalamaya Dönüş (VWAP Magnet Reversal)"** olarak puanlama ve sol panelde VWAP uzaklığını gösterme.
+
+> **💡 Bu Faz Ne İşe Yarar? (2 Ayda 2x Katkısı)**
+> TJR ve prop trader'ların en yüksek isabet oranına (`>%72 Win Rate`) sahip olduğu "Likiditeyi Süpür -> Kurumsal Emilimi Gör -> VWAP'a Geri Dön" stratejisini doğrudan L2 emir defteri verisiyle otomatikleştirir.
+
+---
+
+## 📡 Faz 24: Çoklu Parite Sıcak Balina & Fırsat Tarayıcı (`[m]` Kısayolu — Multi-Symbol Alpha Scanner)
+- [ ] **24.1. Arka Plan Çoklu Parite Volatilite ve Hacim Patlaması Tarayıcısı (`network.rs`):**
+  - Ana WebSocket akışını hiç yavaşlatmadan, arka planda en yüksek hacimli 20+ ana paritenin (`BTC`, `ETH`, `SOL`, `BNB`, `XRP`, `DOGE`, `SUI`, `PEPE`, `WIF`, `FET`, `INJ`, `ENA` vb.) anlık hacim ivmesini (RVOL), makas daralmasını ve fiyat kırılımlarını hafifletilmiş REST/Ticker özetleriyle tarama.
+- [ ] **24.2. `[m]` Sıcak Fırsat Radarı Modalı ve Tek Tuşla Sıcak Coine Atlama (`ui.rs`):**
+  - **`[m]`** kısayolu ile hangi coinlerde o an balina hareketliliği ve yüksek volatilite olduğunu sıralayan **Sıcak Fırsat Tarayıcısı (Hot Alpha Scanner)** penceresini açma.
+  - Listedeki en hareketli coine `Enter` tuşuyla saniyesinde geçiş yapma.
+
+> **💡 Bu Faz Ne İşe Yarar? (2 Ayda 2x Katkısı)**
+> `$100`'ı `$200` yapmak için ölü bir tahtada saatlerce beklememek gerekir. O saatte balinalar hangi coini (`SUI`, `PEPE`, `SOL`) hareketlendiriyorsa `[m]` radarı seni anında o tahtaya yönlendirir.
+
+---
+
+## 🎫 Faz 25: Tek Tuşla Sanal/Canlı İşlem Bileti ve 60 Günlük 2x Büyüme Karnesi (`[g]` Kısayolu)
+- [ ] **25.1. `[g]` Tek Tuşla `A+` İşlem Bileti (Execution Ticket) ve Pozisyon Takipçisi (`recorder.rs` & `ui.rs`):**
+  - Ekranda bir `A+ Sniper Setup` belirdiğinde **`[g]`** tuşuna basarak önerilen Giriş, Stop-Loss, TP1/TP2 ve Kelly pozisyon büyüklüğü ile işlemi anında **Aktif Pozisyon** olarak kaydetme ve canlı takip etme.
+  - Fiyat `TP1`'e ulaştığında otomatik **"Risk-Free (Stop Girişe Çekildi)"** bildirimi, `TP2` veya `SL` olduğunda net kâr/zararı (`$`) 60 günlük `2x` kasasına işleme ve `logs/compounding_journal.csv` dosyasına kaydetme.
+- [ ] **25.2. 60 Günlük `2x` ($100 $\rightarrow$ $200) Bileşik Büyüme Eğrisi ve İlerleme Çubuğu (`ui.rs` & `README.md`):**
+  - Üst barda veya `[k]` / `[g]` panelinde canlı hedef ilerleme çubuğu:
+    `[ 💰 Kasa: $100.00 ──► $128.40 (+%28.4) │ 2x Hedef: %36 Tamamlandı (Gün 18/60) ]`.
+  - Tüm Faz 21–25 modüllerinin uçtan uca simülasyon ve regresyon testleri.
+
+> **💡 Bu Faz Ne İşe Yarar? (2 Ayda 2x Katkısı)**
+> Seni rastgele işlem açan bir kullanıcıdan, her gün `+1.16%` bileşik büyüme hedefine sadık kalan disiplinli bir fon yöneticisine dönüştürür. Hangi gün hedefin neresinde olduğunu ve `$100` kasanın `$200`'a adım adım nasıl yürüdüğünü canlı olarak kanıtlar.
+
+---
+
+# 📊 Hangi Faz Bize Ne Kazandıracak? (v0.5.0 — 60 Günde 2x Karşılaştırma Tablosu)
+
+| Faz / Özellik | Şu Anki Durum (v0.4.0) | Yapıldığında Ne Olacak? (v0.5.0) | `$100 -> $200` (2 Ayda 2x) Hedefine Doğrudan Katkısı |
+| :--- | :--- | :--- | :--- |
+| **Faz 21: `A+` Sniper & R:R Planı** | Anomaliler tek tek listeleniyor. | 5 faktörlü konfluens skoru (`0-100`) + Otomatik Giriş, SL ve `1:2.5 R:R` TP planı. | Sadece en yüksek isabetli (`A+`) işlemlere, hazır stop ve kâr hedefiyle girmeni sağlar. |
+| **Faz 22: Kelly Kasa & 2x Kalkanı (`[k]`)** | Pozisyon boyutu kullanıcıya bırakılmış. | `$100` kasa için otomatik pozisyon boyutu, `-%3.5` günlük zarar şalteri ve `+1.16%/gün` takipçisi. | Tek bir kötü günde kasanın erimesini %100 engeller; bileşik büyümeyi korur. |
+| **Faz 23: Likidite Avı & VWAP** | Sadece anlık tahta derinliği var. | Seans High/Low likidite süpürmesi (TJR Sweep) + Kurumsal VWAP $\pm 2\sigma$ mıknatısı. | Dipten/tepeden en yüksek kazanma oranlı (`>%70`) dönüş işlemlerini yakalar. |
+| **Faz 24: Çoklu Coin Tarayıcı (`[m]`)** | Tek bir seçili parite izleniyor. | Arka planda 20+ popüler coinde hacim ve volatilite patlaması taraması (`[m]`). | Hareketsiz tahtada vakit kaybetmeyip o an patlayan coine saniyesinde geçmeni sağlar. |
+| **Faz 25: İşlem Bileti & 2x Eğrisi (`[g]`)** | İşlemler harici takip ediliyor. | `[g]` ile tek tuşla pozisyon takibi, otomatik SL/TP izleme ve `$100 -> $200` ilerleme barı. | Disiplini otomatikleştirir; 60 günlük 2x yolculuğunu kurumsal bir fon gibi yönetir. |
