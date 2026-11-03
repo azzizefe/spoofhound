@@ -142,3 +142,4 @@ Geliştirdiğimiz **Spoofhound** motoru halihazırda mikro yapı, L2 derinliği 
    * Günümüz kuantum işlemcileri henüz tam hata düzeltmeli (fault-tolerant) değildir. Bu yüzden şu an en etkili yöntemler **Hibrit (Klasik CPU + Kuantum Ko-İşlemci)** mimarileridir.
 3. **Matematiksel Avantaj:**
    * Kuantum algoritmaları piyasayı tahmin etmede bir "büyü" değil; klasik bilgisayarların hesaplaması haftalar sürecek optimizasyon ve kombinasyon problemlerini saniyeler içine indiren **üstün bir lineer cebir ve olasılık hesaplama motorudur**.
+
