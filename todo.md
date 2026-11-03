@@ -244,8 +244,8 @@ Aşağıdaki 5 yeni faz (**Faz 11 – Faz 15**), mevcut çalışan sistemi **hi�
 | **PR #15** | `feat/phase15-operational-control-tests` | `src/ui.rs`, `README.md`, `todo.md` (`[Space]` Dondurma, `[?]` Rehber & Testler) | ✅ Merge Edildi |
 | **PR #16** | `feat/phase16-whale-fingerprinting` | `src/detector.rs`, `src/ui.rs`, `src/recorder.rs`, `todo.md` (Balina Algoritma İmzası & Profilleme) | ✅ Merge Edildi |
 | **PR #17** | `feat/phase17-cross-exchange-lead-lag` | `src/network.rs`, `src/orderbook.rs`, `src/ui.rs`, `todo.md` (`[x]` Çapraz Borsa Arbitraj & Fiyat Öncülüğü) | ✅ Merge Edildi |
-| **PR #18** | `feat/phase18-microstructure-regimes` | `src/detector.rs`, `src/ui.rs`, `todo.md` (Short/Long Squeeze & Kurumsal Emilim Rejimi) | 🚀 Açıldı |
-| **PR #19** | `feat/phase19-audio-visual-alarms` | `src/ui.rs`, `src/config.rs`, `todo.md` (`[b]` Taktik Sesli Zil & Görsel Flaş Alarmı) | ⏳ Bekliyor |
+| **PR #18** | `feat/phase18-microstructure-regimes` | `src/detector.rs`, `src/ui.rs`, `todo.md` (Short/Long Squeeze & Kurumsal Emilim Rejimi) | ✅ Merge Edildi |
+| **PR #19** | `feat/phase19-audio-visual-alarms` | `src/ui.rs`, `src/config.rs`, `todo.md` (`[b]` Taktik Sesli Zil & Görsel Flaş Alarmı) | 🚀 Açıldı |
 | **PR #20** | `feat/phase20-shadow-pnl-alpha-engine` | `src/detector.rs`, `src/ui.rs`, `README.md`, `todo.md` (`[t]` Gölge PnL & Canlı Alfa Karnesi) | ⏳ Bekliyor |
 
 > **🛡️ Altın Kural (Sıfır Çakışma):**
@@ -316,10 +316,10 @@ Aşağıdaki 5 yeni faz (**Faz 16 – Faz 20**), SpoofHound'un mevcut çalışan
 ---
 
 ## 🔔 Faz 19: Akıllı Soğuma Korumalı Taktik Alarm Motoru (Smart Cooldown Audio & Visual Flash — `[b]` Kısayolu)
-- [ ] **19.1. Üstel Soğuma (Exponential Cooldown) ve Zil Motoru (`ui.rs`):**
+- [x] **19.1. Üstel Soğuma (Exponential Cooldown) ve Zil Motoru (`ui.rs`):**
   - Alarm Yorgunluğunu (Alert Fatigue) önleyen akıllı frekans filtresi: Aynı yöndeki anomalilerde peş peşe çalmayıp 15 saniyelik dinamik soğuma periyodu uygulama.
   - Windows Terminal'de ANSI Bell (`\x07`) sesinin varsayılan olarak kapalı olabilme riskine karşı çapraz platform yerel ses bildirimi desteği.
-- [ ] **19.2. `[b]` Kısayolu ve Görsel Flaş (Visual Bell):**
+- [x] **19.2. `[b]` Kısayolu ve Görsel Flaş (Visual Bell):**
   - **`[b]`** tuşu ile açma/kapama (`🔔 Ses/Flaş: AÇIK (≥$1M - 15s Cooldown)` ⇄ `🔕 KAPALI`).
   - Terminal kenarlıklarında anlık parlak renk değişimi (Visual Flash) ile kulaklık takmayan veya ofiste çalışan profesyoneller için %100 güvenilir sessiz görsel alarm.
 

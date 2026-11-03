@@ -260,6 +260,10 @@ pub struct AppConfig {
     pub threshold_mode: ThresholdMode,
     /// OBI hesaplamasında dikkate alınacak kademe derinliği
     pub obi_depth: usize,
+    /// Faz 19: Taktik sesli zil ve görsel flaş alarmı aktif mi? (`[b]` kısayolu)
+    pub alarm_enabled: bool,
+    /// Faz 19: Aynı yöndeki anomaliler için temel soğuma süresi (milisaniye, varsayılan 15000ms = 15s)
+    pub alarm_base_cooldown_ms: u64,
 }
 
 impl Default for AppConfig {
@@ -281,6 +285,8 @@ impl Default for AppConfig {
             threshold_index: 2,
             threshold_mode: ThresholdMode::Auto, // Faz 11: Varsayılan olarak Akıllı Kuant Modu Açık
             obi_depth: 10,
+            alarm_enabled: true,
+            alarm_base_cooldown_ms: 15_000,
         }
     }
 }
@@ -413,6 +419,12 @@ impl AppConfig {
         self.threshold_mode
     }
 
+    /// `[b]` tuşuna basıldığında taktik sesli/görsel alarm sistemini açar veya kapatır.
+    pub fn toggle_alarm(&mut self) -> bool {
+        self.alarm_enabled = !self.alarm_enabled;
+        self.alarm_enabled
+    }
+
     /// Aktif filtre eşiğini okunabilir metin olarak döndürür (örn. "$100k [OTO]", "$250k [MAN]").
     pub fn formatted_threshold(&self) -> String {
         let val_str = if self.threshold_usd >= 1_000_000.0 {
@@ -490,5 +502,16 @@ mod tests {
         assert_eq!(cfg.exchange.format_symbol("BTCUSDT"), "BTC-USD");
 
         assert_eq!(cfg.next_exchange(), Exchange::Binance);
+    }
+
+    #[test]
+    fn test_alarm_config_default_and_toggle() {
+        let mut cfg = AppConfig::default();
+        assert!(cfg.alarm_enabled);
+        assert_eq!(cfg.alarm_base_cooldown_ms, 15_000);
+        assert!(!cfg.toggle_alarm());
+        assert!(!cfg.alarm_enabled);
+        assert!(cfg.toggle_alarm());
+        assert!(cfg.alarm_enabled);
     }
 }
