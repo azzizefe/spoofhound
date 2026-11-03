@@ -24,6 +24,7 @@ use crate::{
         calculate_2x_compound_progress_pct, format_compounding_curve_banner, AnomalyRecorder,
         GuidedSniperTicket, SniperTicketStage, TicketCloseReason,
     },
+    tjr::TjrEngine,
 };
 
 /// Sol paneldeki hacim çubuğunun (`████░░░░░░`) karakter genişliği.
@@ -225,6 +226,8 @@ pub struct AppState {
     pub pre_pump_selected_idx: usize,
     /// `[g]` Faz 25: Parçalı Kâr Kilitleyen (`%50 TP1 + Breakeven`) İşlem Bileti ve 60 Günlük 2x Eğrisi penceresi açık mı?
     pub show_sniper_ticket_modal: bool,
+    /// Faz 26: İzole TJR & Smart Money Concepts (SMC) Likidite ve Sweep Motoru
+    pub tjr: TjrEngine,
     /// `[Space]` canlı akış donduruldu mu?
     pub is_frozen: bool,
     /// `[?]` / `[h]` Türkçe kuant yardım penceresi açık mı?
@@ -265,6 +268,7 @@ impl AppState {
             pre_pump_candidates: Vec::new(),
             pre_pump_selected_idx: 0,
             show_sniper_ticket_modal: false,
+            tjr: TjrEngine::new(32),
             is_frozen: false,
             show_help_modal: false,
         }
@@ -484,6 +488,8 @@ impl AppState {
                                 );
                             }
                             self.detector.evaluate_spot_regime(&self.orderbook, now_ms);
+                            let clusters = self.orderbook.find_liquidity_fortresses(50);
+                            self.tjr.sync_orderbook_fortresses(&clusters);
                             self.refresh_sniper_plan(now_ms);
                         }
                     }
@@ -550,6 +556,15 @@ impl AppState {
                     is_buyer_maker,
                     effective_ms,
                 );
+                // Faz 26: TJR Likidite havuzları seans tepe/dip ve sweep takibi
+                let trade_notional_usd = price * quantity;
+                if let Some(swept_pool) = self.tjr.on_trade_tick(price, trade_notional_usd, effective_ms) {
+                    self.status_message = format!(
+                        "🏛️ TJR LİKİDİTE AVI: {} (${}) süpürüldü!",
+                        swept_pool.kind.label_tr(),
+                        format_price_with_commas(swept_pool.center_price)
+                    );
+                }
                 if let Some(entry) = self.recorder.on_price_tick_ticket(
                     &sym_str,
                     price,
@@ -1083,6 +1098,7 @@ impl AppState {
         self.orderbook.clear();
         self.detector.reset_all();
         self.lead_lag.reset();
+        self.tjr.reset();
         self.status_message = format!(
             "[{}] Parite değiştirildi: {new_symbol} (Snapshot bekleniyor...)",
             self.config.exchange.as_str()
@@ -1550,6 +1566,14 @@ fn render_orderbook_panel(frame: &mut Frame, area: Rect, app: &AppState) {
             Style::default().fg(Color::LightRed).add_modifier(Modifier::BOLD),
         ),
     ]));
+
+    // Faz 26: Dinamik TJR Likidite Havuz Özeti Rozeti
+    if let Some(mid) = app.orderbook.mid_price() {
+        lines.push(Line::from(Span::styled(
+            format!(" {}", app.tjr.summary_badge(mid)),
+            Style::default().fg(Color::LightCyan),
+        )));
+    }
 
     let paragraph = Paragraph::new(lines).alignment(Alignment::Left);
     frame.render_widget(paragraph, inner);
@@ -4139,5 +4163,55 @@ mod tests {
         // 6. [g] ile modalı kapat
         app.handle_key_event(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE));
         assert!(!app.show_sniper_ticket_modal);
+    }
+
+    #[test]
+    fn test_tjr_liquidity_clusters_synced_and_rendered_in_orderbook_panel() {
+        use ratatui::{backend::TestBackend, Terminal};
+
+        let mut app = AppState::new(AppConfig::default());
+        // L2 Snapshot ile best bid ve ask oluştur
+        app.handle_market_event(
+            MarketEvent::DepthSnapshot {
+                symbol: "BTCUSDT".to_string(),
+                last_update_id: 1,
+                bids: vec![(68_000.0, 10.0), (67_500.0, 50.0)],
+                asks: vec![(68_100.0, 10.0), (68_800.0, 60.0)],
+            },
+            1_000,
+            "12:00:01.000",
+        );
+
+        // Trade ile tepe ve dip seviyelerini tetikle
+        app.handle_market_event(
+            MarketEvent::Trade {
+                symbol: "BTCUSDT".to_string(),
+                price: 68_050.0,
+                quantity: 1.0,
+                is_buyer_maker: false,
+                timestamp_ms: 2_000,
+            },
+            2_000,
+            "12:00:02.000",
+        );
+
+        // TJR modülünün kaleleri senkronize ettiğini ve seans seviyelerini tuttuğunu doğrula
+        assert!(!app.tjr.active_pools.is_empty());
+
+        let backend = TestBackend::new(160, 30);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| render_ui(frame, &app))
+            .expect("TJR Likidite rozeti hatasız çizilmeli");
+
+        let buffer = terminal.backend().buffer();
+        let mut rendered_text = String::new();
+        for y in 0..buffer.area.height {
+            for x in 0..buffer.area.width {
+                rendered_text.push_str(buffer[(x, y)].symbol());
+            }
+            rendered_text.push('\n');
+        }
+        assert!(rendered_text.contains("TJR Likidite:"));
     }
 }
