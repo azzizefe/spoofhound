@@ -241,8 +241,8 @@ Aşağıdaki 5 yeni faz (**Faz 11 – Faz 15**), mevcut çalışan sistemi **hi�
 | **PR #12** | `feat/phase12-cvd-market-sweep` | `src/orderbook.rs`, `src/detector.rs`, `src/recorder.rs`, `src/ui.rs`, `todo.md` (CVD & `💥 Market Sweep`) | ✅ Merge Edildi |
 | **PR #13** | `feat/phase13-liquidity-walls` | `src/orderbook.rs`, `src/ui.rs`, `todo.md` (`🛡️ Destek` & `⚔️ Direnç` Kaleleri) | ✅ Merge Edildi |
 | **PR #14** | `feat/phase14-latency-telemetry` | `src/network.rs`, `src/ui.rs`, `src/main.rs`, `todo.md` (`[l]` Gecikme Takibi & Operasyonel Titizlik) | ✅ Merge Edildi |
-| **PR #15** | `feat/phase15-operational-control-tests` | `src/ui.rs`, `README.md`, `todo.md` (`[Space]` Dondurma, `[?]` Rehber & Testler) | 🚀 Açıldı |
-| **PR #16** | `feat/phase16-whale-fingerprinting` | `src/detector.rs`, `src/ui.rs`, `todo.md` (Balina Algoritma İmzası & Profilleme) | ⏳ Bekliyor |
+| **PR #15** | `feat/phase15-operational-control-tests` | `src/ui.rs`, `README.md`, `todo.md` (`[Space]` Dondurma, `[?]` Rehber & Testler) | ✅ Merge Edildi |
+| **PR #16** | `feat/phase16-whale-fingerprinting` | `src/detector.rs`, `src/ui.rs`, `src/recorder.rs`, `todo.md` (Balina Algoritma İmzası & Profilleme) | 🚀 Açıldı |
 | **PR #17** | `feat/phase17-cross-exchange-lead-lag` | `src/network.rs`, `src/orderbook.rs`, `src/ui.rs`, `todo.md` (`[x]` Çapraz Borsa Arbitraj & Fiyat Öncülüğü) | ⏳ Bekliyor |
 | **PR #18** | `feat/phase18-microstructure-regimes` | `src/detector.rs`, `src/ui.rs`, `todo.md` (Short/Long Squeeze & Kurumsal Emilim Rejimi) | ⏳ Bekliyor |
 | **PR #19** | `feat/phase19-audio-visual-alarms` | `src/ui.rs`, `src/config.rs`, `todo.md` (`[b]` Taktik Sesli Zil & Görsel Flaş Alarmı) | ⏳ Bekliyor |
@@ -266,7 +266,7 @@ Aşağıdaki 5 yeni faz (**Faz 16 – Faz 20**), SpoofHound'un mevcut çalışan
 ---
 
 ## 🧬 Faz 16: İstatistiksel Balina Algoritma İmzası & Profilleyici (Statistical Whale Fingerprinting & Jitter Defense)
-- [ ] **16.1. Çok Değişkenli Algoritmik Kümeleme Motoru (`detector.rs`):**
+- [x] **16.1. Çok Değişkenli Algoritmik Kümeleme Motoru (`detector.rs`):**
   - Sabit milisaniye eşikleri yerine, ağ gecikmesi dalgalanmalarından arındırılmış (de-jittered) çok parametreli mikro yapı analizi:
     - **İptal / Gerçekleşme Oranı (Cancel-to-Fill Ratio):** $\frac{V_{\text{iptal}}}{V_{\text{işlem}} + 1.0}$
     - **Emir Boyutu Varyansı ($\sigma^2$):** Eşit dilimleme (TWAP) vs rastgele dağıtılmış (Smurfing / Jittered) emir geometrisi.
@@ -275,7 +275,7 @@ Aşağıdaki 5 yeni faz (**Faz 16 – Faz 20**), SpoofHound'un mevcut çalışan
     1. `🤖 HFT Market Maker Botu` (Düşük varyans, fiyata yapışık çift taraflı yüksek iptal hızı).
     2. `🐋 Kurumsal TWAP/VWAP Algoritması` (Düşük boyut varyanslı, periyodik kademe tazeleyen Iceberg birikimi).
     3. `🎣 Katmanlı Avcı (Layering Spoof)` (Birden fazla kademeye eş zamanlı sahte yığınak yapıp karşı tarafı süpüren avcı).
-- [ ] **16.2. Radar Panelinde İstatistiksel Balina İmzası Gösterimi (`ui.rs`):**
+- [x] **16.2. Radar Panelinde İstatistiksel Balina İmzası Gösterimi (`ui.rs`):**
   - IDS anomali kayıtlarının altında filtrelenmiş balina imzasını ve güven skorunu gösterme:
     `[01:02:11.402] 👻 SPOOF TESPİT EDİLDİ (ASK) ── [İmza: 🤖 HFT Market Maker | Güven: %92]`.
 

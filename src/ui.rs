@@ -928,7 +928,7 @@ fn render_ids_radar_panel(frame: &mut Frame, area: Rect, app: &AppState) {
                 AnomalyKind::MarketSweep { .. } => Color::LightMagenta,
             };
 
-            lines.push(Line::from(vec![
+            let mut header_spans = vec![
                 Span::styled(
                     format!(" [{}] ", record.timestamp),
                     Style::default().fg(Color::Gray),
@@ -939,7 +939,24 @@ fn render_ids_radar_panel(frame: &mut Frame, area: Rect, app: &AppState) {
                         .fg(headline_color)
                         .add_modifier(Modifier::BOLD),
                 ),
-            ]));
+            ];
+
+            if let Some(fp) = &record.fingerprint {
+                header_spans.push(Span::styled(" ── ", Style::default().fg(Color::DarkGray)));
+                let badge_text = if area.width >= 80 {
+                    fp.badge()
+                } else {
+                    fp.compact_badge()
+                };
+                header_spans.push(Span::styled(
+                    badge_text,
+                    Style::default()
+                        .fg(Color::LightCyan)
+                        .add_modifier(Modifier::BOLD),
+                ));
+            }
+
+            lines.push(Line::from(header_spans));
             lines.push(Line::from(Span::styled(
                 format!("  {}", record.kind.detail_primary_with_asset(base_asset)),
                 Style::default().fg(Color::White),
@@ -1527,6 +1544,7 @@ mod tests {
                     previous_obi: 0.40,
                     current_obi: -0.50,
                 },
+                fingerprint: None,
             });
         }
         assert_eq!(app.detector.logs.len(), 200);
@@ -1583,6 +1601,7 @@ mod tests {
                 duration_ms: 400,
                 fill_rate_pct: 0.0,
             },
+            fingerprint: None,
         };
         app.recorder
             .record("BINANCE", "BTCUSDT", &sample)
@@ -1706,7 +1725,7 @@ mod tests {
 
         // Çizim testi: dondurulmuş durumdaki rozet
         app.is_frozen = true;
-        let backend = TestBackend::new(140, 40);
+        let backend = TestBackend::new(180, 40);
         let mut terminal = Terminal::new(backend).unwrap();
         terminal
             .draw(|frame| render_ui(frame, &app))
@@ -1750,10 +1769,51 @@ mod tests {
 
         // Çizim testi: yardım penceresi
         app.show_help_modal = true;
-        let backend = TestBackend::new(140, 40);
+        let backend = TestBackend::new(180, 40);
         let mut terminal = Terminal::new(backend).unwrap();
         terminal
             .draw(|frame| render_ui(frame, &app))
             .expect("Yardım modalı çizimi hatasız olmalı");
+    }
+
+    #[test]
+    fn test_render_radar_with_whale_fingerprints() {
+        let mut app = AppState::new(AppConfig::default());
+
+        app.detector.push_record(crate::detector::AnomalyRecord {
+            timestamp: "01:02:11.402".to_string(),
+            kind: AnomalyKind::Spoof {
+                side: crate::detector::Side::Ask,
+                price: 68_445.0,
+                pulled_qty: 142.5,
+                notional_usd: 9_753_412.5,
+                duration_ms: 320,
+                fill_rate_pct: 0.0,
+            },
+            fingerprint: Some(crate::detector::WhaleFingerprint {
+                signature: crate::detector::WhaleSignatureKind::HftMarketMaker,
+                confidence_pct: 92,
+                cancel_to_fill_ratio: 80.0,
+                spread_offset_bps: 4.2,
+                size_variance_norm: 0.05,
+            }),
+        });
+
+        let backend = TestBackend::new(180, 40);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| render_ui(frame, &app))
+            .expect("Parmak izli radar arayüzü çizimi hatasız olmalı");
+
+        let buffer = terminal.backend().buffer();
+        let rendered_text: String = buffer
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        // Ekrana çizilen satırları kontrol et
+        let found = buffer.content.iter().any(|c| c.symbol() == "H" || c.symbol() == "M");
+        assert!(found, "HFT Market Maker hücreleri çizilmiş olmalı");
+        assert!(rendered_text.contains("92"), "Güven skoru çizilmiş olmalı");
     }
 }
