@@ -223,6 +223,184 @@ impl CvdTracker {
     }
 }
 
+/// Faz 23: Isınma korumalı (Warm-Up Gated) Rolling VWAP ve ±1σ / ±2σ standart sapma bantları özeti.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VwapBandsSnapshot {
+    /// Hacim Ağırlıklı Ortalama Fiyat (VWAP)
+    pub vwap: f64,
+    /// Hacim ağırlıklı standart sapma (σ)
+    pub sigma: f64,
+    /// +1σ üst bant (`vwap + sigma`)
+    pub upper_1sigma: f64,
+    /// -1σ alt bant (`vwap - sigma`)
+    pub lower_1sigma: f64,
+    /// +2σ ekstrem üst mıknatıs bandı (`vwap + 2 * sigma`)
+    pub upper_2sigma: f64,
+    /// -2σ ekstrem alt mıknatıs bandı (`vwap - 2 * sigma`)
+    pub lower_2sigma: f64,
+    /// Minimum örneklem (`>= 8`) ve minimum süre (`>= 15s`) ısınma şartının tamamlanıp tamamlanmadığı
+    pub is_warmed_up: bool,
+    /// Penceredeki işlem örneklem sayısı
+    pub sample_count: usize,
+    /// Seans içi referans tepe (`Session High`)
+    pub session_high: Option<f64>,
+    /// Seans içi referans dip (`Session Low`)
+    pub session_low: Option<f64>,
+}
+
+/// Faz 23: Seans İçi Tepe/Dip (`15dk / 1s` Likidite Havuzu) ve Isınma Korumalı Rolling VWAP Takipçisi.
+#[derive(Debug, Clone)]
+pub struct SessionVwapTracker {
+    /// `(timestamp_ms, price, quantity)` halkası
+    samples: std::collections::VecDeque<(u64, f64, f64)>,
+    /// Son kırılımdan önceki oturmuş seans tepesi (`prior_session_high`)
+    pub prior_session_high: Option<f64>,
+    /// Son kırılımdan önceki oturmuş seans dibi (`prior_session_low`)
+    pub prior_session_low: Option<f64>,
+    /// Güncel mutlak seans tepesi
+    pub current_session_high: Option<f64>,
+    /// Güncel mutlak seans dibi
+    pub current_session_low: Option<f64>,
+}
+
+impl Default for SessionVwapTracker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SessionVwapTracker {
+    /// Kayan seans penceresi süresi (15 dakika = `900_000 ms`).
+    pub const SESSION_WINDOW_MS: u64 = 900_000;
+    /// Bellek sınırı için maksimum işlem örneklemi.
+    pub const MAX_SAMPLES: usize = 2_048;
+    /// Sahte ilk-dakika VWAP yanılsamasını önleyen minimum işlem sayısı eşiği.
+    pub const MIN_WARMUP_SAMPLES: usize = 8;
+    /// Sahte ilk-dakika VWAP yanılsamasını önleyen minimum süre eşiği (`15_000 ms` = 15s).
+    pub const MIN_WARMUP_DURATION_MS: u64 = 15_000;
+
+    pub fn new() -> Self {
+        Self {
+            samples: std::collections::VecDeque::with_capacity(512),
+            prior_session_high: None,
+            prior_session_low: None,
+            current_session_high: None,
+            current_session_low: None,
+        }
+    }
+
+    /// Parite değişiminde veya sıfırlamada tüm VWAP ve seans tepe/dip verilerini temizler.
+    pub fn reset(&mut self) {
+        self.samples.clear();
+        self.prior_session_high = None;
+        self.prior_session_low = None;
+        self.current_session_high = None;
+        self.current_session_low = None;
+    }
+
+    /// Yeni bir işlemi (`price`, `quantity`, `timestamp_ms`) seans penceresine ekler.
+    pub fn on_trade(&mut self, price: f64, quantity: f64, timestamp_ms: u64) {
+        if !price.is_finite() || price <= 0.0 || !quantity.is_finite() || quantity <= 0.0 {
+            return;
+        }
+
+        // Eğer yeterli geçmiş örneklem biriktiyse, yeni işlem tepe/dibi delmeden önceki
+        // referans seviyeyi `prior_session_high / prior_session_low` olarak koru
+        if self.samples.len() >= 3 {
+            if let Some(cur_high) = self.current_session_high {
+                if price > cur_high && self.prior_session_high.is_none() {
+                    self.prior_session_high = Some(cur_high);
+                }
+            }
+            if let Some(cur_low) = self.current_session_low {
+                if price < cur_low && self.prior_session_low.is_none() {
+                    self.prior_session_low = Some(cur_low);
+                }
+            }
+        }
+
+        self.current_session_high = Some(
+            self.current_session_high
+                .map_or(price, |h| h.max(price)),
+        );
+        self.current_session_low = Some(
+            self.current_session_low
+                .map_or(price, |l| l.min(price)),
+        );
+
+        if self.samples.len() >= Self::MAX_SAMPLES {
+            self.samples.pop_front();
+        }
+        self.samples.push_back((timestamp_ms, price, quantity));
+        self.prune_stale(timestamp_ms);
+    }
+
+    /// 15 dakikadan eski örnekleri temizler.
+    pub fn prune_stale(&mut self, now_ms: u64) {
+        let cutoff = now_ms.saturating_sub(Self::SESSION_WINDOW_MS);
+        while let Some(&(ts, _, _)) = self.samples.front() {
+            if ts < cutoff {
+                self.samples.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+
+    /// VWAP'ın güvenilir olması için minimum örneklem (`>= 8`) ve minimum süre (`>= 15s`)
+    /// ısınma (Warm-Up) şartını doldurup doldurmadığını döndürür.
+    pub fn is_warmed_up(&self, now_ms: u64) -> bool {
+        if self.samples.len() < Self::MIN_WARMUP_SAMPLES {
+            return false;
+        }
+        let Some(&(first_ts, _, _)) = self.samples.front() else {
+            return false;
+        };
+        let last_ts = self.samples.back().map(|&(ts, _, _)| ts).unwrap_or(first_ts);
+        let ref_ts = if now_ms > 0 { now_ms.max(last_ts) } else { last_ts };
+        ref_ts.saturating_sub(first_ts) >= Self::MIN_WARMUP_DURATION_MS
+    }
+
+    /// Güncel Rolling VWAP ve ±1σ, ±2σ standart sapma bantlarını hesaplar.
+    pub fn snapshot(&self, now_ms: u64) -> Option<VwapBandsSnapshot> {
+        if self.samples.is_empty() {
+            return None;
+        }
+        let mut total_pv = 0.0;
+        let mut total_v = 0.0;
+
+        for &(_, p, q) in &self.samples {
+            total_pv += p * q;
+            total_v += q;
+        }
+        if total_v <= 1e-9 {
+            return None;
+        }
+
+        let vwap = total_pv / total_v;
+        let mut weighted_var_sum = 0.0;
+        for &(_, p, q) in &self.samples {
+            let diff = p - vwap;
+            weighted_var_sum += q * diff * diff;
+        }
+        let sigma = (weighted_var_sum / total_v).sqrt().max(vwap * 0.0002);
+        let is_warmed_up = self.is_warmed_up(now_ms);
+
+        Some(VwapBandsSnapshot {
+            vwap,
+            sigma,
+            upper_1sigma: vwap + sigma,
+            lower_1sigma: vwap - sigma,
+            upper_2sigma: vwap + 2.0 * sigma,
+            lower_2sigma: vwap - 2.0 * sigma,
+            is_warmed_up,
+            sample_count: self.samples.len(),
+            session_high: self.current_session_high,
+            session_low: self.current_session_low,
+        })
+    }
+}
+
 /// Hesaplanan anlık OBI metrik özeti.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ObiSnapshot {
@@ -264,6 +442,8 @@ pub struct OrderBook {
     pub asks: BTreeMap<OrderedPrice, f64>,
     /// Kümülatif Hacim Deltası takipçisi
     pub cvd: CvdTracker,
+    /// Faz 23: Seans İçi Tepe/Dip ve Isınma Korumalı Rolling VWAP (±2σ) takipçisi
+    pub session_vwap: SessionVwapTracker,
 }
 
 impl OrderBook {
@@ -279,6 +459,7 @@ impl OrderBook {
         self.bids.clear();
         self.asks.clear();
         self.cvd.reset();
+        self.session_vwap.reset();
     }
 
     /// REST API'den alınan başlangıç L2 Snapshot verisini emir defterine uygular.
@@ -1347,5 +1528,30 @@ mod tests {
             );
         }
         assert_eq!(radar_two.ring_buffer.len(), LeadLagRadar::MAX_RING_CAPACITY);
+    }
+
+    #[test]
+    fn test_session_vwap_warmup_gate_and_sigma_bands() {
+        let mut tracker = SessionVwapTracker::new();
+
+        // İlk 2 saniyelik veride (3 işlem) VWAP henüz ısınmamış (is_warmed_up == false) olmalı!
+        tracker.on_trade(68_000.0, 2.0, 1_000);
+        tracker.on_trade(68_050.0, 2.0, 2_000);
+        tracker.on_trade(67_950.0, 2.0, 3_000);
+        let early_snap = tracker.snapshot(3_000).expect("VWAP özeti üretilmeli");
+        assert!(!early_snap.is_warmed_up);
+
+        // 8+ işlem ve >= 15s süre tamamlandığında (t = 18_000ms) ısınma kilidi açılmalı (is_warmed_up == true)
+        for i in 0..6 {
+            let price = if i % 2 == 0 { 68_020.0 } else { 67_980.0 };
+            tracker.on_trade(price, 3.0, 5_000 + (i as u64) * 2_600);
+        }
+        let warm_snap = tracker.snapshot(18_500).expect("Isınmış VWAP özeti");
+        assert!(warm_snap.is_warmed_up);
+        assert!((warm_snap.vwap - 68_000.0).abs() < 1.0);
+        assert!(warm_snap.upper_2sigma > warm_snap.upper_1sigma);
+        assert!(warm_snap.lower_2sigma < warm_snap.lower_1sigma);
+        assert_eq!(warm_snap.session_high, Some(68_050.0));
+        assert_eq!(warm_snap.session_low, Some(67_950.0));
     }
 }
