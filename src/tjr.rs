@@ -1,4 +1,111 @@
-use crate::{detector::Side, orderbook::LiquidityClusters};
+use crate::{
+    detector::{Side, SpotRegimeKind},
+    orderbook::LiquidityClusters,
+};
+
+/// Faz 27: Kırılım vs Likidite Tuzağı Sınıflandırması.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TjrBreakoutClassification {
+    /// Gerçek Kırılım: Agresif akış + OBI + CVD onayı ile trend devamı (Tuzak yok, trend yönünde devam).
+    RealBreakout,
+    /// Likidite Avı Tuzağı: Seviye delindi ancak CVD absorpsiyonu / Iceberg / OBI dönüşü kanıtlandı -> TJR Dönüş Kurulumu!
+    LiquiditySweepTrap,
+    /// Rejim Koruması Tarafından Veto Edildi: Aşırı volatilite veya Vakum Kaskadı (Trend önüne atlanmaz).
+    VetoedByRegime,
+    /// Nötr / Yetersiz Konfluens: Kırılım veya sweep net olarak teyit edilemedi.
+    Indeterminate,
+}
+
+impl TjrBreakoutClassification {
+    pub fn label_tr(&self) -> &'static str {
+        match self {
+            TjrBreakoutClassification::RealBreakout => "🚀 GERÇEK KIRILIM (Trend Devamı)",
+            TjrBreakoutClassification::LiquiditySweepTrap => "🎯 LİKİDİTE AVI TUZAĞI (TJR Dönüş Kurulumu)",
+            TjrBreakoutClassification::VetoedByRegime => "⚠️ REJİM VETOSU (Trend Şelalesi / Aşırı Volatilite)",
+            TjrBreakoutClassification::Indeterminate => "⏳ BELİRSİZ (Konfluens Bekleniyor)",
+        }
+    }
+}
+
+/// Faz 27: TJR Dönüş / Kırılım Kurulum Sinyali.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TjrSetupSignal {
+    /// Önerilen reaksiyon yönü (Örn: EQH sweep trap -> `Side::Ask` tarafında short / satış)
+    pub direction: Side,
+    /// Süpürülen likidite seviyesi türü
+    pub swept_kind: LiquidityLevelKind,
+    /// Kırılım / Sweep sınıflandırması
+    pub classification: TjrBreakoutClassification,
+    /// İstatistiksel Güven Skoru (`0..=100`)
+    pub confidence_score: u8,
+    /// Süpürülen merkez fiyat
+    pub swept_price: f64,
+    /// Emilim hacmi ($USD$)
+    pub absorption_usd: f64,
+    /// Anlık Emir Defteri Dengesizliği (OBI)
+    pub obi: f64,
+    /// Son 60s Alıcı / Satıcı CVD Oranı (`(buyer_pct, seller_pct)`)
+    pub cvd_ratio: (f64, f64),
+    /// Zaman damgası (ms)
+    pub timestamp_ms: u64,
+    /// Detaylı tetiklenme sebebi
+    pub reason: String,
+}
+
+impl TjrSetupSignal {
+    /// Faz 27.2: İstatistiksel Güven Skorunu (`0..=100`) hesaplar:
+    /// - Emilim hacmi tutarı ($USD$) (max 35p):
+    ///   - >= $500k: 35p, >= $200k: 25p, >= $50k: 15p, aksi halde 5p
+    /// - Karşıt Emir Defteri Dengesizliği (OBI) (max 30p):
+    ///   - Beklenen dönüş yönünde OBI > 0.40 ise +30p, > 0.15 ise +20p, > 0.0 ise +10p
+    /// - Gizli Emir / Iceberg Emilim Kanıtı (max 20p):
+    ///   - Iceberg aktifse +20p
+    /// - Mikro Yapı Rejimi Uyumu (max 15p):
+    ///   - İki taraflı konsolidasyon veya kurumsal emilim rejimi: +15p
+    pub fn compute_confidence_score(
+        absorption_usd: f64,
+        favorable_obi: f64,
+        has_iceberg: bool,
+        regime: SpotRegimeKind,
+    ) -> u8 {
+        let mut score: u8 = 0;
+
+        // 1. Emilim Hacmi (max 35p)
+        if absorption_usd >= 500_000.0 {
+            score = score.saturating_add(35);
+        } else if absorption_usd >= 200_000.0 {
+            score = score.saturating_add(25);
+        } else if absorption_usd >= 50_000.0 {
+            score = score.saturating_add(15);
+        } else if absorption_usd > 0.0 {
+            score = score.saturating_add(5);
+        }
+
+        // 2. Karşıt OBI Dengesizliği (max 30p)
+        if favorable_obi >= 0.40 {
+            score = score.saturating_add(30);
+        } else if favorable_obi >= 0.15 {
+            score = score.saturating_add(20);
+        } else if favorable_obi > 0.0 {
+            score = score.saturating_add(10);
+        }
+
+        // 3. Iceberg / Gizli Emilim (max 20p)
+        if has_iceberg {
+            score = score.saturating_add(20);
+        }
+
+        // 4. Rejim Uyumu (max 15p)
+        match regime {
+            SpotRegimeKind::TwoSidedConsolidation => score = score.saturating_add(15),
+            SpotRegimeKind::InstitutionalAbsorption { .. } => score = score.saturating_add(15),
+            SpotRegimeKind::FlashThinning { .. } => score = score.saturating_add(5),
+            SpotRegimeKind::VacuumCascade { .. } => {}
+        }
+
+        score.min(100)
+    }
+}
 
 /// Faz 26: SMC / TJR Likidite Seviyesi Türü.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -142,6 +249,10 @@ pub struct TjrEngine {
     pub last_sweep_ms: Option<u64>,
     /// Maksimum havuz kapasitesi
     pub max_pools: usize,
+    /// Faz 27: En son üretilen TJR Kırılım / Dönüş Kurulum Sinyali
+    pub last_signal: Option<TjrSetupSignal>,
+    /// Faz 27: Son sinyal geçmişi (maksimum 32 adet)
+    pub signal_history: Vec<TjrSetupSignal>,
 }
 
 impl Default for TjrEngine {
@@ -161,6 +272,8 @@ impl TjrEngine {
             last_swept_pool: None,
             last_sweep_ms: None,
             max_pools: max_pools.max(8),
+            last_signal: None,
+            signal_history: Vec::with_capacity(32),
         }
     }
 
@@ -357,6 +470,149 @@ impl TjrEngine {
         (above, below)
     }
 
+    /// Faz 27.1: Makro Rejim Korumalı Kırılım Ayrıştırıcı (Sweep vs Real Breakout).
+    ///
+    /// Süpürülen bir havuzun gerçek bir trend devam kırılımı mı (`RealBreakout`),
+    /// yoksa sahte bir likidite avı tuzağı mı (`LiquiditySweepTrap`) olduğunu
+    /// OBI, CVD ve mikro yapı rejimini entegre ederek ayrıştırır.
+    pub fn classify_breakout_vs_sweep(
+        &self,
+        swept_pool: &LiquidityClusterBand,
+        trade_price: f64,
+        trade_notional_usd: f64,
+        obi: f64,
+        cvd_ratio: (f64, f64),
+        regime: SpotRegimeKind,
+        realized_volatility_bps: f64,
+        baseline_volatility_bps: f64,
+        has_iceberg: bool,
+        now_ms: u64,
+    ) -> TjrSetupSignal {
+        let pool_side = swept_pool.kind.side();
+        let is_upside = pool_side == Side::Ask;
+
+        // 1. Kuant Eleştirisi Güvenlik Filtresi: Rejim ve Aşırı Volatilite Vetosu
+        let is_volatility_extreme = realized_volatility_bps >= (baseline_volatility_bps * 3.0).max(25.0);
+        let is_cascade_in_sweep_dir = match (regime, pool_side) {
+            (SpotRegimeKind::VacuumCascade { side: Side::Ask }, Side::Ask) => true,
+            (SpotRegimeKind::VacuumCascade { side: Side::Bid }, Side::Bid) => true,
+            _ => false,
+        };
+
+        if is_volatility_extreme || is_cascade_in_sweep_dir {
+            return TjrSetupSignal {
+                direction: pool_side,
+                swept_kind: swept_pool.kind,
+                classification: TjrBreakoutClassification::VetoedByRegime,
+                confidence_score: 0,
+                swept_price: swept_pool.center_price,
+                absorption_usd: 0.0,
+                obi,
+                cvd_ratio,
+                timestamp_ms: now_ms,
+                reason: if is_cascade_in_sweep_dir {
+                    "Vakum kaskadı (şelale/roket) rejiminde trend önüne atlanamaz!".to_string()
+                } else {
+                    format!(
+                        "Aşırı volatilite ({:.1} bps >= 3x baz) nedeniyle ters yönlü sweep veto edildi!",
+                        realized_volatility_bps
+                    )
+                },
+            };
+        }
+
+        // 2. Gerçek Kırılım (Real Breakout) Tespiti:
+        let (buyer_pct, seller_pct) = cvd_ratio;
+        let is_real_breakout = if is_upside {
+            obi >= 0.70 && buyer_pct >= 65.0 && trade_price >= swept_pool.max_price
+        } else {
+            obi <= -0.70 && seller_pct >= 65.0 && trade_price <= swept_pool.min_price
+        };
+
+        if is_real_breakout {
+            return TjrSetupSignal {
+                direction: if is_upside { Side::Bid } else { Side::Ask },
+                swept_kind: swept_pool.kind,
+                classification: TjrBreakoutClassification::RealBreakout,
+                confidence_score: 85,
+                swept_price: swept_pool.center_price,
+                absorption_usd: trade_notional_usd,
+                obi,
+                cvd_ratio,
+                timestamp_ms: now_ms,
+                reason: format!(
+                    "{} aşıldı: OBI {:+.2} + CVD %{:.0} ile gerçek kırılım teyit edildi.",
+                    swept_pool.kind.label_tr(),
+                    obi,
+                    if is_upside { buyer_pct } else { seller_pct }
+                ),
+            };
+        }
+
+        // 3. Likidite Avı Tuzağı (Liquidity Sweep Trap) Tespiti:
+        let favorable_obi = if is_upside { -obi } else { obi };
+        let is_sweep_trap = if is_upside {
+            favorable_obi > 0.05
+                || has_iceberg
+                || matches!(regime, SpotRegimeKind::InstitutionalAbsorption { side: Side::Ask })
+        } else {
+            favorable_obi > 0.05
+                || has_iceberg
+                || matches!(regime, SpotRegimeKind::InstitutionalAbsorption { side: Side::Bid })
+        };
+
+        if is_sweep_trap {
+            let total_absorption = swept_pool.total_notional_usd.max(trade_notional_usd);
+            let score = TjrSetupSignal::compute_confidence_score(
+                total_absorption,
+                favorable_obi,
+                has_iceberg,
+                regime,
+            );
+
+            return TjrSetupSignal {
+                direction: pool_side,
+                swept_kind: swept_pool.kind,
+                classification: TjrBreakoutClassification::LiquiditySweepTrap,
+                confidence_score: score,
+                swept_price: swept_pool.center_price,
+                absorption_usd: total_absorption,
+                obi,
+                cvd_ratio,
+                timestamp_ms: now_ms,
+                reason: format!(
+                    "🎯 {} süpürüldü! Kurumsal emilim (${:.0}k) ve OBI dönüşü ({:+.2}) ile TJR tuzak kurulumu onaylandı.",
+                    swept_pool.kind.label_tr(),
+                    total_absorption / 1000.0,
+                    obi
+                ),
+            };
+        }
+
+        // 4. Belirsiz / Yetersiz Konfluens
+        TjrSetupSignal {
+            direction: pool_side,
+            swept_kind: swept_pool.kind,
+            classification: TjrBreakoutClassification::Indeterminate,
+            confidence_score: 30,
+            swept_price: swept_pool.center_price,
+            absorption_usd: trade_notional_usd,
+            obi,
+            cvd_ratio,
+            timestamp_ms: now_ms,
+            reason: "Seviye temas etti ancak kırılım veya dönüş için henüz yeterli konfluens yok.".to_string(),
+        }
+    }
+
+    /// Yeni bir TJR sinyalini kaydeder ve geçmiş penceresini günceller.
+    pub fn record_signal(&mut self, signal: TjrSetupSignal) {
+        self.last_signal = Some(signal.clone());
+        if self.signal_history.len() >= 32 {
+            self.signal_history.remove(0);
+        }
+        self.signal_history.push(signal);
+    }
+
     /// TUI veya bildirimler için tek satırlık likidite havuz durum rozeti üretir.
     pub fn summary_badge(&self, current_price: f64) -> String {
         let unswept_count = self.active_pools.iter().filter(|p| !p.is_swept).count();
@@ -370,9 +626,26 @@ impl TjrEngine {
             .map(|b| format!("Alt: ${:.2} ({}bps)", b.center_price, b.distance_bps(current_price).round()))
             .unwrap_or_else(|| "Alt: -".to_string());
 
+        let signal_str = if let Some(sig) = &self.last_signal {
+            match sig.classification {
+                TjrBreakoutClassification::LiquiditySweepTrap => {
+                    format!(" │ 🎯 TUZAK [{} Güven:%{}]", sig.swept_kind.label_tr(), sig.confidence_score)
+                }
+                TjrBreakoutClassification::RealBreakout => {
+                    format!(" │ 🚀 KIRILIM [{}]", sig.swept_kind.label_tr())
+                }
+                TjrBreakoutClassification::VetoedByRegime => {
+                    " │ ⚠️ REJİM VETOSU".to_string()
+                }
+                TjrBreakoutClassification::Indeterminate => String::new(),
+            }
+        } else {
+            String::new()
+        };
+
         format!(
-            "🏛️ TJR Likidite: {} Havuz │ {} │ {}",
-            unswept_count, above_str, below_str
+            "🏛️ TJR Likidite: {} Havuz │ {} │ {}{}",
+            unswept_count, above_str, below_str, signal_str
         )
     }
 
@@ -385,6 +658,8 @@ impl TjrEngine {
         self.previous_day_low = None;
         self.last_swept_pool = None;
         self.last_sweep_ms = None;
+        self.last_signal = None;
+        self.signal_history.clear();
     }
 }
 
@@ -508,5 +783,110 @@ mod tests {
         assert!(engine.active_pools.iter().any(|p| p.center_price == 70_000.0));
         assert!(engine.active_pools.iter().any(|p| p.center_price == 80_000.0));
         assert!(!engine.active_pools.iter().any(|p| p.center_price == 60_000.0));
+    }
+
+    #[test]
+    fn test_classify_breakout_vs_sweep_real_breakout() {
+        let engine = TjrEngine::new(16);
+        let pool = LiquidityClusterBand::new(
+            68_000.0,
+            10.0,
+            100_000.0,
+            LiquidityLevelKind::EqualHighs,
+        );
+
+        let signal = engine.classify_breakout_vs_sweep(
+            &pool,
+            68_100.0,
+            150_000.0,
+            0.75, // Güçlü alıcı OBI
+            (80.0, 20.0), // %80 Alıcı CVD
+            SpotRegimeKind::TwoSidedConsolidation,
+            10.0,
+            8.0,
+            false,
+            1_000,
+        );
+
+        assert_eq!(signal.classification, TjrBreakoutClassification::RealBreakout);
+        assert_eq!(signal.confidence_score, 85);
+        assert!(signal.reason.contains("gerçek kırılım"));
+    }
+
+    #[test]
+    fn test_classify_breakout_vs_sweep_liquidity_sweep_trap_and_confidence() {
+        let mut engine = TjrEngine::new(16);
+        let pool = LiquidityClusterBand::new(
+            68_000.0,
+            10.0,
+            500_000.0,
+            LiquidityLevelKind::EqualHighs,
+        );
+
+        // Seviye aşıldı ancak satıcı duvarı belirdi (OBI = -0.35) ve gizli iceberg satıcı emilimi var
+        let signal = engine.classify_breakout_vs_sweep(
+            &pool,
+            68_070.0,
+            250_000.0,
+            -0.35,
+            (45.0, 55.0),
+            SpotRegimeKind::InstitutionalAbsorption { side: Side::Ask },
+            12.0,
+            8.0,
+            true, // Iceberg emilimi aktif
+            2_000,
+        );
+
+        assert_eq!(signal.classification, TjrBreakoutClassification::LiquiditySweepTrap);
+        assert_eq!(signal.direction, Side::Ask); // Short dönüş kurulumu
+        assert!(signal.confidence_score >= 80); // Yüksek güven skoru
+
+        engine.record_signal(signal);
+        assert!(engine.last_signal.is_some());
+        let badge = engine.summary_badge(68_000.0);
+        assert!(badge.contains("TUZAK"));
+    }
+
+    #[test]
+    fn test_classify_breakout_vs_sweep_regime_and_volatility_veto() {
+        let engine = TjrEngine::new(16);
+        let pool = LiquidityClusterBand::new(
+            68_000.0,
+            10.0,
+            100_000.0,
+            LiquidityLevelKind::EqualHighs,
+        );
+
+        // 1. Aşırı volatilite vetosu (35 bps >= 3x 8 bps baz)
+        let signal_vol = engine.classify_breakout_vs_sweep(
+            &pool,
+            68_070.0,
+            50_000.0,
+            -0.20,
+            (50.0, 50.0),
+            SpotRegimeKind::TwoSidedConsolidation,
+            35.0,
+            8.0,
+            false,
+            3_000,
+        );
+        assert_eq!(signal_vol.classification, TjrBreakoutClassification::VetoedByRegime);
+        assert_eq!(signal_vol.confidence_score, 0);
+
+        // 2. Vakum kaskadı (şelale/roket) vetosu
+        let signal_cascade = engine.classify_breakout_vs_sweep(
+            &pool,
+            68_070.0,
+            50_000.0,
+            -0.20,
+            (50.0, 50.0),
+            SpotRegimeKind::VacuumCascade { side: Side::Ask },
+            12.0,
+            8.0,
+            false,
+            4_000,
+        );
+        assert_eq!(signal_cascade.classification, TjrBreakoutClassification::VetoedByRegime);
+        assert!(signal_cascade.reason.contains("Vakum kaskadı"));
     }
 }

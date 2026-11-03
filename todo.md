@@ -493,11 +493,11 @@ Sübjektif ve 1m/5m mum kapanışını bekleyen gecikmeli grafik çizimleri yeri
 ## ⚡ Faz 27: Rejim Korumalı CVD Absorpsiyonu & Kırılım Ayrıştırıcı (Sweep vs Real Breakout)
 > **⚠️ Acımasız Kuant Eleştirisi (Haber Akışı & Sahte Emilim Tuzağı Kusuru):**
 > *Güçlü trend günlerinde veya ani haber akışlarında (FOMC/ETF) kurumsal emilim sanılan şey sadece büyük bir limit emrin doldurulmasıdır. Karşısına geçip sweep diye ters işlem açan trader likidasyon (çıkış likiditesi) olur!*
-- [ ] **27.1. Makro Rejim Korumalı (Regime Gated) Kırılım Ayrıştırıcı (`tjr.rs`):**
+- [x] **27.1. Makro Rejim Korumalı (Regime Gated) Kırılım Ayrıştırıcı (`tjr.rs`):**
   - Realized volatilite normalin 3 katıysa veya piyasa `VacuumCascade` (şelale/roket) modundaysa ters yönlü sweep sinyallerini **otomatik veto etme**; sadece konsolidasyon ve dengeli rejimlerde sweep arama.
   - **Gerçek Kırılım (Real Breakout):** Seviye aşılırken agresif alışlar + $OBI > +0.70$ + $CVD$ yükselişi $\rightarrow$ Tuzak yok, trend devamı.
   - **Likidite Avı Tuzağı (Liquidity Sweep):** Seviye aşılırken yüksek hacimli agresif market emirlerine rağmen $CVD$ absorpsiyonu (fiyat ilerleyemiyor) + gizli Iceberg satıcı/alıcı + $OBI$'nin tersine dönmesi $\rightarrow$ **TJR Dönüş Kurulumu Tetiklendi!**
-- [ ] **27.2. İstatistiksel Güven Skoru (`Confidence Score 0..100`):**
+- [x] **27.2. İstatistiksel Güven Skoru (`Confidence Score 0..100`):**
   - Sweep büyüklüğü, emilen hacim tutarı ($USD$) ve karşıt emir defteri dengesizliğini birleştirerek `0..100` olasılık puanı üretme.
 
 > **💡 Bu İyileştirme Ne Sağlar?**
