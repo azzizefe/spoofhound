@@ -554,6 +554,340 @@ impl SniperTradePlan {
     }
 }
 
+/// Faz 22: Günlük kasa durumu (`Aktif İşlem`, `✅ Günlük 2x Hedef Tamamlandı`, `🔒 Günlük Risk Şalteri Atıldı`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VaultDailyState {
+    /// Günlük kâr/zarar normal aralıkta (`-3.0% < Günlük PnL < +1.16%`)
+    ActiveTrading,
+    /// Günlük `+1.16%` - `+2.0%` bileşik büyüme hedefi tamamlandı (`✅ GÜNLÜK 2X BİLEŞİK HEDEF TAMAMLANDI (Kârı Koru)`)
+    CompoundTargetReached,
+    /// Günlük net zarar `-%3.0` sınırına ulaştı (`🔒 GÜNLÜK RİSK ŞALTERİ ATILDI (Sermaye Korumada)`)
+    CircuitBreakerLocked,
+}
+
+impl VaultDailyState {
+    /// TUI üzerinde gösterilecek günlük kasa durum etiketini döndürür.
+    pub fn badge_tr(&self) -> &'static str {
+        match self {
+            VaultDailyState::ActiveTrading => "🟢 AKTİF İŞLEM MODU (Risk Kalkanı Açık)",
+            VaultDailyState::CompoundTargetReached => {
+                "✅ GÜNLÜK 2X BİLEŞİK HEDEF TAMAMLANDI (Kârı Koru)"
+            }
+            VaultDailyState::CircuitBreakerLocked => {
+                "🔒 GÜNLÜK RİSK ŞALTERİ ATILDI (Sermaye Korumada)"
+            }
+        }
+    }
+}
+
+/// Faz 22: Komisyon erozyonu filtresine göre önerilen emir icra tipi (`Taker` vs `📌 MAKER POST-ONLY`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum OrderExecutionMode {
+    /// Gidiş-dönüş komisyon ve kayma maliyeti beklenen brüt kârın <= %20'si (Taker girişe uygun)
+    TakerAllowed,
+    /// Gidiş-dönüş komisyon/kayma beklenen brüt kârın > %20'sini erittiği için Taker reddedilir;
+    /// sıfır/düşük komisyonlu pasif limit giriş fiyatı önerilir (`📌 MAKER (POST-ONLY) LİMİT EMİR KULLAN`).
+    MakerPostOnly { limit_price: f64 },
+}
+
+impl OrderExecutionMode {
+    /// İcra modunun TUI uyarı etiketini üretir.
+    pub fn label_tr(&self) -> String {
+        match self {
+            OrderExecutionMode::TakerAllowed => {
+                "⚡ TAKER GİRİŞ UYGUN (Komisyon Erozyonu <= %20)".to_string()
+            }
+            OrderExecutionMode::MakerPostOnly { limit_price } => format!(
+                "📌 MAKER (POST-ONLY) LİMİT EMİR KULLAN (${:.2})",
+                limit_price
+            ),
+        }
+    }
+}
+
+/// Faz 22: Tek bir kurulum için hesaplanan Kaldıraç Tavanlı (`Max 3x`) Kesirli Kelly ve Komisyon Kalkanı özeti.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KellySizingAllocation {
+    /// İşlem başı aktif risk yüzdesi (`%1.6` Zirve/Normal veya `%0.8` Anti-Martingale Yarı-Risk)
+    pub risk_pct: f64,
+    /// Dolar cinsinden maksimum stop bütçesi (`Kasa * risk_pct`)
+    pub risk_budget_usd: f64,
+    /// Kaldıraç tavanı uygulanmadan önceki ham pozisyon büyüklüğü (`Risk / Stop Mesafesi`)
+    pub raw_unclamped_position_usd: f64,
+    /// Sert kaldıraç tavanı (`Max 3x`) ve şalter sonrası izin verilen gerçek pozisyon büyüklüğü ($)
+    pub position_size_usd: f64,
+    /// Efektif kaldıraç çarpanı (`position_size_usd / current_equity_usd`, en fazla `3.0x`)
+    pub effective_leverage: f64,
+    /// Dar stop nedeniyle `Max 3x` kaldıraç tavanının devreye girip girmediği
+    pub leverage_clamped: bool,
+    /// Tahmini gidiş-dönüş Taker komisyonu + kayma maliyeti ($)
+    pub roundtrip_taker_fee_usd: f64,
+    /// Hedefe (`TP2`) ulaşıldığında beklenen brüt kâr ($)
+    pub expected_gross_profit_usd: f64,
+    /// Komisyonun beklenen brüt kâra oranı (`%`)
+    pub fee_erosion_pct: f64,
+    /// Komisyon erozyonu filtresi kararı (`TakerAllowed` veya `MakerPostOnly`)
+    pub execution_mode: OrderExecutionMode,
+    /// Güncel günlük şalter / hedef durumu
+    pub daily_state: VaultDailyState,
+}
+
+/// Faz 22: 60 Günde 2x Bileşik Kasa, Komisyon Kalkanı ve Anti-Martingale Kelly Motoru (`[k]`).
+#[derive(Debug, Clone)]
+pub struct KellyCompoundingVault {
+    /// Başlangıç sermayesi (`$100.0`, `$300.0`, `$1,000.0`)
+    pub initial_equity_usd: f64,
+    /// Güncel toplam kasa bakiyesi ($)
+    pub current_equity_usd: f64,
+    /// Kasanın ulaştığı en yüksek zirve bakiye (`High-Water Mark`, $)
+    pub high_water_mark_usd: f64,
+    /// Mevcut işlem gününün başlangıç bakiyesi ($)
+    pub day_start_equity_usd: f64,
+    /// 60 günlük `2x` maratonunda mevcut gün (`1..=60`)
+    pub active_day: u32,
+    /// Toplam hedef gün sayısı (`60`)
+    pub target_days_2x: u32,
+    /// Üst üste stop olan işlem sayısı (`>= 2` olduğunda Anti-Martingale yarı-risk `%0.8` devreye girer)
+    pub consecutive_losses: u32,
+    /// Toplam tamamlanan işlem sayısı
+    pub total_trades: u32,
+    /// Net kârla kapanan işlem sayısı
+    pub winning_trades: u32,
+    /// Sert efektif kaldıraç tavanı (`3.0` -> `Max 3x`)
+    pub max_effective_leverage: f64,
+    /// Maksimum komisyon erozyonu eşiği (`20.0` -> `%20`)
+    pub max_fee_erosion_pct: f64,
+    /// Günlük zarar kesici şalter sınırı (`3.0` -> `-%3.0`)
+    pub daily_loss_limit_pct: f64,
+    /// Günlük `2x` bileşik büyüme hedef yüzdesi (`1.16` -> `+1.16%/gün`)
+    pub daily_compound_target_pct: f64,
+}
+
+impl Default for KellyCompoundingVault {
+    fn default() -> Self {
+        Self::new(100.0)
+    }
+}
+
+impl KellyCompoundingVault {
+    /// Kasa zirvedeyken (`High-Water Mark`) işlem başı standart Kelly risk yüzdesi (`%1.6`).
+    pub const BASE_RISK_PCT: f64 = 1.6;
+    /// Üst üste 2 stop yenildiğinde devreye giren Anti-Martingale yarı-risk yüzdesi (`%0.8`).
+    pub const THROTTLED_RISK_PCT: f64 = 0.8;
+
+    pub fn new(initial_equity_usd: f64) -> Self {
+        let init = initial_equity_usd.max(10.0);
+        Self {
+            initial_equity_usd: init,
+            current_equity_usd: init,
+            high_water_mark_usd: init,
+            day_start_equity_usd: init,
+            active_day: 1,
+            target_days_2x: 60,
+            consecutive_losses: 0,
+            total_trades: 0,
+            winning_trades: 0,
+            max_effective_leverage: 3.0,
+            max_fee_erosion_pct: 20.0,
+            daily_loss_limit_pct: 3.0,
+            daily_compound_target_pct: 1.16,
+        }
+    }
+
+    /// Başlangıç sermayesi (`$100 -> $300 -> $1,000`) değiştirildiğinde kasayı yeni sermayeye göre ölçekler.
+    pub fn set_initial_equity(&mut self, new_initial_usd: f64) {
+        let clean = new_initial_usd.max(10.0);
+        let ratio = if self.initial_equity_usd > 0.0 {
+            self.current_equity_usd / self.initial_equity_usd
+        } else {
+            1.0
+        };
+        let day_ratio = if self.initial_equity_usd > 0.0 {
+            self.day_start_equity_usd / self.initial_equity_usd
+        } else {
+            1.0
+        };
+        let hwm_ratio = if self.initial_equity_usd > 0.0 {
+            self.high_water_mark_usd / self.initial_equity_usd
+        } else {
+            1.0
+        };
+        self.initial_equity_usd = clean;
+        self.current_equity_usd = clean * ratio;
+        self.day_start_equity_usd = clean * day_ratio;
+        self.high_water_mark_usd = clean * hwm_ratio;
+    }
+
+    /// Kasayı başlangıç sermayesine sıfırlar.
+    pub fn reset(&mut self) {
+        self.current_equity_usd = self.initial_equity_usd;
+        self.high_water_mark_usd = self.initial_equity_usd;
+        self.day_start_equity_usd = self.initial_equity_usd;
+        self.active_day = 1;
+        self.consecutive_losses = 0;
+        self.total_trades = 0;
+        self.winning_trades = 0;
+    }
+
+    /// Üst üste 2 veya daha fazla stop yenildiği için Anti-Martingale yarı-risk (`%0.8`) modunun aktif olup olmadığını döndürür.
+    pub fn is_drawdown_throttled(&self) -> bool {
+        self.consecutive_losses >= 2
+    }
+
+    /// Güncel işlem başı risk yüzdesini (`%1.6` veya kayıp serisinde `%0.8`) döndürür.
+    pub fn active_risk_pct(&self) -> f64 {
+        if self.is_drawdown_throttled() {
+            Self::THROTTLED_RISK_PCT
+        } else {
+            Self::BASE_RISK_PCT
+        }
+    }
+
+    /// Günlük net kâr/zarar tutarını ($) döndürür.
+    pub fn daily_pnl_usd(&self) -> f64 {
+        self.current_equity_usd - self.day_start_equity_usd
+    }
+
+    /// Günlük net kâr/zarar yüzdesini (`%`) döndürür.
+    pub fn daily_pnl_pct(&self) -> f64 {
+        if self.day_start_equity_usd <= 1e-6 {
+            return 0.0;
+        }
+        ((self.current_equity_usd - self.day_start_equity_usd) / self.day_start_equity_usd) * 100.0
+    }
+
+    /// Başlangıç sermayesine göre toplam bileşik büyüme yüzdesini (`%`) döndürür.
+    pub fn total_growth_pct(&self) -> f64 {
+        if self.initial_equity_usd <= 1e-6 {
+            return 0.0;
+        }
+        ((self.current_equity_usd - self.initial_equity_usd) / self.initial_equity_usd) * 100.0
+    }
+
+    /// `2x` (`+100%`) hedefine olan ilerleme yüzdesini (`0.0..=100.0`) döndürür.
+    pub fn progress_toward_2x_pct(&self) -> f64 {
+        self.total_growth_pct().clamp(0.0, 100.0)
+    }
+
+    /// 60 günlük `+1.16%/gün` bileşik yörüngede belirli bir günün (`1..=60`) sonunda olması gereken hedef bakiyeyi döndürür.
+    pub fn target_equity_for_day(&self, day: u32) -> f64 {
+        let rate = self.daily_compound_target_pct / 100.0;
+        self.initial_equity_usd * (1.0 + rate).powi(day as i32)
+    }
+
+    /// Güncel günlük şalter / bileşik hedef durumunu döndürür.
+    pub fn daily_state(&self) -> VaultDailyState {
+        let pct = self.daily_pnl_pct();
+        if pct <= -self.daily_loss_limit_pct {
+            VaultDailyState::CircuitBreakerLocked
+        } else if pct >= self.daily_compound_target_pct {
+            VaultDailyState::CompoundTargetReached
+        } else {
+            VaultDailyState::ActiveTrading
+        }
+    }
+
+    /// Tamamlanan bir işlemin net kâr/zarar sonucunu ($) kasaya işler:
+    /// - Üst üste 2 kayıpta (`consecutive_losses >= 2`) Anti-Martingale riski yarıya (`%0.8`) indirir,
+    /// - Net kârlı işlemde (`net_pnl_usd > 0.0`) kayıp serisini sıfırlayarak riski normale (`%1.6`) döndürür.
+    pub fn record_trade_outcome(&mut self, net_pnl_usd: f64) {
+        if !net_pnl_usd.is_finite() {
+            return;
+        }
+        self.current_equity_usd = (self.current_equity_usd + net_pnl_usd).max(1.0);
+        self.total_trades = self.total_trades.saturating_add(1);
+
+        if net_pnl_usd > 0.0 {
+            self.winning_trades = self.winning_trades.saturating_add(1);
+            self.consecutive_losses = 0;
+            if self.current_equity_usd > self.high_water_mark_usd {
+                self.high_water_mark_usd = self.current_equity_usd;
+            }
+        } else if net_pnl_usd < 0.0 {
+            self.consecutive_losses = self.consecutive_losses.saturating_add(1);
+        }
+    }
+
+    /// Verilen Stop-Loss mesafesi (`bps`), beklenen `net_rr` ve giriş fiyatı için:
+    /// 1. Anti-Martingale dinamik risk bütçesini (`%1.6` veya `%0.8`),
+    /// 2. Sert Kaldıraç Tavanını (`Max 3x Efektif Kaldıraç`),
+    /// 3. `%20` Komisyon Erozyonu Filtresini (`Taker` vs `📌 MAKER POST-ONLY`),
+    /// 4. Günlük Zarar Kesici Şalter (`-%3.0`) kilidini hesaplar.
+    pub fn evaluate_position_sizing(
+        &self,
+        stop_distance_bps: f64,
+        net_rr: f64,
+        entry_price: f64,
+        is_long: bool,
+        spread_bps: f64,
+    ) -> KellySizingAllocation {
+        let daily_state = self.daily_state();
+        let risk_pct = self.active_risk_pct();
+        let risk_budget_usd = self.current_equity_usd * (risk_pct / 100.0);
+        let safe_stop_bps = stop_distance_bps.max(5.0);
+        let stop_fraction = safe_stop_bps / 10_000.0;
+
+        let raw_unclamped_position_usd = risk_budget_usd / stop_fraction;
+        let max_allowed_position_usd = self.current_equity_usd * self.max_effective_leverage;
+
+        let (position_size_usd, leverage_clamped) =
+            if daily_state == VaultDailyState::CircuitBreakerLocked {
+                (0.0, false)
+            } else if raw_unclamped_position_usd > max_allowed_position_usd {
+                (max_allowed_position_usd, true)
+            } else {
+                (raw_unclamped_position_usd, false)
+            };
+
+        let effective_leverage = if self.current_equity_usd > 1e-6 {
+            position_size_usd / self.current_equity_usd
+        } else {
+            0.0
+        };
+
+        // Gidiş-dönüş (Giriş + Çıkış) Taker komisyonu (~10 bps) + kayma (~2 bps) = ~12 bps
+        let roundtrip_taker_bps = (10.0 + spread_bps.clamp(1.0, 10.0)).clamp(11.0, 22.0);
+        let roundtrip_taker_fee_usd = position_size_usd * (roundtrip_taker_bps / 10_000.0);
+
+        let expected_reward_bps = safe_stop_bps * net_rr.max(0.5);
+        let expected_gross_profit_usd = position_size_usd * (expected_reward_bps / 10_000.0);
+
+        let fee_erosion_pct = if expected_gross_profit_usd > 1e-6 {
+            (roundtrip_taker_fee_usd / expected_gross_profit_usd) * 100.0
+        } else {
+            100.0
+        };
+
+        let execution_mode = if fee_erosion_pct > self.max_fee_erosion_pct {
+            // Taker komisyon + kayma, beklenen brüt kârın %20'sinden fazlasını eritiyor!
+            // Taker giriş reddedilir ve pasif Maker (Post-Only) limit fiyatı önerilir.
+            let half_spread_offset = (spread_bps.max(1.0) * 0.5) / 10_000.0;
+            let limit_price = if is_long {
+                entry_price * (1.0 - half_spread_offset)
+            } else {
+                entry_price * (1.0 + half_spread_offset)
+            };
+            OrderExecutionMode::MakerPostOnly { limit_price }
+        } else {
+            OrderExecutionMode::TakerAllowed
+        };
+
+        KellySizingAllocation {
+            risk_pct,
+            risk_budget_usd,
+            raw_unclamped_position_usd,
+            position_size_usd,
+            effective_leverage,
+            leverage_clamped,
+            roundtrip_taker_fee_usd,
+            expected_gross_profit_usd,
+            fee_erosion_pct,
+            execution_mode,
+            daily_state,
+        }
+    }
+}
+
 /// Emir yönü (Alış veya Satış kademesi).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum Side {
@@ -900,6 +1234,8 @@ pub struct AnomalyDetector {
     pub shadow_alpha: ShadowAlphaEngine,
     /// Faz 21: Aktif 5-Faktörlü Konfluens & Anti-Stop-Hunt `A+` Sniper İşlem Planı
     pub active_sniper_plan: Option<SniperTradePlan>,
+    /// Faz 22: 60 Günde 2x Bileşik Kasa, Komisyon Kalkanı ve Anti-Martingale Kelly Motoru (`[k]`)
+    pub kelly_vault: KellyCompoundingVault,
 }
 
 impl Default for AnomalyDetector {
@@ -931,6 +1267,7 @@ impl AnomalyDetector {
             current_regime: SpotRegimeState::default(),
             shadow_alpha: ShadowAlphaEngine::new(),
             active_sniper_plan: None,
+            kelly_vault: KellyCompoundingVault::default(),
         }
     }
 
@@ -2389,5 +2726,69 @@ mod tests {
         assert_eq!(vetoed_plan.status, SniperPlanStatus::VetoedLowRr);
         assert!(vetoed_plan.is_vetoed());
         assert!(vetoed_plan.net_rr < 1.8);
+    }
+
+    #[test]
+    fn test_kelly_vault_3x_leverage_cap_fee_erosion_anti_martingale_and_circuit_breaker() {
+        let mut vault = KellyCompoundingVault::new(100.0);
+
+        // 1. 60 Günde 2x (+1.16%/gün) hedef yörüngesi doğrulaması:
+        let day60_target = vault.target_equity_for_day(60);
+        assert!(
+            (day60_target - 199.7).abs() < 2.0,
+            "60. gün bileşik hedefi ~$200 olmalı, hesaplanan: {day60_target}"
+        );
+
+        // 2. Dar Stop (%0.15 = 15 bps) Tuzak Testi:
+        // Klasik formül $1.60 / 0.0015 = $1,066.67 (10.6x kaldıraç) açmak ister,
+        // ancak Sert Kaldıraç Tavanı (Max 3x) pozisyonu $300.00 ile sınırlandırmalı!
+        // Ayrıca 15 bps stop * 2.0 R:R = 30 bps brüt kâr ($0.90) içinde ~12 bps komisyon ($0.36)
+        // %40 erozyon (> %20) yarattığı için Taker reddedilip Maker Post-Only önerilmeli!
+        let tight_alloc = vault.evaluate_position_sizing(15.0, 2.0, 68_000.0, true, 2.0);
+        assert!((tight_alloc.risk_pct - 1.6).abs() < 1e-6);
+        assert!(tight_alloc.leverage_clamped);
+        assert!((tight_alloc.position_size_usd - 300.0).abs() < 1e-6);
+        assert!((tight_alloc.effective_leverage - 3.0).abs() < 1e-6);
+        assert!(tight_alloc.fee_erosion_pct > 20.0);
+        assert!(matches!(
+            tight_alloc.execution_mode,
+            OrderExecutionMode::MakerPostOnly { .. }
+        ));
+        assert!(tight_alloc
+            .execution_mode
+            .label_tr()
+            .contains("MAKER (POST-ONLY) LİMİT EMİR KULLAN"));
+
+        // 3. Geniş Stop (40 bps) ve Yüksek R:R (2.5) Testi -> Komisyon erozyonu <= %20, Taker uygun!
+        let wide_alloc = vault.evaluate_position_sizing(40.0, 2.5, 68_000.0, true, 1.0);
+        assert!(wide_alloc.fee_erosion_pct <= 20.0);
+        assert_eq!(wide_alloc.execution_mode, OrderExecutionMode::TakerAllowed);
+
+        // 4. Anti-Martingale Dinamik Risk Kısıcı (Drawdown Throttling):
+        // Üst üste 2 stop yenildiğinde işlem başı risk %1.6'dan otomatik olarak %0.8'e (yarıya) düşmeli!
+        vault.record_trade_outcome(-1.20);
+        assert!(!vault.is_drawdown_throttled());
+        vault.record_trade_outcome(-1.20);
+        assert!(vault.is_drawdown_throttled());
+        assert!((vault.active_risk_pct() - 0.8).abs() < 1e-6);
+
+        // Net kârlı bir işlem geldiğinde tekrar %1.6 normal riske dönmeli!
+        vault.record_trade_outcome(2.80);
+        assert!(!vault.is_drawdown_throttled());
+        assert!((vault.active_risk_pct() - 1.6).abs() < 1e-6);
+
+        // 5. Günlük +1.16% 2x Bileşik Hedef Tamamlandı durumu:
+        vault.record_trade_outcome(1.50); // Günlük net: +$1.90 (+1.90% >= +1.16%)
+        assert_eq!(vault.daily_state(), VaultDailyState::CompoundTargetReached);
+        assert!(vault
+            .daily_state()
+            .badge_tr()
+            .contains("GÜNLÜK 2X BİLEŞİK HEDEF TAMAMLANDI"));
+
+        // 6. Günlük -%3.0 Zarar Kesici Şalter (Circuit Breaker):
+        vault.record_trade_outcome(-5.20); // Günlük net: -$3.30 (-3.30% <= -3.0%)
+        assert_eq!(vault.daily_state(), VaultDailyState::CircuitBreakerLocked);
+        let locked_alloc = vault.evaluate_position_sizing(25.0, 2.5, 68_000.0, true, 1.0);
+        assert!((locked_alloc.position_size_usd - 0.0).abs() < 1e-6);
     }
 }

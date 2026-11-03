@@ -15,7 +15,8 @@ use ratatui::{
 use crate::{
     config::{AppConfig, Exchange},
     detector::{
-        AnomalyDetector, AnomalyKind, ShadowSignalCategory, SniperPlanStatus, SpotRegimeKind,
+        AnomalyDetector, AnomalyKind, OrderExecutionMode, ShadowSignalCategory, SniperPlanStatus,
+        SpotRegimeKind, VaultDailyState,
     },
     network::{LatencyTracker, MarketEvent},
     orderbook::{BookSide, LeadLagRadar, MarketBias, OrderBook},
@@ -211,6 +212,8 @@ pub struct AppState {
     pub show_lead_lag_modal: bool,
     /// `[t]` komisyon ve kayma cezalı Gölge PnL & Kuant Alfa penceresi açık mı?
     pub show_shadow_alpha_modal: bool,
+    /// `[k]` 60 Günde 2x Bileşik Kasa, Kelly Boyutlandırma & Komisyon Kalkanı penceresi açık mı?
+    pub show_kelly_vault_modal: bool,
     /// `[Space]` canlı akış donduruldu mu?
     pub is_frozen: bool,
     /// `[?]` / `[h]` Türkçe kuant yardım penceresi açık mı?
@@ -225,10 +228,14 @@ impl AppState {
             config.symbol
         );
         let alarm = TacticalAlarmEngine::new(config.alarm_enabled, config.alarm_base_cooldown_ms);
+        let mut detector = AnomalyDetector::new(200);
+        detector
+            .kelly_vault
+            .set_initial_equity(config.initial_vault_usd);
         Self {
             config,
             orderbook: OrderBook::new(),
-            detector: AnomalyDetector::new(200),
+            detector,
             recorder: AnomalyRecorder::new(),
             telemetry: LatencyTracker::new(),
             lead_lag: LeadLagRadar::new(),
@@ -242,6 +249,7 @@ impl AppState {
             show_telemetry_modal: false,
             show_lead_lag_modal: false,
             show_shadow_alpha_modal: false,
+            show_kelly_vault_modal: false,
             is_frozen: false,
             show_help_modal: false,
         }
@@ -618,6 +626,30 @@ impl AppState {
             return None;
         }
 
+        // 60 Günde 2x Bileşik Kasa & Kelly penceresi (`[k]`) açıksa girdi izolasyonu sağla
+        if self.show_kelly_vault_modal {
+            match key.code {
+                KeyCode::Char('v') | KeyCode::Char('V') => {
+                    let new_vault = self.config.next_vault_preset();
+                    self.detector.kelly_vault.set_initial_equity(new_vault);
+                    self.status_message = format!(
+                        "2x Bileşik Kasa başlangıç sermayesi güncellendi: ${:.2}",
+                        new_vault
+                    );
+                }
+                KeyCode::Char('k')
+                | KeyCode::Char('K')
+                | KeyCode::Esc
+                | KeyCode::Enter
+                | KeyCode::Char('q')
+                | KeyCode::Char('Q') => {
+                    self.show_kelly_vault_modal = false;
+                }
+                _ => {}
+            }
+            return None;
+        }
+
         // Kuant rehber penceresi (`[?]`/`[h]`) açıksa girdi izolasyonu sağla
         if self.show_help_modal {
             if matches!(
@@ -723,6 +755,10 @@ impl AppState {
             }
             KeyCode::Char('t') | KeyCode::Char('T') => {
                 self.show_shadow_alpha_modal = !self.show_shadow_alpha_modal;
+                None
+            }
+            KeyCode::Char('k') | KeyCode::Char('K') => {
+                self.show_kelly_vault_modal = !self.show_kelly_vault_modal;
                 None
             }
             KeyCode::Char('b') | KeyCode::Char('B') => {
@@ -1025,6 +1061,8 @@ pub fn render_ui(frame: &mut Frame, app: &AppState) {
         Span::raw(" Lead-Lag ─ "),
         Span::styled("[t]", Style::default().fg(Color::LightCyan).add_modifier(Modifier::BOLD)),
         Span::raw(" Alfa PnL ─ "),
+        Span::styled("[k]", Style::default().fg(Color::LightGreen).add_modifier(Modifier::BOLD)),
+        Span::raw(" 2x Kasa ─ "),
         Span::styled("[b]", Style::default().fg(Color::LightYellow).add_modifier(Modifier::BOLD)),
         Span::raw(if app.alarm.enabled {
             " Alarm (AÇIK) ─ "
@@ -1073,6 +1111,8 @@ pub fn render_ui(frame: &mut Frame, app: &AppState) {
         render_symbol_search_modal(frame, area, app);
     } else if app.show_help_modal {
         render_help_modal(frame, area, app);
+    } else if app.show_kelly_vault_modal {
+        render_kelly_vault_modal(frame, area, app);
     } else if app.show_shadow_alpha_modal {
         render_shadow_alpha_modal(frame, area, app);
     } else if app.show_lead_lag_modal {
@@ -2105,6 +2145,205 @@ fn render_shadow_alpha_modal(frame: &mut Frame, area: Rect, app: &AppState) {
     frame.render_widget(paragraph, inner);
 }
 
+/// `[k]` tuşuna basıldığında açılan 60 Günde 2x Bileşik Kasa, Komisyon Kalkanı ve Anti-Martingale Kelly Penceresi (Faz 22).
+fn render_kelly_vault_modal(frame: &mut Frame, area: Rect, app: &AppState) {
+    let popup_width = area.width.min(96).max(60);
+    let popup_height = area.height.min(26).max(18);
+    let popup_area = Rect {
+        x: area.x + area.width.saturating_sub(popup_width) / 2,
+        y: area.y + area.height.saturating_sub(popup_height) / 2,
+        width: popup_width,
+        height: popup_height,
+    };
+
+    frame.render_widget(Clear, popup_area);
+
+    let vault = &app.detector.kelly_vault;
+    let daily_state = vault.daily_state();
+    let border_color = match daily_state {
+        VaultDailyState::ActiveTrading => Color::LightGreen,
+        VaultDailyState::CompoundTargetReached => Color::LightCyan,
+        VaultDailyState::CircuitBreakerLocked => Color::Red,
+    };
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(
+            Style::default()
+                .fg(border_color)
+                .add_modifier(Modifier::BOLD),
+        )
+        .title_top(Line::from(Span::styled(
+            format!(
+                " 🛡️ 60 GÜNDE 2X BİLEŞİK KASA, KOMİSYON KALKANI VE ANTI-MARTINGALE KELLY ({}) ",
+                app.config.symbol
+            ),
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        )))
+        .title_bottom(Line::from(Span::styled(
+            " [v] Başlangıç Kasası Değiştir ($100/$300/$1,000) ── [k] / [Esc] / [Enter] Kapat ",
+            Style::default().fg(Color::Gray),
+        )));
+
+    let inner = block.inner(popup_area);
+    frame.render_widget(block, popup_area);
+
+    let (stop_bps, net_rr, entry_price, is_long) = match &app.detector.active_sniper_plan {
+        Some(plan) => (
+            plan.stop_distance_bps,
+            plan.net_rr,
+            plan.entry_price,
+            plan.direction == crate::detector::Side::Bid,
+        ),
+        None => {
+            let mid = app.orderbook.mid_price().unwrap_or(68_000.0);
+            (20.0, 2.2, mid, true)
+        }
+    };
+    let spread_bps = app.current_spread_bps();
+    let alloc = vault.evaluate_position_sizing(stop_bps, net_rr, entry_price, is_long, spread_bps);
+
+    let mut lines: Vec<Line> = Vec::new();
+    lines.push(Line::from(Span::styled(
+        " ── 1. GÜNLÜK RİSK ŞALTERİ VE 60 GÜNDE 2X (+1.16%/GÜN) BİLEŞİK KASA DURUMU ────",
+        Style::default().fg(Color::DarkGray),
+    )));
+    lines.push(Line::from(vec![
+        Span::styled("   • Kasa Durumu:       ", Style::default().fg(Color::Gray)),
+        Span::styled(
+            daily_state.badge_tr(),
+            Style::default()
+                .fg(border_color)
+                .add_modifier(Modifier::BOLD),
+        ),
+    ]));
+    lines.push(Line::from(vec![
+        Span::styled("   • Sermaye Yörüngesi: ", Style::default().fg(Color::Gray)),
+        Span::styled(
+            format!(
+                "${:.2} ──► Güncel: ${:.2} ({:+.2}%) │ 60. Gün 2x Hedef: ${:.2}",
+                vault.initial_equity_usd,
+                vault.current_equity_usd,
+                vault.total_growth_pct(),
+                vault.target_equity_for_day(vault.target_days_2x),
+            ),
+            Style::default()
+                .fg(Color::White)
+                .add_modifier(Modifier::BOLD),
+        ),
+    ]));
+    lines.push(Line::from(vec![
+        Span::styled("   • Günlük Net PnL:    ", Style::default().fg(Color::Gray)),
+        Span::styled(
+            format!(
+                "{:+.2}$ ({:+.2}%) │ Günlük Hedef: +1.16% - +2.00% │ Şalter Sınırı: -3.00%",
+                vault.daily_pnl_usd(),
+                vault.daily_pnl_pct(),
+            ),
+            Style::default().fg(if vault.daily_pnl_usd() >= 0.0 {
+                Color::LightGreen
+            } else {
+                Color::LightRed
+            }),
+        ),
+    ]));
+
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        " ── 2. ANTI-MARTINGALE DİNAMİK RİSK VE SERT KALDIRAÇ TAVANI (MAX 3X) ──────────",
+        Style::default().fg(Color::DarkGray),
+    )));
+    let throttle_label = if vault.is_drawdown_throttled() {
+        format!(
+            "⚠️ ANTI-MARTINGALE YARI-RİSK AKTİF (%{:.1} Risk — {} Ardışık Stop)",
+            alloc.risk_pct, vault.consecutive_losses
+        )
+    } else {
+        format!(
+            "🔥 ZİRVE (HIGH-WATER MARK) TAM RİSK (%{:.1} Risk — Kayıp Serisi Yok)",
+            alloc.risk_pct
+        )
+    };
+    lines.push(Line::from(vec![
+        Span::styled("   • Dinamik Risk Modu: ", Style::default().fg(Color::Gray)),
+        Span::styled(
+            throttle_label,
+            Style::default()
+                .fg(if vault.is_drawdown_throttled() {
+                    Color::Yellow
+                } else {
+                    Color::LightGreen
+                })
+                .add_modifier(Modifier::BOLD),
+        ),
+    ]));
+    lines.push(Line::from(vec![
+        Span::styled("   • Pozisyon Boyutu:   ", Style::default().fg(Color::Gray)),
+        Span::styled(
+            format!(
+                "${:.2} (Efektif Kaldıraç: {:.2}x / Max {:.1}x Tavan) │ Stop Bütçesi: ${:.2}",
+                alloc.position_size_usd,
+                alloc.effective_leverage,
+                vault.max_effective_leverage,
+                alloc.risk_budget_usd,
+            ),
+            Style::default()
+                .fg(Color::LightCyan)
+                .add_modifier(Modifier::BOLD),
+        ),
+    ]));
+
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        " ── 3. KOMİSYON EROZYONU FİLTRESİ (%20 TAKER VETOSU & POST-ONLY KALKANI) ──────",
+        Style::default().fg(Color::DarkGray),
+    )));
+    let exec_color = match alloc.execution_mode {
+        OrderExecutionMode::TakerAllowed => Color::LightGreen,
+        OrderExecutionMode::MakerPostOnly { .. } => Color::LightYellow,
+    };
+    lines.push(Line::from(vec![
+        Span::styled("   • Komisyon Erozyonu: ", Style::default().fg(Color::Gray)),
+        Span::styled(
+            format!(
+                "Taker Maliyet: ${:.2} / Beklenen Brüt Kâr: ${:.2} (Erozyon: %{:.1})",
+                alloc.roundtrip_taker_fee_usd, alloc.expected_gross_profit_usd, alloc.fee_erosion_pct,
+            ),
+            Style::default().fg(Color::White),
+        ),
+    ]));
+    lines.push(Line::from(vec![
+        Span::styled("   • Emir İcra Kararı:  ", Style::default().fg(Color::Gray)),
+        Span::styled(
+            alloc.execution_mode.label_tr(),
+            Style::default().fg(exec_color).add_modifier(Modifier::BOLD),
+        ),
+    ]));
+
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        " ── 4. 60 GÜNLÜK 2X (+1.16%/GÜN) BİLEŞİK BÜYÜME YOL HARİTASI ──────────────────",
+        Style::default().fg(Color::DarkGray),
+    )));
+    lines.push(Line::from(Span::styled(
+        format!(
+            "   • Gün 15: ${:.2}  ──►  Gün 30: ${:.2}  ──►  Gün 45: ${:.2}  ──►  Gün 60 (2x): ${:.2}",
+            vault.target_equity_for_day(15),
+            vault.target_equity_for_day(30),
+            vault.target_equity_for_day(45),
+            vault.target_equity_for_day(60),
+        ),
+        Style::default()
+            .fg(Color::LightGreen)
+            .add_modifier(Modifier::BOLD),
+    )));
+
+    let paragraph = Paragraph::new(lines).alignment(Alignment::Left);
+    frame.render_widget(paragraph, inner);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2955,5 +3194,69 @@ mod tests {
         }
         assert!(veto_text.contains("ÖNÜ KAPALI (Düşük R:R) — GİRME"));
         assert!(veto_text.contains("R:R 1:1.15 < 1.80"));
+    }
+
+    #[test]
+    fn test_kelly_vault_modal_toggle_preset_cycle_and_render() {
+        use ratatui::{backend::TestBackend, Terminal};
+
+        let mut app = AppState::new(AppConfig::default());
+        assert!(!app.show_kelly_vault_modal);
+        assert!((app.detector.kelly_vault.initial_equity_usd - 100.0).abs() < 1e-6);
+
+        // 1. [k] ile modalı aç
+        app.handle_key_event(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE));
+        assert!(app.show_kelly_vault_modal);
+
+        // 2. Modal açıkken [v] tuşuyla başlangıç kasasını $100 -> $300 olarak değiştir ve diğer tuşların izole olduğunu doğrula
+        app.handle_key_event(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE));
+        assert!((app.detector.kelly_vault.initial_equity_usd - 300.0).abs() < 1e-6);
+
+        let prev_sym = app.config.symbol.clone();
+        assert!(app
+            .handle_key_event(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE))
+            .is_none());
+        assert_eq!(app.config.symbol, prev_sym);
+
+        // 3. Dar stoplu aktif Sniper planı varken Maker Post-Only uyarısını ve 2x hedefini çizdir
+        app.detector.active_sniper_plan = Some(crate::detector::SniperTradePlan {
+            direction: crate::detector::Side::Bid,
+            score: 90,
+            breakdown: crate::detector::ConfluenceBreakdown::default(),
+            status: SniperPlanStatus::ActiveAPlus,
+            entry_price: 68_000.0,
+            stop_loss_price: 67_898.0,
+            stop_distance_bps: 15.0,
+            sigma_micro_bps: 6.0,
+            tp1_price: 68_180.0,
+            tp2_price: 68_204.0,
+            net_rr: 2.0,
+            armor_wall_price: Some(67_950.0),
+            armor_wall_age_ms: 15_000,
+            opposing_wall_price: Some(68_206.0),
+            updated_at_ms: 16_000,
+        });
+
+        let backend = TestBackend::new(160, 32);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| render_ui(frame, &app))
+            .expect("Kelly 2x Kasa modalı hatasız çizilmeli");
+
+        let buffer = terminal.backend().buffer();
+        let mut rendered_text = String::new();
+        for y in 0..buffer.area.height {
+            for x in 0..buffer.area.width {
+                rendered_text.push_str(buffer[(x, y)].symbol());
+            }
+            rendered_text.push('\n');
+        }
+        assert!(rendered_text.contains("60 GÜNDE 2X BİLEŞİK KASA"));
+        assert!(rendered_text.contains("MAKER (POST-ONLY) LİMİT EMİR KULLAN"));
+        assert!(rendered_text.contains("$300.00"));
+
+        // 4. [k] ile modalı kapat
+        app.handle_key_event(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE));
+        assert!(!app.show_kelly_vault_modal);
     }
 }

@@ -247,8 +247,8 @@ Aşağıdaki 5 yeni faz (**Faz 11 – Faz 15**), mevcut çalışan sistemi **hi�
 | **PR #18** | `feat/phase18-microstructure-regimes` | `src/detector.rs`, `src/ui.rs`, `todo.md` (Short/Long Squeeze & Kurumsal Emilim Rejimi) | ✅ Merge Edildi |
 | **PR #19** | `feat/phase19-audio-visual-alarms` | `src/ui.rs`, `src/config.rs`, `todo.md` (`[b]` Taktik Sesli Zil & Görsel Flaş Alarmı) | ✅ Merge Edildi |
 | **PR #20** | `feat/phase20-shadow-pnl-alpha-engine` | `src/detector.rs`, `src/ui.rs`, `README.md`, `todo.md` (`[t]` Gölge PnL & Canlı Alfa Karnesi) | ✅ Merge Edildi |
-| **PR #21** | `feat/phase21-confluence-sniper-engine` | `src/detector.rs`, `src/orderbook.rs`, `src/ui.rs`, `todo.md` (Çoklu Faktör `A+` Sniper Sinyal & R:R Planlayıcı) | 🚀 Açıldı |
-| **PR #22** | `feat/phase22-kelly-2x-compounding-vault` | `src/config.rs`, `src/detector.rs`, `src/ui.rs`, `todo.md` (`[k]` 60 Günde 2x Bileşik Kasa, Kelly Boyutlandırma & Zarar Kesici) | ⏳ Bekliyor |
+| **PR #21** | `feat/phase21-confluence-sniper-engine` | `src/detector.rs`, `src/orderbook.rs`, `src/ui.rs`, `todo.md` (Çoklu Faktör `A+` Sniper Sinyal & R:R Planlayıcı) | ✅ Merge Edildi |
+| **PR #22** | `feat/phase22-kelly-2x-compounding-vault` | `src/config.rs`, `src/detector.rs`, `src/ui.rs`, `todo.md` (`[k]` 60 Günde 2x Bileşik Kasa, Kelly Boyutlandırma & Zarar Kesici) | 🚀 Açıldı |
 | **PR #23** | `feat/phase23-session-sweep-vwap-reclaim` | `src/orderbook.rs`, `src/detector.rs`, `src/ui.rs`, `todo.md` (TJR Likidite Avı, Seans High/Low Sweep & VWAP Mıknatısı) | ⏳ Bekliyor |
 | **PR #24** | `feat/phase24-multi-symbol-whale-radar` | `src/network.rs`, `src/ui.rs`, `todo.md` (`[m]` Çoklu Parite Fırsat Tarayıcı & Sıcak Coin Radarı) | ⏳ Bekliyor |
 | **PR #25** | `feat/phase25-trade-ticket-equity-curve` | `src/recorder.rs`, `src/ui.rs`, `README.md`, `todo.md` (`[g]` Tek Tuş İşlem Bileti & 60 Günlük 2x Hedef Eğrisi) | ⏳ Bekliyor |
@@ -400,14 +400,14 @@ Aşağıdaki **5 yeni faz (Faz 21 – Faz 25)**, mevcut sıfır gecikmeli HFT mi
 ## 🛡️ Faz 22: 60 Günde 2x Bileşik Kasa, Komisyon Kalkanı ve Anti-Martingale Kelly (`[k]` Kısayolu)
 > **⚠️ Acımasız Kuant Eleştirisi (İlk Tasarımın Kusuru ve Batırma Riski):**
 > *Klasik $\text{Pozisyon} = \frac{\text{Risk}}{\text{Stop Mesafesi}}$ formülü dar stoplarda (örn. `%0.15` stop) `$100` kasaya `$1,000` (`10x`) pozisyon açtırır!* `$1,000` pozisyonda gidiş-dönüş Taker komisyonu + kayma (`~12 bps` = `$1.20`), tek başına `$1.50` stop bütçesinin `%80`'ini komisyona yedirir! Üstelik kayıp serisinde sabit `%2` riskle devam etmek psikolojiyi ve kasayı eritir.
-- [ ] **22.1. Kaldıraç Tavanlı Kesirli Kelly ve Komisyon Erozyonu Filtresi (`config.rs` & `detector.rs`):**
+- [x] **22.1. Kaldıraç Tavanlı Kesirli Kelly ve Komisyon Erozyonu Filtresi (`config.rs` & `detector.rs`):**
   - Başlangıç sermayesi (`$100`, `$300`, `$1,000`) ve **60 Günlük `2x` (`+1.16%/gün`) Hedef Yörüngesi** motoru.
   - **Sert Kaldıraç Tavanı (`Max 3x Efektif Kaldıraç`) ve Komisyon Vetosu:**
     - Stop ne kadar dar olursa olsun pozisyon büyüklüğü kasanın maksimum **`3x`** katını (örn. `$100` kasada maks `$300` pozisyon) aşamaz.
     - Eğer gidiş-dönüş komisyon ve kayma maliyeti, beklenen brüt kârın **`%20`'sinden fazlaysa** sistem Taker girişi reddeder ve **`📌 MAKER (POST-ONLY) LİMİT EMİR KULLAN`** uyarısıyla sıfır/düşük komisyonlu limit giriş fiyatını verir.
   - **Anti-Martingale Dinamik Risk Kısıcı (Drawdown Throttling):**
     - Kasa zirvedeyken (`High-Water Mark`) işlem başı risk `%1.6`; üst üste 2 stop yenildiğinde risk otomatik olarak **`%0.8`'e (Yarıya)** düşürülür ve ancak net kârlı işlemle normale döner.
-- [ ] **22.2. Günlük Zarar Kesici Şalter (Circuit Breaker) ve `[k]` Kasa Modalı (`ui.rs`):**
+- [x] **22.2. Günlük Zarar Kesici Şalter (Circuit Breaker) ve `[k]` Kasa Modalı (`ui.rs`):**
   - Günlük net zarar **`-%3.0`** sınırına ulaştığında **`🔒 GÜNLÜK RİSK ŞALTERİ ATILDI (Sermaye Korumada)`** kilidi.
   - Günlük **`+1.16%` - `+2.0%`** hedef geçildiğinde **`✅ GÜNLÜK 2X BİLEŞİK HEDEF TAMAMLANDI (Kârı Koru)`** bildirimi ve `[k]` modalı.
 
