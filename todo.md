@@ -466,6 +466,90 @@ Aşağıdaki **5 yeni faz (Faz 21 – Faz 25)**, mevcut sıfır gecikmeli HFT mi
 
 ---
 
+# 🏛️ BÖLÜM 6: TJR & Smart Money Concepts (SMC) Mikro-Yapı Motoru (v0.6.0 — Faz 26..30)
+
+Bu bölüm, [TJR_SYSTEM_DESIGN.md](file:///c:/Users/efe/Desktop/spoofhound/spoofhound/TJR_SYSTEM_DESIGN.md) mimarisinde tanımlanan **Sıfır Gecikmeli, İzole Gözlemci (Observer) Mimarili ve Matematiksel Doğrulamalı SMC/TJR Motorunu**, mevcut sıcak veri yolunu (`hot-path`) ve L2 emir defteri çekirdeğini hiç bozmadan sisteme entegre eder.
+
+Sübjektif ve 1m/5m mum kapanışını bekleyen gecikmeli grafik çizimleri yerine; **L2 Likidite Havuzları (EQH/EQL)**, **CVD Absorpsiyon Onaylı Likidite Avı (Sweep)**, **Mikro Likidite Vakumu (Fair Value Gap - FVG)** ve **Piyasa Yapısı Kırılımı (MSS)** kavramlarını mikro-saniyelik deterministik kurallara dönüştürür.
+
+---
+
+## 🏛️ Faz 26: İzole TJR SMC Motoru & Dinamik Likidite Yoğunluk Bantları (`src/tjr.rs`)
+> **⚠️ Acımasız Kuant Eleştirisi (Tekil Seviye & Gecikmeli Çizim Kusuru):**
+> *1) TradingView üzerinde mum kapanışına bakarak çizgi çekmek en az 60-300 saniye gecikme yaratır; balina çoktan pozisyonu doldurup kaçmıştır.*  
+> *2) Borsalar arası (Binance vs Bybit) fitil ve spread farkı nedeniyle PDH/EQH seviyelerini sabit tek bir dolar fiyatı sanmak intihardır; fiyat seviyeye 2 bps kala dönerse sinyali kaçırır, $1 aşarsa sahte ihlal sanır.*
+- [x] **26.1. İzole TJR Gözlemci Çekirdeği (`src/tjr.rs`):**
+  - Mevcut `network.rs` ve `orderbook.rs` hot-path'ine sıfır tahsisli (zero-allocation) maliyet getiren, sadece `MarketSweepEvent` ve ekstrem fiyat hareketlerinde tetiklenen `TjrEngine` modülünün yazılması.
+  - `LiquidityLevelKind`: `EqualHighs` (EQH - Alıcı Stopları), `EqualLows` (EQL - Satıcı Stopları), `PreviousDayHigh` (PDH), `PreviousDayLow` (PDL), `SessionHigh` ve `SessionLow` havuzlarının takibi.
+- [x] **26.2. Dinamik Likidite Yoğunluk Bandı & Kale Eşleştirmesi (`orderbook.rs` & `tjr.rs`):**
+  - Tekil fiyat yerine $\pm 10\text{ bps}$ toleranslı **Likidite Yoğunluk Bandı (Liquidity Cluster Band)** kullanımı.
+  - L2 tahtasındaki en kalın kurumsal limit emir blokları (`Liquidity Fortresses`) ile stop havuzlarının kesiştiği yüksek öncelikli `LiquidityPool` kayıtlarının tutulması.
+
+> **💡 Bu İyileştirme Ne Sağlar?**
+> Borsalar arasındaki fitil gürültüsüne takılmadan ve elle çizgi çizme ihtiyacı olmadan, balinaların perakende stoplarını patlatmak için hedeflediği likidite yoğunluk bölgelerini doğrudan L2 defterinden otomatik çıkarır.
+
+---
+
+## ⚡ Faz 27: Rejim Korumalı CVD Absorpsiyonu & Kırılım Ayrıştırıcı (Sweep vs Real Breakout)
+> **⚠️ Acımasız Kuant Eleştirisi (Haber Akışı & Sahte Emilim Tuzağı Kusuru):**
+> *Güçlü trend günlerinde veya ani haber akışlarında (FOMC/ETF) kurumsal emilim sanılan şey sadece büyük bir limit emrin doldurulmasıdır. Karşısına geçip sweep diye ters işlem açan trader likidasyon (çıkış likiditesi) olur!*
+- [ ] **27.1. Makro Rejim Korumalı (Regime Gated) Kırılım Ayrıştırıcı (`tjr.rs`):**
+  - Realized volatilite normalin 3 katıysa veya piyasa `VacuumCascade` (şelale/roket) modundaysa ters yönlü sweep sinyallerini **otomatik veto etme**; sadece konsolidasyon ve dengeli rejimlerde sweep arama.
+  - **Gerçek Kırılım (Real Breakout):** Seviye aşılırken agresif alışlar + $OBI > +0.70$ + $CVD$ yükselişi $\rightarrow$ Tuzak yok, trend devamı.
+  - **Likidite Avı Tuzağı (Liquidity Sweep):** Seviye aşılırken yüksek hacimli agresif market emirlerine rağmen $CVD$ absorpsiyonu (fiyat ilerleyemiyor) + gizli Iceberg satıcı/alıcı + $OBI$'nin tersine dönmesi $\rightarrow$ **TJR Dönüş Kurulumu Tetiklendi!**
+- [ ] **27.2. İstatistiksel Güven Skoru (`Confidence Score 0..100`):**
+  - Sweep büyüklüğü, emilen hacim tutarı ($USD$) ve karşıt emir defteri dengesizliğini birleştirerek `0..100` olasılık puanı üretme.
+
+> **💡 Bu İyileştirme Ne Sağlar?**
+> Trend günlerinde trenin önüne atlayıp ezilmeyi önler; sadece gerçek kurumsal emilimin ve tahta tıkanıklığının kanıtlandığı durumlarda ters yönde güvenli giriş sinyali üretir.
+
+---
+
+## 🕳️ Faz 28: Yenilenme Korumalı (Replenishment Gated) Mikro-FVG & Retest Motoru
+> **⚠️ Acımasız Kuant Eleştirisi (Dolmayan Hayali Boşluk Kusuru):**
+> *Perakende SMC trader'larının "fiyat her FVG'yi doldurmak zorundadır" inancı tam bir yanılgıdır! Güçlü piyasalarda fiyat o boşluğa asla geri dönmez; dönerse de çoğu zaman retest yapıp dönmek yerine stopu patlatıp geçer.*
+- [ ] **28.1. L2 Derinlik Boşluğu (Order Book Fair Value Gap) Tespiti (`tjr.rs`):**
+  - Agresif piyasa baskınında (`Whale Market Sweep`) aniden sıfırlanan ve arkasında likidite boşluğu bırakan fiyat aralığını (`Vacuum Gap`) milisaniyelik hassasiyetle kaydetme.
+- [ ] **28.2. Yenilenme Hızı Filtresi (Replenishment Rate) & Zaman Aşımı:**
+  - Boşluğun geçerli sayılması için piyasa yapıcı botların fiyatın önüne yeni destek duvarları ördüğünün (Replenishment) kanıtlanması; 30 saniye içinde test edilmeyen boşlukların geçersiz (abandoned gap) sayılarak iptal edilmesi.
+  - Likidite vakumunun orta noktası ($CE - Consequent Encroachment / \%50$) ve sınırlarını mıknatıs retest hedefi olarak izleme.
+
+> **💡 Bu İyileştirme Ne Sağlar?**
+> Asla dolmayacak hayali limit emirlerle nakit bağlamayı ve sermaye kilitlemeyi engeller; yalnızca tahtanın arkadan desteklendiği kanıtlanmış dinamik FVG'leri hedefler.
+
+---
+
+## 🔄 Faz 29: Milisaniyelik Karşı İtme (Delta Reversal) & Düşük Stoplu MSS
+> **⚠️ Acımasız Kuant Eleştirisi (Gecikmeli MSS & Ezilen R:R Oranı Kusuru):**
+> *Sweep sonrası 1 dakikalık swing desteğinin kırılmasını beklemek (klasik MSS), fiyatın tepeden/dipten 30-50 bps uzaklaşmasına yol açar. Stop tepenin arkasına konduğunda stop mesafesi çok uzar, R:R oranı 1:3'ten 1:1.2'ye düşer ve komisyona yem olunur!*
+- [ ] **29.1. Mikro-Kademe Karşı İtme (Sub-Second Delta Reversal) Teyidi:**
+  - Fiyatın uzak swing desteğini kırmasını beklemek yerine, L2 tahtasında ilk 3 kademede karşıt agresif emirlerin best bid/ask'e vurduğu anda erken giriş tamponu üretme.
+  - Stop mesafesini sweep fitilinin hemen arkasına ($\sigma$ volatilite payıyla) daraltarak net **$R:R \ge 1:2.5$** oranını koruma.
+- [ ] **29.2. TJR Kurulum Modelleri (`TjrSetupKind`):**
+  - `BullishSweepAndLong`: Seans dibi/EQL süpürüldü + alıcı absorpsiyonu + yukarı Delta Reversal + FVG hedefi.
+  - `BearishSweepAndShort`: Seans tepesi/EQH süpürüldü + satıcı absorpsiyonu + aşağı Delta Reversal + FVG hedefi.
+
+> **💡 Bu İyileştirme Ne Sağlar?**
+> Hareket bittikten sonra gecikmeli girmek yerine dönüşü en dipte/tepede yakalar; Stop mesafesini minimumda tutarak yüksek R:R potansiyelini garantiye alır.
+
+---
+
+## 🖥️ Faz 30: "Trafik Işığı" Taktik HUD Paneli (`[y]` Kısayolu) & Uçtan Uca Doğrulama
+> **⚠️ Acımasız Kuant Eleştirisi (Metin Kalabalığı & Analiz Felci Kusuru):**
+> *Ekrana 6 satır teknik yazı dökmek canlı işlem anında trader'ı "Analysis Paralysis"e (karar verememe kilitlenmesine) sokar. Yazıyı okuyana kadar giriş fiyatı uçar gider!*
+- [ ] **30.1. TJR Taktik Trafik Işığı HUD Paneli (`ui.rs` - `[y]` Kısayolu):**
+  - 1 saniyede karar verdiren renkli 3 aşamalı durum rozeti:
+    - 🟢 **3/3 ONAYLI (GİRİŞE HAZIR):** `[ 🟢 TJR LONG: $68,100 │ SL: $67,980 │ TP: $68,450 (R:R 1:2.9) │ Skor: %84 ]`
+    - 🟡 **EMİLİM BEKLENİYOR:** Sadece sweep var, CVD teyitsiz (Erken girme!).
+    - 🔴 **TUZAK VETOSU:** Breakout veya VacuumCascade modu aktif (Ters işlem açma!).
+- [ ] **30.2. Uçtan Uca Simülasyon Testleri (`tests/tjr_tests.rs`):**
+  - Sweep, CVD Absorpsiyonu, FVG retest ve Delta Reversal aşamalarını kapsayan en az 6 yeni simülasyon birim testi.
+
+> **💡 Bu İyileştirme Ne Sağlar?**
+> Canlı piyasa stresinde trader'ın metin okuyarak zaman kaybetmesini engeller; 1 saniyede rengine bakıp disiplinle karar vermesini sağlar.
+
+---
+
 # 📊 Hangi Faz Bize Ne Kazandıracak? (v0.5.0 — 60 Günde 2x Karşılaştırma Tablosu)
 
 | Faz / Özellik | İlk Tasarımdaki Zayıflık (Kusur) | Güçlendirilmiş Kurumsal Çözüm (v0.5.0) | `$100 -> $200` (2 Ayda 2x) Hedefine Doğrudan Katkısı |
@@ -475,3 +559,4 @@ Aşağıdaki **5 yeni faz (Faz 21 – Faz 25)**, mevcut sıfır gecikmeli HFT mi
 | **Faz 23: 3-Aşamalı Sweep & VWAP** | Tek iğnede erken girip düşen bıçağı tutar; ilk dakikalarda VWAP yanılır. | `Sweep -> Emilim -> Mikro-BOS` 3 aşamalı onay + Isınma korumalı VWAP $\pm 2\sigma$. | Şelale düşüşlerde ezilmeyi önler; sadece kanıtlanmış kurumsal dönüşleri yakalar. |
 | **Faz 24: Pre-Pump Tarayıcı (`[m]`)** | Çoktan `%10` uçmuş coini önerip tepeden FOMO'ya sokar. | `RVOL >= 2.5x` + Fiyat sıkışması + `Spread <= 4 bps` filtresi ve FOMO uyarısı. | Tepeden mal almak yerine, hareket başlamadan hemen önceki likit tahtayı bulur. |
 | **Faz 25: `%50 TP1` Bilet & 2x Eğrisi (`[g]`)** | `TP2` beklerken kârı geri verir; iğne değmesini dolum sanır. | `TP1`'de `%50` kâr kilitleme + `Breakeven+Fee` stop ve `$100 -> $200` bileşik karne. | Kâra geçen işlemin zarara dönmesini imkansız kılar; bileşik büyümeyi garantiye alır. |
+| **Faz 26..30: TJR Smart Money (SMC) Motoru (`[y]`)** | Mum kapanışı beklemek 1-5 dk geciktirir; sübjektif çizimler yanıltır. | İzole `Observer` mimarisi, L2 likidite havuzları, anlık CVD absorpsiyonu ve mikro FVG/MSS. | Mum kapanışını beklemeden likidite tuzağını mikrosaniyede tespit edip kurumsal tarafta işlem açar. |
