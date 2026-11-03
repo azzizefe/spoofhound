@@ -163,12 +163,7 @@ impl TacticalAlarmEngine {
         if !self.enabled || self.flash_until_ms == 0 {
             return false;
         }
-        let check_ms = if self.last_clock_ms > 0 && self.last_clock_ms < 1_000_000_000 {
-            self.last_clock_ms
-        } else {
-            now_ms
-        };
-        check_ms < self.flash_until_ms
+        now_ms < self.flash_until_ms
     }
 
     /// Bekleyen terminal zil sinyalini (`\x07`) tüketir.
