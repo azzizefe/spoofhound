@@ -888,6 +888,119 @@ impl KellyCompoundingVault {
     }
 }
 
+/// Faz 23: 3-Aşamalı Seans Likidite Avı (`Sweep -> Emilim -> Mikro-BOS`) ve `🧲 VWAP MIKNATIS DÖNÜŞÜ` Durum Makinesi.
+///
+/// Düşen bıçağı tutma (erken giriş) hatasını sıfırlamak için:
+/// 1. `Stage1LiquiditySweep`: Seans tepe/dip seviyesi delindi (Asla erken giriş sinyali üretmez!),
+/// 2. `Stage2InstitutionalAbsorption`: Kırılım noktasında `🧊 Iceberg` veya `CVD` uyumsuzluğu ile emilim doğrulandı,
+/// 3. `Stage3MicroBosReclaim`: Fiyat süpürülen seviyenin içine geri dönüp (`Reclaim`) ilk karşıt kademeyi hacimli kırdı (`Micro-BOS`)!
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SweepReclaimStage {
+    /// Aktif bir seans tepe/dip likidite süpürmesi yok.
+    Idle,
+    /// 1. Aşama: Seans dibi (`Side::Bid`) veya tepesi (`Side::Ask`) delindi; düşen bıçak tehlikesi var, emilim bekleniyor!
+    Stage1LiquiditySweep {
+        direction: Side,
+        swept_level: f64,
+        extreme_price: f64,
+        swept_at_ms: u64,
+        outside_2sigma: bool,
+    },
+    /// 2. Aşama: Kırılım noktasında kurumsal emilim (`🧊 Iceberg` veya `CVD` uyumsuzluğu) doğrulandı; `Micro-BOS` bekleniyor!
+    Stage2InstitutionalAbsorption {
+        direction: Side,
+        swept_level: f64,
+        extreme_price: f64,
+        absorbed_at_ms: u64,
+        outside_2sigma: bool,
+    },
+    /// 3. Aşama: Fiyat süpürülen seviyenin içine geri dönüp karşıt kademeyi hacimli kırdı (`Micro-BOS / Reclaim`) -> GİRİŞ ONAYLANDI!
+    Stage3MicroBosReclaim {
+        direction: Side,
+        swept_level: f64,
+        extreme_price: f64,
+        reclaim_price: f64,
+        confirmed_at_ms: u64,
+        /// Isınmış (`is_warmed_up`) Rolling VWAP'ın ±2σ bandı dışından döndüyse `🧲 VWAP MIKNATIS DÖNÜŞÜ` olarak işaretlenir.
+        is_vwap_magnet: bool,
+        vwap_target: Option<f64>,
+    },
+}
+
+impl Default for SweepReclaimStage {
+    fn default() -> Self {
+        Self::Idle
+    }
+}
+
+impl SweepReclaimStage {
+    /// 3 aşamanın tamamlanıp güvenli giriş onayının (`Micro-BOS`) verilip verilmediğini döndürür.
+    pub fn is_entry_confirmed(&self) -> bool {
+        matches!(self, SweepReclaimStage::Stage3MicroBosReclaim { .. })
+    }
+
+    /// TUI üzerinde gösterilecek 3-aşamalı durum rozetini üretir.
+    pub fn badge(&self) -> Option<String> {
+        match *self {
+            SweepReclaimStage::Idle => None,
+            SweepReclaimStage::Stage1LiquiditySweep {
+                direction,
+                swept_level,
+                ..
+            } => {
+                let pool = if direction == Side::Bid {
+                    "Seans Dibi"
+                } else {
+                    "Seans Tepesi"
+                };
+                Some(format!(
+                    "[ LİKİDİTE AVI (1/3): ⚠️ {pool} (${swept_level:.2}) Süpürüldü — Emilim Bekleniyor (GİRME!) ]"
+                ))
+            }
+            SweepReclaimStage::Stage2InstitutionalAbsorption {
+                direction,
+                swept_level,
+                ..
+            } => {
+                let dir_str = if direction == Side::Bid {
+                    "Dipte Alıcı Emilimi"
+                } else {
+                    "Tepede Satıcı Emilimi"
+                };
+                Some(format!(
+                    "[ LİKİDİTE AVI (2/3): 🧊 {dir_str} (${swept_level:.2}) — Micro-BOS Bekleniyor ]"
+                ))
+            }
+            SweepReclaimStage::Stage3MicroBosReclaim {
+                direction,
+                swept_level,
+                reclaim_price,
+                is_vwap_magnet,
+                vwap_target,
+                ..
+            } => {
+                let dir_str = if direction == Side::Bid {
+                    "LONG"
+                } else {
+                    "SHORT"
+                };
+                if is_vwap_magnet {
+                    let vwap_str = vwap_target
+                        .map(|v| format!(" ──► VWAP Hedef: ${v:.2}"))
+                        .unwrap_or_default();
+                    Some(format!(
+                        "[ 🧲 VWAP MIKNATIS DÖNÜŞÜ (3/3 ONAYLI {dir_str}): ${swept_level:.2} Geri Kazanıldı (${reclaim_price:.2}){vwap_str} ]"
+                    ))
+                } else {
+                    Some(format!(
+                        "[ 🎯 SEANS SWEEP & MICRO-BOS ONAYLI (3/3 {dir_str}): ${swept_level:.2} Geri Kazanıldı (${reclaim_price:.2}) ]"
+                    ))
+                }
+            }
+        }
+    }
+}
+
 /// Emir yönü (Alış veya Satış kademesi).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum Side {
@@ -1236,6 +1349,8 @@ pub struct AnomalyDetector {
     pub active_sniper_plan: Option<SniperTradePlan>,
     /// Faz 22: 60 Günde 2x Bileşik Kasa, Komisyon Kalkanı ve Anti-Martingale Kelly Motoru (`[k]`)
     pub kelly_vault: KellyCompoundingVault,
+    /// Faz 23: 3-Aşamalı Seans Likidite Avı (`Sweep -> Emilim -> Mikro-BOS`) ve `🧲 VWAP Mıknatıs Dönüşü` durumu
+    pub sweep_reclaim: SweepReclaimStage,
 }
 
 impl Default for AnomalyDetector {
@@ -1268,6 +1383,7 @@ impl AnomalyDetector {
             shadow_alpha: ShadowAlphaEngine::new(),
             active_sniper_plan: None,
             kelly_vault: KellyCompoundingVault::default(),
+            sweep_reclaim: SweepReclaimStage::Idle,
         }
     }
 
@@ -1435,6 +1551,7 @@ impl AnomalyDetector {
     pub fn clear_logs(&mut self) {
         self.logs.clear();
         self.active_sniper_plan = None;
+        self.sweep_reclaim = SweepReclaimStage::Idle;
     }
 
     /// Parite değiştiğinde tüm izleme durumunu ve kayıtları sıfırlar.
@@ -1453,6 +1570,7 @@ impl AnomalyDetector {
         self.current_regime = SpotRegimeState::default();
         self.shadow_alpha.reset();
         self.active_sniper_plan = None;
+        self.sweep_reclaim = SweepReclaimStage::Idle;
     }
 
     /// Mevcut sistem saatinden milisaniye hassasiyetli (`HH:MM:SS.mmm`) zaman damgası üretir.
@@ -2085,7 +2203,15 @@ impl AnomalyDetector {
             .last_iceberg_event
             .map(|(s, ts)| s == direction && now_ms.saturating_sub(ts) <= SIGNAL_TTL_MS)
             .unwrap_or(false);
-        let manipulation_pts = if has_counter_spoof || has_same_iceberg {
+        let has_confirmed_reclaim = matches!(
+            self.sweep_reclaim,
+            SweepReclaimStage::Stage3MicroBosReclaim {
+                direction: d,
+                confirmed_at_ms,
+                ..
+            } if d == direction && now_ms.saturating_sub(confirmed_at_ms) <= SIGNAL_TTL_MS
+        );
+        let manipulation_pts = if has_counter_spoof || has_same_iceberg || has_confirmed_reclaim {
             30
         } else {
             0
@@ -2149,7 +2275,7 @@ impl AnomalyDetector {
             self.current_regime.kind,
             SpotRegimeKind::VacuumCascade { side } | SpotRegimeKind::InstitutionalAbsorption { side }
                 if side == direction
-        );
+        ) || has_confirmed_reclaim;
         let regime_pts = if regime_matches { 10 } else { 0 };
 
         let breakdown = ConfluenceBreakdown {
@@ -2285,6 +2411,185 @@ impl AnomalyDetector {
         }
         self.active_sniper_plan = None;
         None
+    }
+
+    /// Faz 23: 3-Aşamalı `"Sweep -> Emilim -> Mikro-BOS"` Doğrulayıcı ve Isınma Korumalı (`Warm-Up Gated`)
+    /// `🧲 VWAP MIKNATIS DÖNÜŞÜ` motoru.
+    ///
+    /// - **1. Aşama (`Stage1LiquiditySweep`):** Seans dibi (`prior_session_low`) veya tepesi (`prior_session_high`)
+    ///   delindiğinde tetiklenir. Bu aşamada **ASLA erken giriş sinyali üretilmez** ("düşen bıçağı tutma" koruması).
+    /// - **2. Aşama (`Stage2InstitutionalAbsorption`):** Kırılım noktasında `🧊 Iceberg` emilimi veya
+    ///   karşıt `OBI / CVD` kurumsal emilim uyumsuzluğu tespit edildiğinde geçilir.
+    /// - **3. Aşama (`Stage3MicroBosReclaim`):** Fiyat süpürülen seviyenin içine geri dönüp (`Reclaim`)
+    ///   ilk karşıt kademeyi agresif hacimle kırdığında (`Micro-BOS`) onaylanır! Eğer süpürme ısınmış
+    ///   Rolling VWAP'ın `±2σ` bandı dışındayken gerçekleştiyse **`🧲 VWAP MIKNATIS DÖNÜŞÜ`** olarak işaretlenir.
+    pub fn evaluate_sweep_reclaim(
+        &mut self,
+        book: &OrderBook,
+        trade_price: f64,
+        is_buyer_maker: bool,
+        now_ms: u64,
+    ) -> SweepReclaimStage {
+        if !trade_price.is_finite() || trade_price <= 0.0 {
+            return self.sweep_reclaim;
+        }
+
+        const STAGE_TTL_MS: u64 = 90_000;
+        let vwap_snap = book.session_vwap.snapshot(now_ms);
+        let is_below_lower_2sigma = vwap_snap
+            .map(|s| s.is_warmed_up && trade_price <= s.lower_2sigma)
+            .unwrap_or(false);
+        let is_above_upper_2sigma = vwap_snap
+            .map(|s| s.is_warmed_up && trade_price >= s.upper_2sigma)
+            .unwrap_or(false);
+
+        let has_recent_iceberg_on = |side: Side, since_ms: u64| -> bool {
+            self.last_iceberg_event
+                .map(|(s, ts)| s == side && ts >= since_ms)
+                .unwrap_or(false)
+        };
+        let obi = book.calculate_obi(10);
+
+        match self.sweep_reclaim {
+            SweepReclaimStage::Idle => {
+                if let Some(prior_low) = book
+                    .session_vwap
+                    .prior_session_low
+                    .filter(|&val| trade_price < val)
+                {
+                    self.sweep_reclaim = SweepReclaimStage::Stage1LiquiditySweep {
+                        direction: Side::Bid,
+                        swept_level: prior_low,
+                        extreme_price: trade_price,
+                        swept_at_ms: now_ms,
+                        outside_2sigma: is_below_lower_2sigma,
+                    };
+                } else if let Some(prior_high) = book
+                    .session_vwap
+                    .prior_session_high
+                    .filter(|&val| trade_price > val)
+                {
+                    self.sweep_reclaim = SweepReclaimStage::Stage1LiquiditySweep {
+                        direction: Side::Ask,
+                        swept_level: prior_high,
+                        extreme_price: trade_price,
+                        swept_at_ms: now_ms,
+                        outside_2sigma: is_above_upper_2sigma,
+                    };
+                }
+            }
+            SweepReclaimStage::Stage1LiquiditySweep {
+                direction,
+                swept_level,
+                extreme_price,
+                swept_at_ms,
+                outside_2sigma,
+            } => {
+                if now_ms.saturating_sub(swept_at_ms) > STAGE_TTL_MS {
+                    self.sweep_reclaim = SweepReclaimStage::Idle;
+                    return self.sweep_reclaim;
+                }
+                let new_extreme = if direction == Side::Bid {
+                    extreme_price.min(trade_price)
+                } else {
+                    extreme_price.max(trade_price)
+                };
+                let new_outside = outside_2sigma
+                    || (direction == Side::Bid && is_below_lower_2sigma)
+                    || (direction == Side::Ask && is_above_upper_2sigma);
+
+                let absorbed = has_recent_iceberg_on(direction, swept_at_ms)
+                    || self.current_regime.kind
+                        == SpotRegimeKind::InstitutionalAbsorption { side: direction }
+                    || (direction == Side::Bid && obi >= 0.25)
+                    || (direction == Side::Ask && obi <= -0.25);
+
+                if absorbed {
+                    self.sweep_reclaim = SweepReclaimStage::Stage2InstitutionalAbsorption {
+                        direction,
+                        swept_level,
+                        extreme_price: new_extreme,
+                        absorbed_at_ms: now_ms,
+                        outside_2sigma: new_outside,
+                    };
+                } else {
+                    self.sweep_reclaim = SweepReclaimStage::Stage1LiquiditySweep {
+                        direction,
+                        swept_level,
+                        extreme_price: new_extreme,
+                        swept_at_ms,
+                        outside_2sigma: new_outside,
+                    };
+                }
+            }
+            SweepReclaimStage::Stage2InstitutionalAbsorption {
+                direction,
+                swept_level,
+                extreme_price,
+                absorbed_at_ms,
+                outside_2sigma,
+            } => {
+                if now_ms.saturating_sub(absorbed_at_ms) > STAGE_TTL_MS {
+                    self.sweep_reclaim = SweepReclaimStage::Idle;
+                    return self.sweep_reclaim;
+                }
+                let new_extreme = if direction == Side::Bid {
+                    extreme_price.min(trade_price)
+                } else {
+                    extreme_price.max(trade_price)
+                };
+                let new_outside = outside_2sigma
+                    || (direction == Side::Bid && is_below_lower_2sigma)
+                    || (direction == Side::Ask && is_above_upper_2sigma);
+
+                // 3. Adım: Mikro Yapı Kırılımı (Micro-BOS / Reclaim)
+                // Fiyat süpürülen seviyenin içine agresif karşıt emirle geri dönmeli!
+                let micro_bos_reclaimed = if direction == Side::Bid {
+                    !is_buyer_maker && trade_price > swept_level
+                } else {
+                    is_buyer_maker && trade_price < swept_level
+                };
+
+                if micro_bos_reclaimed {
+                    let vwap_target = vwap_snap.filter(|s| s.is_warmed_up).map(|s| s.vwap);
+                    self.sweep_reclaim = SweepReclaimStage::Stage3MicroBosReclaim {
+                        direction,
+                        swept_level,
+                        extreme_price: new_extreme,
+                        reclaim_price: trade_price,
+                        confirmed_at_ms: now_ms,
+                        is_vwap_magnet: new_outside,
+                        vwap_target,
+                    };
+                } else {
+                    self.sweep_reclaim = SweepReclaimStage::Stage2InstitutionalAbsorption {
+                        direction,
+                        swept_level,
+                        extreme_price: new_extreme,
+                        absorbed_at_ms,
+                        outside_2sigma: new_outside,
+                    };
+                }
+            }
+            SweepReclaimStage::Stage3MicroBosReclaim {
+                direction,
+                swept_level,
+                confirmed_at_ms,
+                ..
+            } => {
+                // Onaylanan dönüş sinyali süresi dolduysa veya fiyat tekrar kırılım seviyesini kaybettiyse sıfırla
+                let invalidated = if direction == Side::Bid {
+                    trade_price < swept_level
+                } else {
+                    trade_price > swept_level
+                };
+                if now_ms.saturating_sub(confirmed_at_ms) > 30_000 || invalidated {
+                    self.sweep_reclaim = SweepReclaimStage::Idle;
+                }
+            }
+        }
+
+        self.sweep_reclaim
     }
 }
 
@@ -2790,5 +3095,82 @@ mod tests {
         assert_eq!(vault.daily_state(), VaultDailyState::CircuitBreakerLocked);
         let locked_alloc = vault.evaluate_position_sizing(25.0, 2.5, 68_000.0, true, 1.0);
         assert!((locked_alloc.position_size_usd - 0.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_three_stage_sweep_absorption_micro_bos_and_vwap_magnet_reversal() {
+        let mut detector = AnomalyDetector::new(50);
+        let mut book = OrderBook::new();
+        book.apply_snapshot(
+            1,
+            &[(67_900.0, 10.0), (67_850.0, 10.0)],
+            &[(68_000.0, 10.0), (68_050.0, 10.0)],
+        );
+
+        // 1. Önce VWAP ve Seans Tepe/Dip havuzunu ısıt (>= 8 örneklem, >= 15s süre):
+        // Seans aralığı: 67,980.00 (Session Low) .. 68,020.00 (Session High), VWAP ~ 68,000.00 (σ ~ $20)
+        for i in 0..8 {
+            let p = if i % 2 == 0 { 68_020.0 } else { 67_980.0 };
+            book.session_vwap.on_trade(p, 2.0, 1_000 + (i as u64) * 2_500);
+        }
+        assert!(book.session_vwap.is_warmed_up(20_000));
+
+        // 2. AŞAMA 1 (Stage1LiquiditySweep):
+        // Fiyat 67,980.00 seans dibini ve -2σ bandını delerek 67,850.00'ye iğne atıyor!
+        // KRİTİK KURAL: Tek iğnede ASLA erken giriş sinyali üretilmemeli ("düşen bıçağı tutma")!
+        book.session_vwap.on_trade(67_850.0, 2.0, 21_000);
+        let stage1 = detector.evaluate_sweep_reclaim(&book, 67_850.0, true, 21_000);
+        assert!(matches!(
+            stage1,
+            SweepReclaimStage::Stage1LiquiditySweep {
+                direction: Side::Bid,
+                swept_level: 67_980.0,
+                outside_2sigma: true,
+                ..
+            }
+        ));
+        assert!(!stage1.is_entry_confirmed());
+        assert!(stage1
+            .badge()
+            .unwrap()
+            .contains("LİKİDİTE AVI (1/3): ⚠️ Seans Dibi ($67980.00) Süpürüldü"));
+
+        // 3. AŞAMA 2 (Stage2InstitutionalAbsorption):
+        // Kırılım noktasında (67,850.00 BID) Iceberg kurumsal alıcı satış baskısını emiyor!
+        // Ancak fiyat henüz 67,980.00 üstüne geri dönmediği için hala erken giriş verilmemeli!
+        detector.on_trade(67_850.0, 25.0, true, 2.0, 200_000.0, 22_000, "12:00:22.000");
+        let stage2 = detector.evaluate_sweep_reclaim(&book, 67_855.0, true, 22_100);
+        assert!(matches!(
+            stage2,
+            SweepReclaimStage::Stage2InstitutionalAbsorption {
+                direction: Side::Bid,
+                swept_level: 67_980.0,
+                outside_2sigma: true,
+                ..
+            }
+        ));
+        assert!(!stage2.is_entry_confirmed());
+        assert!(stage2.badge().unwrap().contains("LİKİDİTE AVI (2/3)"));
+
+        // 4. AŞAMA 3 (Stage3MicroBosReclaim):
+        // Fiyat süpürülen 67,980.00 seviyesinin içine agresif alımla (is_buyer_maker = false) geri dönüyor (67,990.00)!
+        // Artık 3 aşama tamamlandı ve -2σ dışından döndüğü için `🧲 VWAP MIKNATIS DÖNÜŞÜ` onaylanmalı!
+        book.session_vwap.on_trade(67_990.0, 4.0, 23_000);
+        let stage3 = detector.evaluate_sweep_reclaim(&book, 67_990.0, false, 23_000);
+        assert!(matches!(
+            stage3,
+            SweepReclaimStage::Stage3MicroBosReclaim {
+                direction: Side::Bid,
+                swept_level: 67_980.0,
+                reclaim_price: 67_990.0,
+                is_vwap_magnet: true,
+                ..
+            }
+        ));
+        assert!(stage3.is_entry_confirmed());
+        assert!(stage3
+            .badge()
+            .unwrap()
+            .contains("VWAP MIKNATIS DÖNÜŞÜ (3/3 ONAYLI LONG)"));
     }
 }

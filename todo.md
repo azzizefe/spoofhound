@@ -248,8 +248,8 @@ Aşağıdaki 5 yeni faz (**Faz 11 – Faz 15**), mevcut çalışan sistemi **hi�
 | **PR #19** | `feat/phase19-audio-visual-alarms` | `src/ui.rs`, `src/config.rs`, `todo.md` (`[b]` Taktik Sesli Zil & Görsel Flaş Alarmı) | ✅ Merge Edildi |
 | **PR #20** | `feat/phase20-shadow-pnl-alpha-engine` | `src/detector.rs`, `src/ui.rs`, `README.md`, `todo.md` (`[t]` Gölge PnL & Canlı Alfa Karnesi) | ✅ Merge Edildi |
 | **PR #21** | `feat/phase21-confluence-sniper-engine` | `src/detector.rs`, `src/orderbook.rs`, `src/ui.rs`, `todo.md` (Çoklu Faktör `A+` Sniper Sinyal & R:R Planlayıcı) | ✅ Merge Edildi |
-| **PR #22** | `feat/phase22-kelly-2x-compounding-vault` | `src/config.rs`, `src/detector.rs`, `src/ui.rs`, `todo.md` (`[k]` 60 Günde 2x Bileşik Kasa, Kelly Boyutlandırma & Zarar Kesici) | 🚀 Açıldı |
-| **PR #23** | `feat/phase23-session-sweep-vwap-reclaim` | `src/orderbook.rs`, `src/detector.rs`, `src/ui.rs`, `todo.md` (TJR Likidite Avı, Seans High/Low Sweep & VWAP Mıknatısı) | ⏳ Bekliyor |
+| **PR #22** | `feat/phase22-kelly-2x-compounding-vault` | `src/config.rs`, `src/detector.rs`, `src/ui.rs`, `todo.md` (`[k]` 60 Günde 2x Bileşik Kasa, Kelly Boyutlandırma & Zarar Kesici) | ✅ Merge Edildi |
+| **PR #23** | `feat/phase23-session-sweep-vwap-reclaim` | `src/orderbook.rs`, `src/detector.rs`, `src/ui.rs`, `todo.md` (TJR Likidite Avı, Seans High/Low Sweep & VWAP Mıknatısı) | 🚀 Açıldı |
 | **PR #24** | `feat/phase24-multi-symbol-whale-radar` | `src/network.rs`, `src/ui.rs`, `todo.md` (`[m]` Çoklu Parite Fırsat Tarayıcı & Sıcak Coin Radarı) | ⏳ Bekliyor |
 | **PR #25** | `feat/phase25-trade-ticket-equity-curve` | `src/recorder.rs`, `src/ui.rs`, `README.md`, `todo.md` (`[g]` Tek Tuş İşlem Bileti & 60 Günlük 2x Hedef Eğrisi) | ⏳ Bekliyor |
 
@@ -419,12 +419,12 @@ Aşağıdaki **5 yeni faz (Faz 21 – Faz 25)**, mevcut sıfır gecikmeli HFT mi
 ## 🧲 Faz 23: 3-Aşamalı Seans Likidite Avı (Sweep $\rightarrow$ Emilim $\rightarrow$ Mikro-BOS) ve Anchored VWAP (`orderbook.rs` & `detector.rs`)
 > **⚠️ Acımasız Kuant Eleştirisi (İlk Tasarımın Kusuru ve Batırma Riski):**
 > *Fiyat seans dibini (`Session Low`) deldiği anda "Likidite süpürüldü, hemen Long aç!" demek, gerçek bir çöküşte düşen bıçağı tutmaktır!* Ayrıca uygulama yeni açıldığında 2 dakikalık veriden hesaplanan VWAP tamamen sahtedir ve yanlış yerde işlem açtırır.
-- [ ] **23.1. 3-Aşamalı "Sweep $\rightarrow$ Emilim $\rightarrow$ Mikro-BOS" Doğrulayıcı (`orderbook.rs` & `detector.rs`):**
+- [x] **23.1. 3-Aşamalı "Sweep $\rightarrow$ Emilim $\rightarrow$ Mikro-BOS" Doğrulayıcı (`orderbook.rs` & `detector.rs`):**
   - Bir likidite süpürmesinin **Gerçek Dönüş (Reversal)** sayılması için 3 şartın sırasıyla gerçekleşmesi zorunluluğu:
     1. **Likidite Süpürmesi (Sweep):** Son `15dk / 1s` tepe veya dip seviyesinin delinmesi.
     2. **Kurumsal Emilim (Absorption):** Kırılım noktasında `🧊 Iceberg` veya karşıt `CVD` uyumsuzluğu ile satışın/alımın emilmesi.
     3. **Mikro Yapı Kırılımı (Micro-BOS / Reclaim):** Fiyatın süpürülen seviyenin içine geri dönüp ilk karşıt `Ask/Bid` kademesini hacimli kırması! (Bu 3. adım olmadan asla erken giriş sinyali üretilmez).
-- [ ] **23.2. Isınma Korumalı (Warm-Up Gated) Rolling VWAP ve $\pm 2\sigma$ Mıknatıs Bantları (`detector.rs` & `ui.rs`):**
+- [x] **23.2. Isınma Korumalı (Warm-Up Gated) Rolling VWAP ve $\pm 2\sigma$ Mıknatıs Bantları (`detector.rs` & `ui.rs`):**
   - Minimum örneklem/süre eşiğini doldurmuş güvenilir **Rolling VWAP** ve $\pm 1\sigma, \pm 2\sigma$ standart sapma bantları.
   - Fiyat $\pm 2\sigma$ bandı dışındayken 3-aşamalı `Sweep & Reclaim` gerçekleşirse kurulumu en yüksek öncelikli **`🧲 VWAP MIKNATIS DÖNÜŞÜ`** olarak işaretleme.
 

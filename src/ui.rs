@@ -16,7 +16,7 @@ use crate::{
     config::{AppConfig, Exchange},
     detector::{
         AnomalyDetector, AnomalyKind, OrderExecutionMode, ShadowSignalCategory, SniperPlanStatus,
-        SpotRegimeKind, VaultDailyState,
+        SpotRegimeKind, SweepReclaimStage, VaultDailyState,
     },
     network::{LatencyTracker, MarketEvent},
     orderbook::{BookSide, LeadLagRadar, MarketBias, OrderBook},
@@ -493,9 +493,12 @@ impl AppState {
                     now_ms
                 };
 
-                // Kümülatif Hacim Deltasını (CVD) ve Gölge PnL fiyatını gerçek işlemle güncelle
+                // Kümülatif Hacim Deltasını (CVD), Seans VWAP (±2σ) ve Gölge PnL fiyatını gerçek işlemle güncelle
                 let trade_notional_usd = price * quantity;
                 self.orderbook.cvd.on_trade(trade_notional_usd, is_buyer_maker, effective_ms);
+                self.orderbook
+                    .session_vwap
+                    .on_trade(price, quantity, effective_ms);
                 self.detector.shadow_alpha.on_price_tick(price, effective_ms);
                 let spread_bps = self.current_spread_bps();
 
@@ -525,6 +528,12 @@ impl AppState {
                 }
                 self.detector
                     .evaluate_spot_regime(&self.orderbook, effective_ms);
+                self.detector.evaluate_sweep_reclaim(
+                    &self.orderbook,
+                    price,
+                    is_buyer_maker,
+                    effective_ms,
+                );
                 self.refresh_sniper_plan(effective_ms);
             }
             MarketEvent::CrossExchangeQuote {
@@ -794,6 +803,7 @@ impl AppState {
                 self.detector.shadow_alpha.reset();
                 self.recorder.stats.reset();
                 self.orderbook.cvd.reset();
+                self.orderbook.session_vwap.reset();
                 self.status_message =
                     "IDS anomali kayıtları, Gölge PnL, sayaçlar ve CVD temizlendi.".to_string();
                 None
@@ -1165,12 +1175,33 @@ fn render_orderbook_panel(frame: &mut Frame, area: Rect, app: &AppState) {
         SpotRegimeKind::FlashThinning { .. } => Color::LightRed,
         SpotRegimeKind::TwoSidedConsolidation => Color::Yellow,
     };
-    lines.push(Line::from(Span::styled(
+    let mut regime_spans = vec![Span::styled(
         format!(" {}", app.detector.current_regime.badge()),
         Style::default()
             .fg(regime_color)
             .add_modifier(Modifier::BOLD),
-    )));
+    )];
+    if let Some(vwap_snap) = app.orderbook.session_vwap.snapshot(0) {
+        if vwap_snap.is_warmed_up {
+            regime_spans.push(Span::styled(
+                format!(
+                    " ── [ 🧲 VWAP: ${} (±2σ: ${}/${}) ]",
+                    format_price_with_commas(vwap_snap.vwap),
+                    format_price_with_commas(vwap_snap.lower_2sigma),
+                    format_price_with_commas(vwap_snap.upper_2sigma),
+                ),
+                Style::default()
+                    .fg(Color::LightCyan)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        } else {
+            regime_spans.push(Span::styled(
+                format!(" ── [ ⏳ VWAP Isınıyor ({}/8) ]", vwap_snap.sample_count),
+                Style::default().fg(Color::DarkGray),
+            ));
+        }
+    }
+    lines.push(Line::from(regime_spans));
 
     lines.push(Line::from(Span::styled(
         " ──────────────────────────────────────────",
@@ -1379,6 +1410,26 @@ fn render_ids_radar_panel(frame: &mut Frame, area: Rect, app: &AppState) {
             }
             SniperPlanStatus::Monitoring => {}
         }
+    }
+
+    if let Some(sweep_badge) = app.detector.sweep_reclaim.badge() {
+        let sweep_color = match app.detector.sweep_reclaim {
+            SweepReclaimStage::Stage1LiquiditySweep { .. } => Color::Yellow,
+            SweepReclaimStage::Stage2InstitutionalAbsorption { .. } => Color::LightCyan,
+            SweepReclaimStage::Stage3MicroBosReclaim {
+                is_vwap_magnet: true,
+                ..
+            } => Color::LightMagenta,
+            SweepReclaimStage::Stage3MicroBosReclaim { .. } => Color::LightGreen,
+            SweepReclaimStage::Idle => Color::Gray,
+        };
+        lines.push(Line::from(Span::styled(
+            format!(" {sweep_badge}"),
+            Style::default()
+                .fg(sweep_color)
+                .add_modifier(Modifier::BOLD),
+        )));
+        header_used_rows += 1;
     }
 
     if app.detector.logs.is_empty() {
@@ -3258,5 +3309,58 @@ mod tests {
         // 4. [k] ile modalı kapat
         app.handle_key_event(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE));
         assert!(!app.show_kelly_vault_modal);
+    }
+
+    #[test]
+    fn test_three_stage_sweep_reclaim_and_vwap_magnet_rendered_in_ui() {
+        use ratatui::{backend::TestBackend, Terminal};
+
+        let mut app = AppState::new(AppConfig::default());
+        app.handle_market_event(
+            MarketEvent::DepthSnapshot {
+                symbol: "BTCUSDT".to_string(),
+                last_update_id: 1,
+                bids: vec![(67_900.0, 5.0), (67_850.0, 5.0)],
+                asks: vec![(68_000.0, 5.0), (68_050.0, 5.0)],
+            },
+            1_000,
+            "12:00:01.000",
+        );
+
+        // Isınmış VWAP oluştur (>= 8 örneklem, >= 15s süre)
+        for i in 0..8 {
+            let p = if i % 2 == 0 { 68_040.0 } else { 67_960.0 };
+            app.orderbook
+                .session_vwap
+                .on_trade(p, 2.0, 1_000 + (i as u64) * 2_500);
+        }
+
+        // 3. Aşama VWAP Mıknatıs Dönüşü durumunu ata ve ekran çizimini doğrula
+        app.detector.sweep_reclaim = SweepReclaimStage::Stage3MicroBosReclaim {
+            direction: crate::detector::Side::Bid,
+            swept_level: 67_960.0,
+            extreme_price: 67_880.0,
+            reclaim_price: 67_975.0,
+            confirmed_at_ms: 22_000,
+            is_vwap_magnet: true,
+            vwap_target: Some(68_000.0),
+        };
+
+        let backend = TestBackend::new(180, 26);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| render_ui(frame, &app))
+            .expect("VWAP Mıknatıs Dönüşü ve ±2σ bantları hatasız çizilmeli");
+
+        let buffer = terminal.backend().buffer();
+        let mut rendered_text = String::new();
+        for y in 0..buffer.area.height {
+            for x in 0..buffer.area.width {
+                rendered_text.push_str(buffer[(x, y)].symbol());
+            }
+            rendered_text.push('\n');
+        }
+        assert!(rendered_text.contains("VWAP: $68,000.00"));
+        assert!(rendered_text.contains("VWAP MIKNATIS DÖNÜŞÜ (3/3 ONAYLI LONG)"));
     }
 }
