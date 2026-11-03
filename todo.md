@@ -246,8 +246,8 @@ Aşağıdaki 5 yeni faz (**Faz 11 – Faz 15**), mevcut çalışan sistemi **hi�
 | **PR #17** | `feat/phase17-cross-exchange-lead-lag` | `src/network.rs`, `src/orderbook.rs`, `src/ui.rs`, `todo.md` (`[x]` Çapraz Borsa Arbitraj & Fiyat Öncülüğü) | ✅ Merge Edildi |
 | **PR #18** | `feat/phase18-microstructure-regimes` | `src/detector.rs`, `src/ui.rs`, `todo.md` (Short/Long Squeeze & Kurumsal Emilim Rejimi) | ✅ Merge Edildi |
 | **PR #19** | `feat/phase19-audio-visual-alarms` | `src/ui.rs`, `src/config.rs`, `todo.md` (`[b]` Taktik Sesli Zil & Görsel Flaş Alarmı) | ✅ Merge Edildi |
-| **PR #20** | `feat/phase20-shadow-pnl-alpha-engine` | `src/detector.rs`, `src/ui.rs`, `README.md`, `todo.md` (`[t]` Gölge PnL & Canlı Alfa Karnesi) | 🚀 Açıldı |
-| **PR #21** | `feat/phase21-confluence-sniper-engine` | `src/detector.rs`, `src/orderbook.rs`, `src/ui.rs`, `todo.md` (Çoklu Faktör `A+` Sniper Sinyal & R:R Planlayıcı) | ⏳ Bekliyor |
+| **PR #20** | `feat/phase20-shadow-pnl-alpha-engine` | `src/detector.rs`, `src/ui.rs`, `README.md`, `todo.md` (`[t]` Gölge PnL & Canlı Alfa Karnesi) | ✅ Merge Edildi |
+| **PR #21** | `feat/phase21-confluence-sniper-engine` | `src/detector.rs`, `src/orderbook.rs`, `src/ui.rs`, `todo.md` (Çoklu Faktör `A+` Sniper Sinyal & R:R Planlayıcı) | 🚀 Açıldı |
 | **PR #22** | `feat/phase22-kelly-2x-compounding-vault` | `src/config.rs`, `src/detector.rs`, `src/ui.rs`, `todo.md` (`[k]` 60 Günde 2x Bileşik Kasa, Kelly Boyutlandırma & Zarar Kesici) | ⏳ Bekliyor |
 | **PR #23** | `feat/phase23-session-sweep-vwap-reclaim` | `src/orderbook.rs`, `src/detector.rs`, `src/ui.rs`, `todo.md` (TJR Likidite Avı, Seans High/Low Sweep & VWAP Mıknatısı) | ⏳ Bekliyor |
 | **PR #24** | `feat/phase24-multi-symbol-whale-radar` | `src/network.rs`, `src/ui.rs`, `todo.md` (`[m]` Çoklu Parite Fırsat Tarayıcı & Sıcak Coin Radarı) | ⏳ Bekliyor |
@@ -380,7 +380,7 @@ Aşağıdaki **5 yeni faz (Faz 21 – Faz 25)**, mevcut sıfır gecikmeli HFT mi
 ## 🎯 Faz 21: Çoklu Faktör Konfluens & `A+` Sniper İşlem Planlayıcı (Multi-Factor Confluence & Anti-Stop-Hunt Planner)
 > **⚠️ Acımasız Kuant Eleştirisi (İlk Tasarımın Kusuru ve Batırma Riski):**
 > *Sabit `%0.15` kale arkası stop ve sabit `1:2.0 / 1:3.5 R:R` hedefi gerçek piyasada intihardır!* Balinalar sahte destek duvarını yem olarak koyar, fiyatı duvarın `%0.20` altına sarkıtıp herkesin stopunu patlatır (Stop Hunt), sonra yukarı sürer. Ayrıca önünde devasa gerçek satış kalesi varken hayali `3.5R` beklemek kazanan işlemi zarara çevirir.
-- [ ] **21.1. 5-Faktörlü Kurumsal Konfluens ve "Sahte Kale" Filtresi (`detector.rs` & `orderbook.rs`):**
+- [x] **21.1. 5-Faktörlü Kurumsal Konfluens ve "Sahte Kale" Filtresi (`detector.rs` & `orderbook.rs`):**
   - 5 bağımsız kuant sinyalini `0..100` puanlık **Konviksiyon Skoru** altında birleştirme:
     1. **Manipülasyon Kanıtı (+30p):** Karşı tarafta `👻 Spoof` duvarının çekilmesi veya aynı yönde `🧊 Iceberg` emilimi.
     2. **Agresif Akış Onayı (+25p):** `💥 Market Sweep` veya 60s `CVD` alıcı/satıcı oranının $\ge \%65$ ile yönü desteklemesi.
@@ -388,7 +388,7 @@ Aşağıdaki **5 yeni faz (Faz 21 – Faz 25)**, mevcut sıfır gecikmeli HFT mi
     4. **Çapraz Borsa Öncülüğü (+15p):** Faz 17 `Lead-Lag` radarında öncü borsanın (`👑 Coinbase/Binance`) hareketi onaylaması.
     5. **Mikro Yapı Rejimi Uyumu (+10p):** Faz 18 rejiminin `💥 Likidite Vakumu` veya `🛡️ Gizli Emilim` olması.
   - Yalnızca **Skor $\ge 80/100$** olan kurulumları **`🔥 A+ SNIPER SETUP`** olarak işaretleme.
-- [ ] **21.2. Mikro-Volatilite ($\sigma$) Uyarlamalı Stop-Loss ve Likidite Boşluğu (Liquidity Void) TP Hesaplayıcı (`ui.rs`):**
+- [x] **21.2. Mikro-Volatilite ($\sigma$) Uyarlamalı Stop-Loss ve Likidite Boşluğu (Liquidity Void) TP Hesaplayıcı (`ui.rs`):**
   - **Dinamik Stop-Hunt Korumalı SL:** Sabit yüzde yerine, doğrulanan kalenin arkasına son 60 saniyelik gerçekleşen mikro-volatilitenin ($\sigma_{\text{micro}}$) `2.5x` katı tampon bırakarak iğnelerden (wick) korunma.
   - **Gerçekçi Likidite Boşluğu Hedefleri (TP1 & TP2):** Sabit R:R dayatmak yerine, karşı taraftaki **Gerçek Direnç/Destek Kalesinin Hemen Önünü (`Kale - 2 tick`)** hedef alma; eğer karşı kale çok yakınsa ve net R:R `< 1.8` kalıyorsa işlemi **`⛔ ÖNÜ KAPALI (Düşük R:R) — GİRME`** diyerek otomatik veto etme!
 
