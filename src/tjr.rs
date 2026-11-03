@@ -571,10 +571,7 @@ impl TjrEngine {
             );
 
             return TjrSetupSignal {
-                direction: match pool_side {
-                    Side::Ask => Side::Ask,
-                    Side::Bid => Side::Bid,
-                },
+                direction: pool_side,
                 swept_kind: swept_pool.kind,
                 classification: TjrBreakoutClassification::LiquiditySweepTrap,
                 confidence_score: score,
