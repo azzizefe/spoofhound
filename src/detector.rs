@@ -2452,26 +2452,30 @@ impl AnomalyDetector {
 
         match self.sweep_reclaim {
             SweepReclaimStage::Idle => {
-                if let Some(prior_low) = book.session_vwap.prior_session_low {
-                    if trade_price < prior_low {
-                        self.sweep_reclaim = SweepReclaimStage::Stage1LiquiditySweep {
-                            direction: Side::Bid,
-                            swept_level: prior_low,
-                            extreme_price: trade_price,
-                            swept_at_ms: now_ms,
-                            outside_2sigma: is_below_lower_2sigma,
-                        };
-                    }
-                } else if let Some(prior_high) = book.session_vwap.prior_session_high {
-                    if trade_price > prior_high {
-                        self.sweep_reclaim = SweepReclaimStage::Stage1LiquiditySweep {
-                            direction: Side::Ask,
-                            swept_level: prior_high,
-                            extreme_price: trade_price,
-                            swept_at_ms: now_ms,
-                            outside_2sigma: is_above_upper_2sigma,
-                        };
-                    }
+                if let Some(prior_low) = book
+                    .session_vwap
+                    .prior_session_low
+                    .filter(|&val| trade_price < val)
+                {
+                    self.sweep_reclaim = SweepReclaimStage::Stage1LiquiditySweep {
+                        direction: Side::Bid,
+                        swept_level: prior_low,
+                        extreme_price: trade_price,
+                        swept_at_ms: now_ms,
+                        outside_2sigma: is_below_lower_2sigma,
+                    };
+                } else if let Some(prior_high) = book
+                    .session_vwap
+                    .prior_session_high
+                    .filter(|&val| trade_price > val)
+                {
+                    self.sweep_reclaim = SweepReclaimStage::Stage1LiquiditySweep {
+                        direction: Side::Ask,
+                        swept_level: prior_high,
+                        extreme_price: trade_price,
+                        swept_at_ms: now_ms,
+                        outside_2sigma: is_above_upper_2sigma,
+                    };
                 }
             }
             SweepReclaimStage::Stage1LiquiditySweep {
