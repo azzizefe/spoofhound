@@ -119,3 +119,4 @@ Kullanıcı terminalde **`[x]`** tuşuna bastığında, ekranın üst köşesind
    - `ui.rs` içine `show_axe_modal: bool` eklenir, mevcut pencereleri etkilemez.
 4. **Birim Testleri (`cargo test`):**
    - Axe Squeeze ve Bear Raid senaryoları simüle edilerek test edilir.
+
