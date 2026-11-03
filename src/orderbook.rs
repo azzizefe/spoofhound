@@ -637,6 +637,386 @@ impl OrderBook {
     }
 }
 
+/// 4 borsadan gelen En İyi Alış/Satış (Best Bid/Ask) güncellemelerini ana UI iş parçacığını
+/// yormadan izole eden hafifletilmiş Best-Level halkası (Ring Buffer) elemanı (Faz 17).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CrossExchangeTick {
+    pub exchange: crate::config::Exchange,
+    pub best_bid: f64,
+    pub best_ask: f64,
+    pub exchange_ts_ms: u64,
+    pub local_recv_ms: u64,
+    pub calibrated_ts_ms: u64,
+}
+
+/// Tek bir borsanın saat kayması kalibre edilmiş anlık BBO (Best Bid/Offer) ve öncülük durumu.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ExchangeQuoteState {
+    pub exchange: crate::config::Exchange,
+    pub best_bid: f64,
+    pub best_ask: f64,
+    pub mid_price: f64,
+    pub spread_usd: f64,
+    /// Borsanın resmi WebSocket/REST paket zaman damgası (ms)
+    pub exchange_ts_ms: u64,
+    /// Paketin yerel makineye ulaştığı an (ms)
+    pub local_recv_ms: u64,
+    /// Asimetrik ağ gecikmesi (RTT/2) + saat farkı üstel hareketli ortalaması (ms)
+    pub clock_offset_ema_ms: f64,
+    /// Ters nedensellikten (Inverted Causality) arındırılmış kalibreli olay zamanı (ms)
+    pub calibrated_ts_ms: u64,
+    /// Bu borsada son anlamlı fiyat kırılımının gerçekleştiği kalibreli zaman (ms)
+    pub last_impulse_calibrated_ms: u64,
+    /// Son kırılımın yönü (`1`: Yükseliş, `-1`: Düşüş, `0`: Nötr)
+    pub last_impulse_dir: i8,
+    /// Bu borsanın fiyat hareketlerine öncülük etme (Leader) sayısı
+    pub lead_count: u64,
+    /// Toplam alınan BBO güncelleme sayısı
+    pub update_count: u64,
+}
+
+/// Çapraz borsa arbitraj makası ve kalibreli öncü borsa (Lead-Lag) özeti.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ArbitrageSummary {
+    /// En yüksek orta fiyata sahip borsa ve fiyatı
+    pub high_exchange: crate::config::Exchange,
+    pub high_price: f64,
+    /// En düşük orta fiyata sahip borsa ve fiyatı
+    pub low_exchange: crate::config::Exchange,
+    pub low_price: f64,
+    /// Borsalar arası mutlak fiyat makası (`high_price - low_price`, USD)
+    pub spread_usd: f64,
+    /// Baz puan cinsinden makas (`(spread_usd / low_price) * 10_000.0`)
+    pub spread_bps: f64,
+    /// Doğrudan çapraz arbitraj makası (`En Yüksek Bid - En Düşük Ask`, USD)
+    pub direct_arb_usd: f64,
+    /// Saat kayması düzeltilmiş verilere göre fiyatı ilk hareket ettiren öncü borsa
+    pub leader_exchange: crate::config::Exchange,
+    /// Öncü borsanın takipçi borsalara karşı milisaniye cinsinden öncülük farkı
+    pub lead_advantage_ms: u64,
+    /// Kaç borsadan aktif fiyat verisi alındığı (`1..=4`)
+    pub active_exchange_count: usize,
+}
+
+/// Saat Kayması Kalibreli Çapraz Borsa Lead-Lag ve Arbitraj Makası Radarı (Faz 17).
+#[derive(Debug, Clone)]
+pub struct LeadLagRadar {
+    /// Borsa bazlı son BBO durumları (`Binance=0, Bybit=1, Okx=2, Coinbase=3`)
+    quotes: [Option<ExchangeQuoteState>; 4],
+    /// Asenkron yük izolasyonu için sabit kapasiteli Best-Level halka tamponu
+    pub ring_buffer: std::collections::VecDeque<CrossExchangeTick>,
+    /// Son tespit edilen öncü borsa
+    last_leader: Option<(crate::config::Exchange, u64)>,
+}
+
+impl Default for LeadLagRadar {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LeadLagRadar {
+    /// Halka tamponu maksimum kapasitesi (UI thread'ini yormadan son 128 çapraz borsa tikini tutar).
+    pub const MAX_RING_CAPACITY: usize = 128;
+
+    pub fn new() -> Self {
+        Self {
+            quotes: [None; 4],
+            ring_buffer: std::collections::VecDeque::with_capacity(Self::MAX_RING_CAPACITY),
+            last_leader: None,
+        }
+    }
+
+    /// Parite değiştiğinde tüm çapraz borsa verilerini ve tamponu sıfırlar.
+    pub fn reset(&mut self) {
+        self.quotes = [None; 4];
+        self.ring_buffer.clear();
+        self.last_leader = None;
+    }
+
+    /// Borsa enum değerini `0..4` dizi indeksine dönüştürür.
+    #[inline]
+    pub fn exchange_index(exchange: crate::config::Exchange) -> usize {
+        match exchange {
+            crate::config::Exchange::Binance => 0,
+            crate::config::Exchange::Bybit => 1,
+            crate::config::Exchange::Okx => 2,
+            crate::config::Exchange::Coinbase => 3,
+        }
+    }
+
+    /// Borsanın başlık biçimindeki adını döndürür (`Binance`, `Bybit`, `OKX`, `Coinbase`).
+    pub fn exchange_title(exchange: crate::config::Exchange) -> &'static str {
+        match exchange {
+            crate::config::Exchange::Binance => "Binance",
+            crate::config::Exchange::Bybit => "Bybit",
+            crate::config::Exchange::Okx => "OKX",
+            crate::config::Exchange::Coinbase => "Coinbase",
+        }
+    }
+
+    /// Belirli bir borsanın son BBO durumunu döndürür.
+    pub fn quote_for(&self, exchange: crate::config::Exchange) -> Option<&ExchangeQuoteState> {
+        self.quotes[Self::exchange_index(exchange)].as_ref()
+    }
+
+    /// Tüm borsaların sıralı durum listesini döndürür.
+    pub fn all_quotes(&self) -> &[Option<ExchangeQuoteState>; 4] {
+        &self.quotes
+    }
+
+    /// Bir borsadan gelen yeni En İyi Alış (Best Bid) ve En İyi Satış (Best Ask) verisini işler,
+    /// asimetrik ping / saat farkını kalibre eder ve öncü borsayı (Price Leader) günceller.
+    pub fn on_quote(
+        &mut self,
+        exchange: crate::config::Exchange,
+        best_bid: f64,
+        best_ask: f64,
+        exchange_ts_ms: u64,
+        local_recv_ms: u64,
+    ) {
+        if !best_bid.is_finite()
+            || !best_ask.is_finite()
+            || best_bid <= 0.0
+            || best_ask < best_bid
+        {
+            return;
+        }
+
+        let mid_price = (best_bid + best_ask) * 0.5;
+        let spread_usd = (best_ask - best_bid).max(0.0);
+        let idx = Self::exchange_index(exchange);
+
+        // Ters Nedensellik (Inverted Causality) Koruması:
+        // Yerel makineye varış zamanı (`local_recv_ms`) asimetrik ağ gecikmesi içerir
+        // (örn. ABD Coinbase 120ms vs AB Binance 35ms).
+        // Eğer borsanın resmi `exchange_ts_ms` damgası mevcutsa ve makul aralıktaysa (<= 60s),
+        // nedensellik sıralamasında resmi borsa eşleşme motoru zamanı esas alınır.
+        let raw_offset_ms = if exchange_ts_ms > 0 {
+            (local_recv_ms as f64) - (exchange_ts_ms as f64)
+        } else {
+            0.0
+        };
+
+        let prev_state = self.quotes[idx];
+        let clock_offset_ema_ms = match prev_state {
+            Some(prev) if prev.update_count > 0 && exchange_ts_ms > 0 => {
+                prev.clock_offset_ema_ms * 0.8 + raw_offset_ms * 0.2
+            }
+            _ => raw_offset_ms,
+        };
+
+        let calibrated_ts_ms = if exchange_ts_ms > 0 && raw_offset_ms.abs() <= 60_000.0 {
+            exchange_ts_ms
+        } else {
+            local_recv_ms.saturating_sub(clock_offset_ema_ms.max(0.0) as u64)
+        };
+
+        let mut last_impulse_calibrated_ms = prev_state
+            .map(|s| s.last_impulse_calibrated_ms)
+            .unwrap_or(calibrated_ts_ms);
+        let mut last_impulse_dir = prev_state.map(|s| s.last_impulse_dir).unwrap_or(0);
+        let lead_count = prev_state.map(|s| s.lead_count).unwrap_or(0);
+        let update_count = prev_state
+            .map(|s| s.update_count.saturating_add(1))
+            .unwrap_or(1);
+
+        // Fiyat kırılımı (impulse) tespiti: orta fiyat anlamlı değiştiyse (>= 0.2 bps veya ilk anlamlı hareket)
+        let is_meaningful_move = match prev_state {
+            Some(prev) if prev.mid_price > 0.0 => {
+                let delta_bps = ((mid_price - prev.mid_price).abs() / prev.mid_price) * 10_000.0;
+                delta_bps >= 0.20
+            }
+            None => true,
+            _ => false,
+        };
+
+        if is_meaningful_move {
+            if let Some(prev) = prev_state {
+                let dir = if mid_price > prev.mid_price {
+                    1
+                } else if mid_price < prev.mid_price {
+                    -1
+                } else {
+                    prev.last_impulse_dir
+                };
+                last_impulse_dir = dir;
+                last_impulse_calibrated_ms = calibrated_ts_ms;
+            } else {
+                last_impulse_calibrated_ms = calibrated_ts_ms;
+            }
+        }
+
+        self.quotes[idx] = Some(ExchangeQuoteState {
+            exchange,
+            best_bid,
+            best_ask,
+            mid_price,
+            spread_usd,
+            exchange_ts_ms,
+            local_recv_ms,
+            clock_offset_ema_ms,
+            calibrated_ts_ms,
+            last_impulse_calibrated_ms,
+            last_impulse_dir,
+            lead_count,
+            update_count,
+        });
+
+        // Eğer anlamlı bir fiyat hareketi olduysa, aynı yönde hareket eden borsalar arasında
+        // en erken `last_impulse_calibrated_ms` zamanına sahip olanı Öncü (Leader) ilan et.
+        if is_meaningful_move && last_impulse_dir != 0 {
+            let mut earliest_ex = exchange;
+            let mut earliest_ts = last_impulse_calibrated_ms;
+            let mut follower_ts_max = last_impulse_calibrated_ms;
+            let mut same_dir_count = 0usize;
+
+            for q in self.quotes.iter().flatten() {
+                if q.last_impulse_dir == last_impulse_dir
+                    && calibrated_ts_ms.saturating_sub(q.last_impulse_calibrated_ms) <= 5_000
+                {
+                    same_dir_count += 1;
+                    if q.last_impulse_calibrated_ms < earliest_ts {
+                        earliest_ts = q.last_impulse_calibrated_ms;
+                        earliest_ex = q.exchange;
+                    }
+                    if q.last_impulse_calibrated_ms > follower_ts_max {
+                        follower_ts_max = q.last_impulse_calibrated_ms;
+                    }
+                }
+            }
+
+            if same_dir_count >= 2 {
+                let lead_idx = Self::exchange_index(earliest_ex);
+                if let Some(leader_state) = &mut self.quotes[lead_idx] {
+                    leader_state.lead_count = leader_state.lead_count.saturating_add(1);
+                }
+                let advantage = follower_ts_max.saturating_sub(earliest_ts);
+                self.last_leader = Some((earliest_ex, advantage));
+            }
+        }
+
+        // Best-Level Ring Buffer'a ekle (Asenkron yük izolasyonu, sıfır bellek şişmesi)
+        if self.ring_buffer.len() >= Self::MAX_RING_CAPACITY {
+            self.ring_buffer.pop_front();
+        }
+        self.ring_buffer.push_back(CrossExchangeTick {
+            exchange,
+            best_bid,
+            best_ask,
+            exchange_ts_ms,
+            local_recv_ms,
+            calibrated_ts_ms,
+        });
+    }
+
+    /// Aktif borsalar arasındaki anlık fiyat makasını ve kalibreli öncü borsayı hesaplar.
+    pub fn summary(&self) -> Option<ArbitrageSummary> {
+        let active: Vec<&ExchangeQuoteState> = self.quotes.iter().flatten().collect();
+        if active.is_empty() {
+            return None;
+        }
+
+        let mut high = active[0];
+        let mut low = active[0];
+        let mut max_bid = active[0].best_bid;
+        let mut min_ask = active[0].best_ask;
+
+        for &q in &active[1..] {
+            if q.mid_price > high.mid_price {
+                high = q;
+            }
+            if q.mid_price < low.mid_price {
+                low = q;
+            }
+            if q.best_bid > max_bid {
+                max_bid = q.best_bid;
+            }
+            if q.best_ask < min_ask {
+                min_ask = q.best_ask;
+            }
+        }
+
+        let spread_usd = (high.mid_price - low.mid_price).max(0.0);
+        let spread_bps = if low.mid_price > 0.0 {
+            (spread_usd / low.mid_price) * 10_000.0
+        } else {
+            0.0
+        };
+        let direct_arb_usd = max_bid - min_ask;
+
+        // Öncü borsayı belirle:
+        // 1. Öncülük sayısı (lead_count) en yüksek olan,
+        // 2. Eşitlik durumunda en erken kalibreli kırılım zamanına (`last_impulse_calibrated_ms`) sahip olan.
+        let (leader_exchange, lead_advantage_ms) = if let Some((last_lead, adv)) = self.last_leader
+        {
+            let best_by_count = active
+                .iter()
+                .max_by_key(|q| q.lead_count)
+                .map(|q| q.exchange)
+                .unwrap_or(last_lead);
+            (best_by_count, adv)
+        } else {
+            let earliest = active
+                .iter()
+                .min_by_key(|q| q.calibrated_ts_ms)
+                .map(|q| q.exchange)
+                .unwrap_or(high.exchange);
+            let max_ts = active
+                .iter()
+                .map(|q| q.calibrated_ts_ms)
+                .max()
+                .unwrap_or(0);
+            let min_ts = active
+                .iter()
+                .map(|q| q.calibrated_ts_ms)
+                .min()
+                .unwrap_or(0);
+            (earliest, max_ts.saturating_sub(min_ts))
+        };
+
+        Some(ArbitrageSummary {
+            high_exchange: high.exchange,
+            high_price: high.mid_price,
+            low_exchange: low.exchange,
+            low_price: low.mid_price,
+            spread_usd,
+            spread_bps,
+            direct_arb_usd,
+            leader_exchange,
+            lead_advantage_ms,
+            active_exchange_count: active.len(),
+        })
+    }
+
+    /// Üst bar için minimalist özet rozeti üretir:
+    /// Örn: `⚡ Arb Makası: Bybit +$14.20 (Coinbase Öncü - Kalibreli)`
+    pub fn formatted_header_badge(&self) -> String {
+        match self.summary() {
+            Some(sum) if sum.active_exchange_count >= 2 => {
+                let spread_str = if sum.spread_usd > 0.0 && sum.spread_usd < 0.01 {
+                    format!("+${:.6}", sum.spread_usd)
+                } else {
+                    format!("+${:.2}", sum.spread_usd)
+                };
+                format!(
+                    "⚡ Arb Makası: {} {} ({} Öncü - Kalibreli)",
+                    Self::exchange_title(sum.high_exchange),
+                    spread_str,
+                    Self::exchange_title(sum.leader_exchange),
+                )
+            }
+            Some(sum) => {
+                format!(
+                    "⚡ Arb Makası: {} Aktif ([x] Kalibre)",
+                    Self::exchange_title(sum.high_exchange)
+                )
+            }
+            None => "⚡ Arb Makası: Kalibre Ediliyor...".to_string(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -824,5 +1204,58 @@ mod tests {
         assert_eq!(resistance.quantity, 20.0);
         assert!(resistance.notional_usd > 1_300_000.0);
         assert!(resistance.distance_pct > 0.0); // fiyattan daha yüksek
+    }
+
+    #[test]
+    fn test_calibrated_lead_lag_inverted_causality_defense_and_spread() {
+        use crate::config::Exchange;
+        let mut radar = LeadLagRadar::new();
+
+        // Başlangıç durumu: tüm borsalar $68,000.00 orta fiyatta dengede
+        radar.on_quote(Exchange::Binance, 67_999.5, 68_000.5, 1_000, 1_035);
+        radar.on_quote(Exchange::Bybit, 67_999.5, 68_000.5, 1_000, 1_045);
+        radar.on_quote(Exchange::Coinbase, 67_999.5, 68_000.5, 1_000, 1_120);
+
+        // Ters Nedensellik (Inverted Causality) Senaryosu:
+        // Kırılım gerçekte önce Coinbase'de (exchange_ts = 2_000) başlıyor, ancak ABD mesafesi nedeniyle
+        // yerel bilgisayara 120ms gecikmeyle (local_recv = 2_120) ulaşıyor.
+        // Bybit ise kırılımı 40ms sonra (exchange_ts = 2_040) yapıyor ama 45ms ping ile
+        // yerel bilgisayara daha erken (local_recv = 2_085) ulaşıyor!
+        radar.on_quote(Exchange::Bybit, 68_023.70, 68_024.70, 2_040, 2_085); // Mid = 68,024.20
+        radar.on_quote(Exchange::Coinbase, 68_009.50, 68_010.50, 2_000, 2_120); // Mid = 68,010.00
+
+        let summary = radar.summary().expect("Arbitraj özeti üretilmeli");
+        assert_eq!(summary.high_exchange, Exchange::Bybit);
+        assert_eq!(summary.low_exchange, Exchange::Binance);
+        // Makas: Bybit ($68,024.20) - Coinbase ($68,010.00) veya Binance ($68,000.00)
+        assert!((summary.high_price - 68_024.20).abs() < 1e-4);
+        // Kalibreli zaman damgası sayesinde yerel varışı geç olsa bile gerçek öncü Coinbase olmalı!
+        assert_eq!(summary.leader_exchange, Exchange::Coinbase);
+        assert_eq!(summary.lead_advantage_ms, 40);
+
+        // İki borsalı makas kontrolü (Coinbase $68,010.00 vs Bybit $68,024.20 -> +$14.20)
+        let mut radar_two = LeadLagRadar::new();
+        radar_two.on_quote(Exchange::Coinbase, 67_999.5, 68_000.5, 1_000, 1_120);
+        radar_two.on_quote(Exchange::Bybit, 67_999.5, 68_000.5, 1_000, 1_040);
+        radar_two.on_quote(Exchange::Coinbase, 68_009.5, 68_010.5, 2_000, 2_120); // Mid: 68,010.00
+        radar_two.on_quote(Exchange::Bybit, 68_023.7, 68_024.7, 2_040, 2_080); // Mid: 68,024.20
+
+        let badge = radar_two.formatted_header_badge();
+        assert_eq!(
+            badge,
+            "⚡ Arb Makası: Bybit +$14.20 (Coinbase Öncü - Kalibreli)"
+        );
+
+        // Ring buffer sınır kontrolü (MAX_RING_CAPACITY = 128)
+        for i in 0..200 {
+            radar_two.on_quote(
+                Exchange::Binance,
+                68_000.0 + i as f64,
+                68_001.0 + i as f64,
+                3_000 + i,
+                3_035 + i,
+            );
+        }
+        assert_eq!(radar_two.ring_buffer.len(), LeadLagRadar::MAX_RING_CAPACITY);
     }
 }
