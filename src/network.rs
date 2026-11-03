@@ -1238,9 +1238,9 @@ pub fn parse_binance_24hr_tickers_for_radar(
 /// Faz 24: 20+ ana paritenin anlık 24s hacim ivmesi, fiyat sıkışması ve makas kalitesini tek REST çağrısıyla çeker.
 async fn fetch_pre_pump_radar_snapshot(client: &Client) -> Option<Vec<PrePumpRadarCandidate>> {
     let symbols_json = serde_json::to_string(SCANNER_WATCHLIST_SYMBOLS).ok()?;
-    let url = format!("https://api.binance.com/api/v3/ticker/24hr?symbols={symbols_json}");
     let resp = client
-        .get(&url)
+        .get("https://api.binance.com/api/v3/ticker/24hr")
+        .query(&[("symbols", &symbols_json)])
         .timeout(Duration::from_millis(2_500))
         .send()
         .await
