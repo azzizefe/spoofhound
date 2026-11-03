@@ -15,8 +15,10 @@ pub enum LiquidityLevelKind {
     SessionHigh,
     /// Seansın En Düşüğü (Session Low)
     SessionLow,
-    /// L2 Defterindeki Kurumsal Kale (Destek/Direnç Kalesi)
-    FortressWall,
+    /// L2 Defterindeki Kurumsal Destek Kalesi
+    FortressSupport,
+    /// L2 Defterindeki Kurumsal Direnç Kalesi
+    FortressResistance,
 }
 
 impl LiquidityLevelKind {
@@ -28,22 +30,24 @@ impl LiquidityLevelKind {
             LiquidityLevelKind::PreviousDayLow => "PDL (Dünün Dibi)",
             LiquidityLevelKind::SessionHigh => "Seans Zirvesi (Session High)",
             LiquidityLevelKind::SessionLow => "Seans Dibi (Session Low)",
-            LiquidityLevelKind::FortressWall => "🏰 Kurumsal Kale Duvarı",
+            LiquidityLevelKind::FortressSupport => "🛡️ Kurumsal Destek Kalesi",
+            LiquidityLevelKind::FortressResistance => "⚔️ Kurumsal Direnç Kalesi",
         }
     }
 
     /// Seviyenin hangi yönlü stop/likidite avı oluşturduğunu döndürür:
-    /// - `Side::Ask`: Tepe seviyeleri (Alıcı stopları / Yukarı sweep)
-    /// - `Side::Bid`: Dip seviyeleri (Satıcı stopları / Aşağı sweep)
+    /// - `Side::Ask`: Tepe seviyeleri veya Direnç Kalesi (Alıcı stopları / Yukarı sweep)
+    /// - `Side::Bid`: Dip seviyeleri veya Destek Kalesi (Satıcı stopları / Aşağı sweep)
     pub fn side(&self) -> Side {
         match self {
             LiquidityLevelKind::EqualHighs
             | LiquidityLevelKind::PreviousDayHigh
-            | LiquidityLevelKind::SessionHigh => Side::Ask,
+            | LiquidityLevelKind::SessionHigh
+            | LiquidityLevelKind::FortressResistance => Side::Ask,
             LiquidityLevelKind::EqualLows
             | LiquidityLevelKind::PreviousDayLow
-            | LiquidityLevelKind::SessionLow => Side::Bid,
-            LiquidityLevelKind::FortressWall => Side::Bid,
+            | LiquidityLevelKind::SessionLow
+            | LiquidityLevelKind::FortressSupport => Side::Bid,
         }
     }
 }
@@ -224,7 +228,7 @@ impl TjrEngine {
                 supp.price,
                 10.0,
                 supp.notional_usd,
-                LiquidityLevelKind::FortressWall,
+                LiquidityLevelKind::FortressSupport,
             );
         }
         if let Some(res) = &clusters.resistance {
@@ -232,7 +236,7 @@ impl TjrEngine {
                 res.price,
                 10.0,
                 res.notional_usd,
-                LiquidityLevelKind::FortressWall,
+                LiquidityLevelKind::FortressResistance,
             );
         }
     }
