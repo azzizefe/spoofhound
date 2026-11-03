@@ -979,11 +979,12 @@ async fn run_cross_exchange_bbo_poller(
             _ = interval.tick() => {
                 let target = target_rx.borrow().clone();
                 let sym = target.symbol;
-                for &ex in Exchange::ALL {
-                    if let Some(ev) = fetch_single_exchange_bbo(&http_client, ex, &sym).await {
-                        // Asenkron yük izolasyonu: kuyruk doluysa ana L2 akışını asla bekletme
-                        let _ = event_tx.try_send(ev);
-                    }
+                let fetches = Exchange::ALL
+                    .iter()
+                    .map(|&ex| fetch_single_exchange_bbo(&http_client, ex, &sym));
+                for ev in futures_util::future::join_all(fetches).await.into_iter().flatten() {
+                    // Asenkron yük izolasyonu: kuyruk doluysa ana L2 akışını asla bekletme
+                    let _ = event_tx.try_send(ev);
                 }
             }
             changed = target_rx.changed() => {
