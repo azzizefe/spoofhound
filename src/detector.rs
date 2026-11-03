@@ -42,6 +42,350 @@ const DEPTH_HISTORY_CAPACITY: usize = 128;
 /// Anomali tetikli rejimlerin (Likidite Vakumu / Kurumsal Emilim) aktif kalma süresi (ms).
 const REGIME_ACTIVE_TTL_MS: u64 = 8_000;
 
+/// Gölge PnL motorunda aynı anda izlenebilecek maksimum açık sanal pozisyon sayısı.
+const MAX_PENDING_SHADOW_TRADES: usize = 256;
+
+/// Gölge Alfa (Shadow PnL) simülatöründe izlenen sinyal modelleri (Faz 20).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ShadowSignalCategory {
+    Spoof,
+    Iceberg,
+    MarketSweep,
+    ObiShift,
+}
+
+impl ShadowSignalCategory {
+    pub const ALL: [ShadowSignalCategory; 4] = [
+        ShadowSignalCategory::Spoof,
+        ShadowSignalCategory::Iceberg,
+        ShadowSignalCategory::MarketSweep,
+        ShadowSignalCategory::ObiShift,
+    ];
+
+    pub fn index(self) -> usize {
+        match self {
+            ShadowSignalCategory::Spoof => 0,
+            ShadowSignalCategory::Iceberg => 1,
+            ShadowSignalCategory::MarketSweep => 2,
+            ShadowSignalCategory::ObiShift => 3,
+        }
+    }
+
+    pub fn label_tr(self) -> &'static str {
+        match self {
+            ShadowSignalCategory::Spoof => "👻 Whale Spoofing",
+            ShadowSignalCategory::Iceberg => "🧊 Iceberg Gizli Emir",
+            ShadowSignalCategory::MarketSweep => "💥 Whale Market Sweep",
+            ShadowSignalCategory::ObiShift => "⚖️ Ani OBI Kayması",
+        }
+    }
+}
+
+/// Belirli bir vade (`5s`, `30s`, `60s`) için komisyon ve kayma öncesi/sonrası Alfa istatistikleri.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct HorizonStats {
+    pub resolved_count: u64,
+    pub gross_wins: u64,
+    pub net_wins: u64,
+    pub cumulative_gross_bps: f64,
+    pub cumulative_net_bps: f64,
+    pub cumulative_net_usd: f64,
+}
+
+impl HorizonStats {
+    pub fn record(&mut self, gross_bps: f64, net_bps: f64, net_usd: f64) {
+        self.resolved_count = self.resolved_count.saturating_add(1);
+        if gross_bps > 0.0 {
+            self.gross_wins = self.gross_wins.saturating_add(1);
+        }
+        if net_bps > 0.0 {
+            self.net_wins = self.net_wins.saturating_add(1);
+        }
+        self.cumulative_gross_bps += gross_bps;
+        self.cumulative_net_bps += net_bps;
+        self.cumulative_net_usd += net_usd;
+    }
+
+    pub fn gross_win_rate_pct(&self) -> f64 {
+        if self.resolved_count == 0 {
+            0.0
+        } else {
+            (self.gross_wins as f64 / self.resolved_count as f64) * 100.0
+        }
+    }
+
+    pub fn net_win_rate_pct(&self) -> f64 {
+        if self.resolved_count == 0 {
+            0.0
+        } else {
+            (self.net_wins as f64 / self.resolved_count as f64) * 100.0
+        }
+    }
+
+    pub fn avg_net_alpha_bps(&self) -> f64 {
+        if self.resolved_count == 0 {
+            0.0
+        } else {
+            self.cumulative_net_bps / (self.resolved_count as f64)
+        }
+    }
+}
+
+/// Sinyal modeli bazında (`Spoof`, `Iceberg`, `MarketSweep`, `ObiShift`) net Alfa performansı.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct CategoryAlphaStats {
+    pub total_signals: u64,
+    pub resolved_signals: u64,
+    pub gross_wins: u64,
+    pub net_wins: u64,
+    pub cumulative_net_bps: f64,
+    pub cumulative_net_usd: f64,
+}
+
+impl CategoryAlphaStats {
+    pub fn net_win_rate_pct(&self) -> f64 {
+        if self.resolved_signals == 0 {
+            0.0
+        } else {
+            (self.net_wins as f64 / self.resolved_signals as f64) * 100.0
+        }
+    }
+
+    pub fn avg_net_bps(&self) -> f64 {
+        if self.resolved_signals == 0 {
+            0.0
+        } else {
+            self.cumulative_net_bps / (self.resolved_signals as f64)
+        }
+    }
+}
+
+/// Vadesi (`5s`, `30s`, `60s`) dolmayı bekleyen açık gölge pozisyon.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PendingShadowTrade {
+    pub category: ShadowSignalCategory,
+    /// `1`: Long (Yükseliş beklentisi), `-1`: Short (Düşüş beklentisi)
+    pub direction: i8,
+    pub entry_price: f64,
+    pub entry_ms: u64,
+    /// Toplam sürtünme cezası (`taker_fee_bps + slippage_bps`)
+    pub friction_bps: f64,
+    pub resolved_5s: Option<f64>,
+    pub resolved_30s: Option<f64>,
+    pub resolved_60s: Option<f64>,
+}
+
+/// Gerçekçi Komisyon (Taker Fee) ve Kayma (Slippage) Cezalı Gölge PnL ve Alfa Motoru (Faz 20).
+///
+/// Kağıt üstü yanılsamaları ("Paper Trading Fantasy") önlemek için her sinyale
+/// en az `5.0 bps` (%0.05) borsa Taker komisyonu ve anlık spread/derinlik bazlı
+/// `1-2 kademe` (`>= 1.5 bps`) kayma cezası yansıtır.
+#[derive(Debug, Clone)]
+pub struct ShadowAlphaEngine {
+    /// Sanal işlem başına varsayılan pozisyon büyüklüğü (USD, varsayılan: `$10,000`)
+    pub notional_per_trade_usd: f64,
+    /// Borsa Taker komisyon cezası (baz puan, varsayılan: `5.0 bps` = `%0.05`)
+    pub taker_fee_bps: f64,
+    /// Minimum kayma (slippage) cezası (baz puan, varsayılan: `2.0 bps`)
+    pub base_slippage_bps: f64,
+    /// Açılan toplam sinyal sayısı
+    pub total_signals: u64,
+    /// Vadesi beklenen sanal işlemler
+    pub pending_trades: VecDeque<PendingShadowTrade>,
+    /// 5 saniyelik vade performansı
+    pub horizon_5s: HorizonStats,
+    /// 30 saniyelik vade performansı
+    pub horizon_30s: HorizonStats,
+    /// 60 saniyelik vade performansı
+    pub horizon_60s: HorizonStats,
+    /// Sinyal kategorisi bazında performans (`Spoof`, `Iceberg`, `Sweep`, `ObiShift`)
+    pub category_stats: [CategoryAlphaStats; 4],
+}
+
+impl Default for ShadowAlphaEngine {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ShadowAlphaEngine {
+    pub fn new() -> Self {
+        Self {
+            notional_per_trade_usd: 10_000.0,
+            taker_fee_bps: 5.0,
+            base_slippage_bps: 2.0,
+            total_signals: 0,
+            pending_trades: VecDeque::with_capacity(MAX_PENDING_SHADOW_TRADES),
+            horizon_5s: HorizonStats::default(),
+            horizon_30s: HorizonStats::default(),
+            horizon_60s: HorizonStats::default(),
+            category_stats: [CategoryAlphaStats::default(); 4],
+        }
+    }
+
+    /// Tüm gölge PnL istatistiklerini ve bekleyen pozisyonları sıfırlar.
+    pub fn reset(&mut self) {
+        self.total_signals = 0;
+        self.pending_trades.clear();
+        self.horizon_5s = HorizonStats::default();
+        self.horizon_30s = HorizonStats::default();
+        self.horizon_60s = HorizonStats::default();
+        self.category_stats = [CategoryAlphaStats::default(); 4];
+    }
+
+    /// Bir anomaliden teorik işlem yönünü (`1` = Long, `-1` = Short), kategorisini ve referans fiyatını çıkarır:
+    /// - **Ask Spoof kalkışı** (Sahte satış duvarı çekildi) $\rightarrow$ **Long (`+1`)**
+    /// - **Bid Spoof kalkışı** (Sahte alış duvarı çekildi) $\rightarrow$ **Short (`-1`)**
+    /// - **Bid Iceberg** (Gizli kurumsal alıcı) $\rightarrow$ **Long (`+1`)**
+    /// - **Ask Iceberg** (Gizli kurumsal satıcı) $\rightarrow$ **Short (`-1`)**
+    /// - **Bid Market Sweep** (Agresif alım baskını) $\rightarrow$ **Long (`+1`)**
+    /// - **Ask Market Sweep** (Agresif satış baskını) $\rightarrow$ **Short (`-1`)**
+    /// - **OBI Shift** $\rightarrow$ Yeni OBI işaretine göre **Long (`+1`)** veya **Short (`-1`)**
+    pub fn extract_signal_spec(kind: &AnomalyKind) -> (ShadowSignalCategory, i8, f64) {
+        match kind {
+            AnomalyKind::Spoof { side, price, .. } => {
+                let dir = match side {
+                    Side::Ask => 1,
+                    Side::Bid => -1,
+                };
+                (ShadowSignalCategory::Spoof, dir, *price)
+            }
+            AnomalyKind::Iceberg { side, price, .. } => {
+                let dir = match side {
+                    Side::Bid => 1,
+                    Side::Ask => -1,
+                };
+                (ShadowSignalCategory::Iceberg, dir, *price)
+            }
+            AnomalyKind::MarketSweep {
+                side, price_end, ..
+            } => {
+                let dir = match side {
+                    Side::Bid => 1,
+                    Side::Ask => -1,
+                };
+                (ShadowSignalCategory::MarketSweep, dir, *price_end)
+            }
+            AnomalyKind::ObiShift { current_obi, .. } => {
+                let dir = if *current_obi >= 0.0 { 1 } else { -1 };
+                (ShadowSignalCategory::ObiShift, dir, 0.0)
+            }
+        }
+    }
+
+    /// Tespit edilen anomali için komisyon (`>= 5 bps`) ve kayma (`1-2 kademe`) cezalı yeni gölge pozisyon açar.
+    pub fn on_anomaly_signal(
+        &mut self,
+        kind: &AnomalyKind,
+        mid_price: Option<f64>,
+        spread_bps: f64,
+        now_ms: u64,
+    ) {
+        let (category, direction, fallback_price) = Self::extract_signal_spec(kind);
+        let entry_price = mid_price.unwrap_or(fallback_price);
+        if !entry_price.is_finite() || entry_price <= 0.0 {
+            return;
+        }
+
+        let slippage_bps = (self.base_slippage_bps + spread_bps.max(0.0) * 0.5).clamp(1.5, 15.0);
+        let friction_bps = self.taker_fee_bps.max(5.0) + slippage_bps;
+
+        self.total_signals = self.total_signals.saturating_add(1);
+        let cat_idx = category.index();
+        self.category_stats[cat_idx].total_signals =
+            self.category_stats[cat_idx].total_signals.saturating_add(1);
+
+        if self.pending_trades.len() >= MAX_PENDING_SHADOW_TRADES {
+            self.pending_trades.pop_front();
+        }
+        self.pending_trades.push_back(PendingShadowTrade {
+            category,
+            direction,
+            entry_price,
+            entry_ms: now_ms,
+            friction_bps,
+            resolved_5s: None,
+            resolved_30s: None,
+            resolved_60s: None,
+        });
+    }
+
+    /// Canlı fiyat güncellendikçe açık gölge pozisyonların `5s`, `30s` ve `60s` vadelerini değerlendirir.
+    pub fn on_price_tick(&mut self, current_price: f64, now_ms: u64) {
+        if !current_price.is_finite() || current_price <= 0.0 {
+            return;
+        }
+
+        for trade in &mut self.pending_trades {
+            let elapsed_ms = now_ms.saturating_sub(trade.entry_ms);
+            let raw_return_bps = ((current_price - trade.entry_price) / trade.entry_price)
+                * 10_000.0
+                * (trade.direction as f64);
+            let net_bps = raw_return_bps - trade.friction_bps;
+            let net_usd = self.notional_per_trade_usd * (net_bps / 10_000.0);
+
+            if trade.resolved_5s.is_none() && elapsed_ms >= 5_000 {
+                trade.resolved_5s = Some(net_bps);
+                self.horizon_5s.record(raw_return_bps, net_bps, net_usd);
+
+                // Kategori istatistiklerini ilk kesinleşen vadede güncelle
+                let cat = &mut self.category_stats[trade.category.index()];
+                cat.resolved_signals = cat.resolved_signals.saturating_add(1);
+                if raw_return_bps > 0.0 {
+                    cat.gross_wins = cat.gross_wins.saturating_add(1);
+                }
+                if net_bps > 0.0 {
+                    cat.net_wins = cat.net_wins.saturating_add(1);
+                }
+                cat.cumulative_net_bps += net_bps;
+                cat.cumulative_net_usd += net_usd;
+            }
+
+            if trade.resolved_30s.is_none() && elapsed_ms >= 30_000 {
+                trade.resolved_30s = Some(net_bps);
+                self.horizon_30s.record(raw_return_bps, net_bps, net_usd);
+            }
+
+            if trade.resolved_60s.is_none() && elapsed_ms >= 60_000 {
+                trade.resolved_60s = Some(net_bps);
+                self.horizon_60s.record(raw_return_bps, net_bps, net_usd);
+            }
+        }
+
+        self.pending_trades
+            .retain(|t| t.resolved_60s.is_none() && now_ms.saturating_sub(t.entry_ms) <= 120_000);
+    }
+
+    /// Özet karne için en olgun aktif vadeyi (`30s` -> `5s` -> `60s`) döndürür.
+    pub fn primary_horizon(&self) -> &HorizonStats {
+        if self.horizon_30s.resolved_count > 0 {
+            &self.horizon_30s
+        } else if self.horizon_5s.resolved_count > 0 {
+            &self.horizon_5s
+        } else {
+            &self.horizon_60s
+        }
+    }
+
+    /// Çözümlenmiş sinyaller arasında en yüksek Net İsabet Oranına (ve Net Alfa'ya) sahip modeli döndürür.
+    pub fn best_signal_model(&self) -> Option<(ShadowSignalCategory, CategoryAlphaStats)> {
+        ShadowSignalCategory::ALL
+            .into_iter()
+            .map(|cat| (cat, self.category_stats[cat.index()]))
+            .filter(|(_, st)| st.resolved_signals > 0)
+            .max_by(|(_, a), (_, b)| {
+                a.net_win_rate_pct()
+                    .partial_cmp(&b.net_win_rate_pct())
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| {
+                        a.avg_net_bps()
+                            .partial_cmp(&b.avg_net_bps())
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    })
+            })
+    }
+}
+
 /// Spot Piyasa Mikro Yapı Rejimi Sınıflandırması (Faz 18).
 ///
 /// Vadeli piyasa verisi (Open Interest / Funding) olmadan "Short Squeeze" yanılgısına
@@ -460,6 +804,8 @@ pub struct AnomalyDetector {
     last_sweep_event: Option<(Side, u64)>,
     /// Faz 18: Güncel Spot Piyasa Mikro Yapı Rejimi
     pub current_regime: SpotRegimeState,
+    /// Faz 20: Gerçekçi Komisyon ve Kayma Cezalı Gölge PnL ve Alfa Motoru (`[t]`)
+    pub shadow_alpha: ShadowAlphaEngine,
 }
 
 impl Default for AnomalyDetector {
@@ -489,6 +835,7 @@ impl AnomalyDetector {
             last_iceberg_event: None,
             last_sweep_event: None,
             current_regime: SpotRegimeState::default(),
+            shadow_alpha: ShadowAlphaEngine::new(),
         }
     }
 
@@ -671,6 +1018,7 @@ impl AnomalyDetector {
         self.last_iceberg_event = None;
         self.last_sweep_event = None;
         self.current_regime = SpotRegimeState::default();
+        self.shadow_alpha.reset();
     }
 
     /// Mevcut sistem saatinden milisaniye hassasiyetli (`HH:MM:SS.mmm`) zaman damgası üretir.
@@ -1558,5 +1906,40 @@ mod tests {
             vac_state.badge(),
             "[ REJİM: 💥 LİKİDİTE VAKUMU (Alım Baskını) ]"
         );
+    }
+
+    #[test]
+    fn test_shadow_alpha_engine_fee_and_slippage_penalty_across_horizons() {
+        let mut engine = ShadowAlphaEngine::new();
+
+        // 1. Ask Spoof çekilişi -> Long (+1) sinyali ($68,000.00 giriş, spread 1.0 bps -> friction = 5.0 + 2.5 = 7.5 bps)
+        let spoof_ask = AnomalyKind::Spoof {
+            side: Side::Ask,
+            price: 68_000.0,
+            pulled_qty: 40.0,
+            notional_usd: 2_720_000.0,
+            duration_ms: 300,
+            fill_rate_pct: 0.0,
+        };
+        engine.on_anomaly_signal(&spoof_ask, Some(68_000.0), 1.0, 1_000);
+        assert_eq!(engine.total_signals, 1);
+        assert_eq!(engine.pending_trades.len(), 1);
+
+        // 5s sonra fiyat sadece +4.0 bps yükselirse ($68,027.20):
+        // Brüt olarak kârlı (+4.0 bps > 0) olmasına rağmen, 7.5 bps komisyon+kayma cezası sonrası NET ZARAR (-3.5 bps) yazmalı!
+        engine.on_price_tick(68_027.20, 6_500);
+        assert_eq!(engine.horizon_5s.resolved_count, 1);
+        assert_eq!(engine.horizon_5s.gross_wins, 1);
+        assert_eq!(engine.horizon_5s.net_wins, 0);
+        assert!(engine.horizon_5s.cumulative_net_bps < 0.0);
+
+        // 30s ve 60s vadelerinde fiyat +25.0 bps yükselirse ($68,170.00):
+        // Net Alfa = 25.0 - 7.5 = +17.5 bps (> 0) -> Hem brüt hem net kazanç!
+        engine.on_price_tick(68_170.0, 62_000);
+        assert_eq!(engine.horizon_30s.resolved_count, 1);
+        assert_eq!(engine.horizon_30s.net_wins, 1);
+        assert!((engine.horizon_30s.avg_net_alpha_bps() - 17.5).abs() < 0.2);
+        assert!(engine.horizon_30s.cumulative_net_usd > 17.0);
+        assert!(engine.pending_trades.is_empty());
     }
 }

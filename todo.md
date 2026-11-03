@@ -245,8 +245,8 @@ Aşağıdaki 5 yeni faz (**Faz 11 – Faz 15**), mevcut çalışan sistemi **hi�
 | **PR #16** | `feat/phase16-whale-fingerprinting` | `src/detector.rs`, `src/ui.rs`, `src/recorder.rs`, `todo.md` (Balina Algoritma İmzası & Profilleme) | ✅ Merge Edildi |
 | **PR #17** | `feat/phase17-cross-exchange-lead-lag` | `src/network.rs`, `src/orderbook.rs`, `src/ui.rs`, `todo.md` (`[x]` Çapraz Borsa Arbitraj & Fiyat Öncülüğü) | ✅ Merge Edildi |
 | **PR #18** | `feat/phase18-microstructure-regimes` | `src/detector.rs`, `src/ui.rs`, `todo.md` (Short/Long Squeeze & Kurumsal Emilim Rejimi) | ✅ Merge Edildi |
-| **PR #19** | `feat/phase19-audio-visual-alarms` | `src/ui.rs`, `src/config.rs`, `todo.md` (`[b]` Taktik Sesli Zil & Görsel Flaş Alarmı) | 🚀 Açıldı |
-| **PR #20** | `feat/phase20-shadow-pnl-alpha-engine` | `src/detector.rs`, `src/ui.rs`, `README.md`, `todo.md` (`[t]` Gölge PnL & Canlı Alfa Karnesi) | ⏳ Bekliyor |
+| **PR #19** | `feat/phase19-audio-visual-alarms` | `src/ui.rs`, `src/config.rs`, `todo.md` (`[b]` Taktik Sesli Zil & Görsel Flaş Alarmı) | ✅ Merge Edildi |
+| **PR #20** | `feat/phase20-shadow-pnl-alpha-engine` | `src/detector.rs`, `src/ui.rs`, `README.md`, `todo.md` (`[t]` Gölge PnL & Canlı Alfa Karnesi) | 🚀 Açıldı |
 
 > **🛡️ Altın Kural (Sıfır Çakışma):**
 > Yeni bir faza geçmeden önce her zaman `git checkout main && git pull origin main` çalıştırılır ve yeni branch güncel `main` üzerinden (`git checkout -b <yeni-branch>`) açılır.
@@ -329,13 +329,13 @@ Aşağıdaki 5 yeni faz (**Faz 16 – Faz 20**), SpoofHound'un mevcut çalışan
 ---
 
 ## 🎯 Faz 20: Gerçekçi Komisyon ve Kayma Cezalı Gölge PnL Motoru (Realistic Slippage & Fee Adjusted Shadow Alpha — `[t]` Kısayolu)
-- [ ] **20.1. Gerçekçi Sürtünme Maliyetli Gölge Simülatörü (`detector.rs`):**
+- [x] **20.1. Gerçekçi Sürtünme Maliyetli Gölge Simülatörü (`detector.rs`):**
   - Kağıt üstü yanılsamaları ("Paper Trading Fantasy") engelleyen kurumsal kuant doğrulama motoru:
     - Tespit edilen her sinyalde (Ask Spoof kalkışı $\rightarrow$ Long, Bid Spoof kalkışı $\rightarrow$ Short) teorik sanal pozisyon açılır.
     - **Taker Komisyonu Cezası:** Her sanal işleme borsa standardı olan en az **5 bps (%0.05)** komisyon maliyeti yansıtılır.
     - **Kayma (Slippage) Cezası:** Anlık tahta derinliğine ve spread'e bağlı olarak **1-2 kademe kayma** düşülür.
   - $5\text{s}$, $30\text{s}$ ve $60\text{s}$ vadesinde **Net PnL (bps ve USD)** ve **Net İsabet Oranı (Net Win Rate %)** hesaplanır.
-- [ ] **20.2. `[t]` Kuant Alfa Performans Modalı (`ui.rs`):**
+- [x] **20.2. `[t]` Kuant Alfa Performans Modalı (`ui.rs`):**
   - **`[t]`** tuşu ile açılan şeffaf alfa karnesi:
     - Toplam Sinyal Sayısı: `142`
     - Brüt Win Rate: `%81.2` $\rightarrow$ **Net Win Rate (Komisyon & Kayma Sonrası): `%68.4`**

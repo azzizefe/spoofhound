@@ -5,10 +5,10 @@
 **Gerçek Zamanlı L2 Emir Defteri Anomalisi, Balina Spoofing ve Piyasa Manipülasyonu Tespit TUI'si**
 
 [![Rust](https://img.shields.io/badge/Rust-1.80%2B-orange.svg?logo=rust)](https://www.rust-lang.org/)
-[![Version](https://img.shields.io/badge/Version-0.3.0-blue.svg)](https://github.com/azzizefe/spoofhound)
+[![Version](https://img.shields.io/badge/Version-0.4.0-blue.svg)](https://github.com/azzizefe/spoofhound)
 [![TUI](https://img.shields.io/badge/TUI-Ratatui_0.29-blue.svg)](https://ratatui.rs/)
 [![Exchanges](https://img.shields.io/badge/Exchanges-Binance_Bybit_OKX_Coinbase-yellow.svg)](https://github.com/azzizefe/spoofhound)
-[![Tests](https://img.shields.io/badge/Tests-38%2F38_Passing-brightgreen.svg)](https://github.com/azzizefe/spoofhound)
+[![Tests](https://img.shields.io/badge/Tests-51%2F51_Passing-brightgreen.svg)](https://github.com/azzizefe/spoofhound)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](https://opensource.org/licenses/MIT)
 
 *Kripto emir defterini bir ağ paket akışı gibi ele alın. Balinaları halıyı altınızdan çekmeden (rug pull) önce yakalayın.*
@@ -31,6 +31,11 @@ Bireysel yatırımcılar mum grafiklerine bakar; piyasa yapıcılar ve balinalar
 - **💥 Agresif Piyasa Baskını (Whale Market Sweep):** $\le 1500\text{ ms}$ gibi kısa bir zaman diliminde birden fazla fiyat kademesini süpüren büyük hacimli agresif market emirlerini yakalar.
 - **🏰 Likidite Kaleleri (Destek ve Direnç):** Tahtadaki en yüksek hacimli kurumsal duvarları ve mevcut fiyata olan yüzdesel uzaklığını tek bakışta özetler.
 - **⏱️ Uçtan Uca Gecikme Telemetrisi:** Ağdan ekrana mikrosaniyelik gecikmeyi (Avg, P99) ve asenkron tampon sağlığını izler.
+- **🧬 İstatistiksel Balina Algoritma İmzası (Faz 16):** Cancel-to-Fill oranı, spread uzaklığı ve boyut varyansı ile `🤖 HFT Market Maker`, `🐋 Kurumsal TWAP/VWAP` ve `🎣 Katmanlı Avcı (Layering)` botlarını sınıflandırır.
+- **⚡ Saat Kayması Kalibreli Çapraz Borsa Lead-Lag Radarı (`[x]` — Faz 17):** 4 borsanın resmi zaman damgalarını ($\Delta t_{\text{rel}}$ EMA) kalibre ederek ters nedenselliği önler ve gerçek fiyat öncüsünü (`👑`) yakalar.
+- **🌪️ Spot Likidite Vakumu & Kurumsal Emilim Rejimi (Faz 18):** Sol panelde canlı `💥 Likidite Vakumu`, `🛡️ Gizli Emilim`, `🕳️ Ani Derinlik Çökmesi` ve `⚖️ Dengeli Piyasa Yapıcılığı` rejimini sınıflandırır.
+- **🔔 Akıllı Soğuma Korumalı Taktik Alarm (`[b]` — Faz 19):** 15s taban üstel soğuma (`15s -> 30s -> 60s -> 120s`) ve 1.5s kenarlık görsel flaşı ile alarm yorgunluğunu önler.
+- **🎯 Komisyon ve Kayma Cezalı Gölge PnL & Alfa Karnesi (`[t]` — Faz 20):** Her sinyale $\ge 5.0\text{ bps}$ Taker komisyonu ve 1-2 kademe kayma cezası uygulayarak `5s`, `30s` ve `60s` vadelerinde gerçekçi Net Win Rate ve Net Alfa (bps/USD) hesaplar.
 
 ---
 
@@ -122,6 +127,9 @@ Farklı fiyat skalasındaki varlıklar (`BTC` ~\$68,000 vs `PEPE` ~\$0.000009) i
 | **`[f]`** | **Filtre Eşiği** | Balina ve Spoof tespit eşiğini `$100k` $\rightarrow$ `$250k` $\rightarrow$ `$500k` $\rightarrow$ `$1M` $\rightarrow$ `$5M` arasında değiştirir. |
 | **`[d]`** | **CVD Sıfırla** | Kümülatif Hacim Deltası (CVD) oturum sayacını sıfırlar. |
 | **`[l]`** | **Gecikme & Telemetri** | Uçtan uca mikrosaniyelik/milisaniyelik gecikme (Avg/P99), paket hızı ve tampon sağlık monitörünü açar. |
+| **`[x]`** | **Çapraz Borsa Lead-Lag** | Saat kayması kalibreli 4-borsa BBO makası, doğrudan arbitraj ve öncü borsa (`👑`) tablosunu açar. |
+| **`[t]`** | **Gölge PnL & Alfa Karnesi** | Komisyon (`≥5 bps` Taker Fee) ve kayma (`1-2 kademe`) cezalı `5s / 30s / 60s` Net Alfa ve Net Win Rate modalını açar. |
+| **`[b]`** | **Taktik Ses/Flaş Alarmı** | 15s üstel soğuma korumalı sesli zil ve terminal kenarlığı görsel flaş (Visual Flash) alarmını açıp kapatır. |
 | **`[w]`** | **Disk Kaydı (CSV/JSONL)** | Yakalanan anomalilerin `logs/anomalies.csv` ve `logs/anomalies.jsonl` dosyalarına canlı kaydını açıp kapatır. |
 | **`[r]`** | **Geri Sarma (Replay)** | `logs/anomalies.jsonl` dosyasındaki geçmiş anomali kayıtlarını ve istatistikleri IDS radarına geri yükler. |
 | **`[c]`** | **Kayıtları Temizle** | Sağ paneldeki IDS anomali geçmişini, sayaçları ve CVD'yi sıfırlar. |
