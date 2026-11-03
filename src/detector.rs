@@ -2140,6 +2140,11 @@ impl AnomalyDetector {
         state
     }
 
+    /// En son tespit edilen Iceberg emilimi tarafını ve zaman damgasını döndürür.
+    pub fn last_iceberg_event(&self) -> Option<(Side, u64)> {
+        self.last_iceberg_event
+    }
+
     /// Faz 21: Belirli bir fiyat kademesindeki duvarın "Sahte Kale" (Spoof yemi) olmadığını,
     /// en az `10+ saniye` (`>= 10_000 ms`) tahtada hayatta kaldığını VE kısmi işlem gördüğünü
     /// (`executed_qty > 0.0`) doğrular. Doğrulanmışsa kalenin yaşını (`age_ms`) döndürür.

@@ -556,14 +556,67 @@ impl AppState {
                     is_buyer_maker,
                     effective_ms,
                 );
-                // Faz 26: TJR Likidite havuzları seans tepe/dip ve sweep takibi
+                // Faz 26 & 27: TJR Likidite havuzları seans tepe/dip ve sweep takibi + Rejim korumalı CVD/OBI Kırılım Ayrıştırıcı
                 let trade_notional_usd = price * quantity;
                 if let Some(swept_pool) = self.tjr.on_trade_tick(price, trade_notional_usd, effective_ms) {
-                    self.status_message = format!(
-                        "🏛️ TJR LİKİDİTE AVI: {} (${}) süpürüldü!",
-                        swept_pool.kind.label_tr(),
-                        format_price_with_commas(swept_pool.center_price)
+                    let obi = self.orderbook.calculate_obi(self.config.obi_depth);
+                    let cvd_ratio = self.orderbook.cvd.rolling_60s_ratio(effective_ms);
+                    let regime = self.detector.current_regime.kind;
+                    let realized_vol = self.orderbook.realized_micro_volatility_bps();
+                    let has_iceberg = self.detector.last_iceberg_event().map_or(false, |(side, ts)| {
+                        effective_ms.saturating_sub(ts) <= 10_000 && side == swept_pool.kind.side()
+                    });
+
+                    let signal = self.tjr.classify_breakout_vs_sweep(
+                        &swept_pool,
+                        price,
+                        trade_notional_usd,
+                        obi,
+                        cvd_ratio,
+                        regime,
+                        realized_vol,
+                        8.0,
+                        has_iceberg,
+                        effective_ms,
                     );
+
+                    match signal.classification {
+                        crate::tjr::TjrBreakoutClassification::LiquiditySweepTrap => {
+                            self.status_message = format!(
+                                "🎯 TJR TUZAK DÖNÜŞÜ [{}]: {} süpürüldü! | Güven: %{} | Emilim: ${:.0}K",
+                                match signal.direction {
+                                    crate::detector::Side::Ask => "SHORT",
+                                    crate::detector::Side::Bid => "LONG",
+                                },
+                                swept_pool.kind.label_tr(),
+                                signal.confidence_score,
+                                signal.absorption_usd / 1000.0
+                            );
+                        }
+                        crate::tjr::TjrBreakoutClassification::RealBreakout => {
+                            self.status_message = format!(
+                                "🚀 TJR GERÇEK KIRILIM: {} aşıldı! Trend devamı onaylandı (OBI: {:+.2})",
+                                swept_pool.kind.label_tr(),
+                                obi
+                            );
+                        }
+                        crate::tjr::TjrBreakoutClassification::VetoedByRegime => {
+                            self.status_message = format!(
+                                "⚠️ TJR REJİM VETOSU: {} süpürüldü ancak ters işlem veto edildi ({})",
+                                swept_pool.kind.label_tr(),
+                                signal.reason
+                            );
+                        }
+                        crate::tjr::TjrBreakoutClassification::Indeterminate => {
+                            self.status_message = format!(
+                                "🏛️ TJR LİKİDİTE AVI: {} (${}) süpürüldü!",
+                                swept_pool.kind.label_tr(),
+                                format_price_with_commas(swept_pool.center_price)
+                            );
+                        }
+                    }
+
+                    self.tjr.record_signal(signal);
                 }
                 if let Some(entry) = self.recorder.on_price_tick_ticket(
                     &sym_str,
@@ -4213,5 +4266,39 @@ mod tests {
             rendered_text.push('\n');
         }
         assert!(rendered_text.contains("TJR Likidite:"));
+    }
+
+    #[test]
+    fn test_tjr_regime_gated_sweep_classifier_flow_in_ui() {
+        let mut app = AppState::new(AppConfig::default());
+        // 1. Zirve seviyesi oluştur
+        app.handle_market_event(
+            MarketEvent::Trade {
+                symbol: "BTCUSDT".to_string(),
+                price: 68_000.0,
+                quantity: 1.0,
+                is_buyer_maker: false,
+                timestamp_ms: 1_000,
+            },
+            1_000,
+            "12:00:01.000",
+        );
+
+        // 2. Fiyat zirveyi delip süpürsün (Sweep)
+        app.handle_market_event(
+            MarketEvent::Trade {
+                symbol: "BTCUSDT".to_string(),
+                price: 68_100.0,
+                quantity: 2.0,
+                is_buyer_maker: false,
+                timestamp_ms: 2_000,
+            },
+            2_000,
+            "12:00:02.000",
+        );
+
+        // TJR sinyalinin kaydedildiğini ve status_message'ın güncellendiğini doğrula
+        assert!(app.tjr.last_signal.is_some());
+        assert!(!app.status_message.is_empty());
     }
 }
