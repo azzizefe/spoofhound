@@ -436,12 +436,12 @@ Aşağıdaki **5 yeni faz (Faz 21 – Faz 25)**, mevcut sıfır gecikmeli HFT mi
 ## 📡 Faz 24: "FOMO Korumalı" Patlama Öncesi Sıkışma & Hacim İvmesi Tarayıcı (`[m]` Kısayolu)
 > **⚠️ Acımasız Kuant Eleştirisi (İlk Tasarımın Kusuru ve Batırma Riski):**
 > *Çoktan `%10` yükselmiş coini "Sıcak Fırsat" diye listelemek, trader'ı tepeden mal alan "Çıkış Likiditesi (Exit Liquidity)" yapar!* Ayrıca makası (spread'i) açık ve tahtası sığ coinlere atlamak girdiğin saniye kaymadan zarar yazdırır.
-- [ ] **24.1. Patlama Öncesi Birikim (Pre-Breakout Ignition) ve Likidite Kalitesi Filtresi (`network.rs`):**
+- [x] **24.1. Patlama Öncesi Birikim (Pre-Breakout Ignition) ve Likidite Kalitesi Filtresi (`network.rs`):**
   - Arka planda 20+ ana pariteyi tararken çoktan uçmuş (aşırı uzamış) coinleri elemek ve şu **3 Altın Kriteri** sağlayanları en üste çıkarmak:
     1. **Hacim İvmesi (RVOL Spike):** İşlem hacmi son ortalamanın $\ge 2.5\times$ katına çıkmış,
     2. **Fiyat Sıkışması (Pre-Explosion Compression):** Fiyat henüz aşırı uzaklaşmamış (taze kırılım başlangıcı),
     3. **Sıkı Makas Kalitesi (Tight Spread Gate):** Anlık `Bid-Ask Spread <= 4.0 bps` (kayma olmadan girip çıkılabilir derin tahta).
-- [ ] **24.2. `[m]` Akıllı Alfa Tarayıcı Modalı ve FOMO Uyarı Etiketi (`ui.rs`):**
+- [x] **24.2. `[m]` Akıllı Alfa Tarayıcı Modalı ve FOMO Uyarı Etiketi (`ui.rs`):**
   - **`[m]`** penceresinde her coinin yanında **`🔥 ERKEN BİRİKİM (Girilebilir)`** veya **`⚠️ AŞIRI UZAMIŞ (FOMO Riski - Uzak Dur)`** durumunu gösterme ve `Enter` ile seçili pariteye anında geçme.
 
 > **💡 Bu İyileştirme Ne Sağlar?**
