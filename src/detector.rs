@@ -1,5 +1,7 @@
 use std::collections::{BTreeMap, VecDeque};
 
+use serde::{Deserialize, Serialize};
+
 use chrono::Local;
 
 use crate::orderbook::{BookSide, LevelChange, OrderedPrice, OrderBook};
@@ -252,9 +254,68 @@ pub fn format_usd_compact(usd: f64) -> String {
     }
 }
 
+
+/// Algoritmik balina ve bot işlem imzası türü (Faz 16).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WhaleSignatureKind {
+    /// 🤖 HFT Market Maker Botu (Düşük varyans, fiyata yapışık çift taraflı yüksek iptal hızı).
+    HftMarketMaker,
+    /// 🐋 Kurumsal TWAP/VWAP Algoritması (Düşük boyut varyanslı, periyodik kademe tazeleyen Iceberg birikimi).
+    InstitutionalTwap,
+    /// 🎣 Katmanlı Avcı (Layering Spoof) (Birden fazla kademeye eş zamanlı sahte yığınak yapıp karşı tarafı süpüren avcı).
+    LayeringSpoof,
+    /// ⚡ Fırsatçı Spekülatif Bot (Büyük hacimli ani spekülatif likidite manipülasyonu).
+    OpportunisticWhale,
+}
+
+impl WhaleSignatureKind {
+    /// Algoritma imzasının terminal etiketini döndürür.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            WhaleSignatureKind::HftMarketMaker => "🤖 HFT Market Maker",
+            WhaleSignatureKind::InstitutionalTwap => "🐋 Kurumsal TWAP/VWAP",
+            WhaleSignatureKind::LayeringSpoof => "🎣 Katmanlı Avcı (Layering)",
+            WhaleSignatureKind::OpportunisticWhale => "⚡ Fırsatçı Spekülatif Bot",
+        }
+    }
+}
+
+/// Ağ gecikmesi dalgalanmalarından (TCP Jitter) arındırılmış çok değişkenli balina algoritma parmak izi.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WhaleFingerprint {
+    pub signature: WhaleSignatureKind,
+    /// Algoritma sınıflandırma güven skoru (`%50` - `%99`).
+    pub confidence_pct: u8,
+    /// İptal / Gerçekleşme Oranı: V_iptal / (V_islem + 1.0)
+    pub cancel_to_fill_ratio: f64,
+    /// En iyi fiyata olan baz puan uzaklığı (Spread Offset in bps)
+    pub spread_offset_bps: f64,
+    /// Normalize edilmiş emir boyutu varyansı (σ² normalize)
+    pub size_variance_norm: f64,
+}
+
+impl WhaleFingerprint {
+    /// TUI başlık rozetini üretir: `[İmza: 🤖 HFT Market Maker | Güven: %92]`
+    pub fn badge(&self) -> String {
+        format!("[İmza: {} | Güven: %{}]", self.signature.as_str(), self.confidence_pct)
+    }
+
+    /// Dar terminaller için optimize edilmiş kompakt rozet: `[🤖 HFT Bot %92]`
+    pub fn compact_badge(&self) -> String {
+        let short_name = match self.signature {
+            WhaleSignatureKind::HftMarketMaker => "🤖 HFT Bot",
+            WhaleSignatureKind::InstitutionalTwap => "🐋 TWAP",
+            WhaleSignatureKind::LayeringSpoof => "🎣 Layering",
+            WhaleSignatureKind::OpportunisticWhale => "⚡ Balina",
+        };
+        format!("[{} %{}]", short_name, self.confidence_pct)
+    }
+}
+
 /// IDS Radarı üzerinde gösterilecek tek bir anomali kaydı.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AnomalyRecord {
+    pub fingerprint: Option<WhaleFingerprint>,
     pub timestamp: String,
     pub kind: AnomalyKind,
 }
@@ -334,6 +395,166 @@ impl AnomalyDetector {
             last_obi_alert_ms: None,
             active_sweep: None,
             last_sweep_alert_ms: None,
+        }
+    }
+
+
+    /// İptal edilen balina duvarının ağ gecikmesi jitter'ından arındırılmış
+    /// çok değişkenli istatistiksel balina parmak izini hesaplar.
+    pub fn fingerprint_spoof(
+        &self,
+        side: Side,
+        price: f64,
+        pulled_qty: f64,
+        executed_qty: f64,
+        duration_ms: u64,
+        best_price: Option<f64>,
+    ) -> WhaleFingerprint {
+        // 1. İptal / Gerçekleşme Oranı: V_iptal / (V_işlem + 1.0)
+        let cancel_to_fill_ratio = (pulled_qty / (executed_qty + 1.0)).min(9999.0);
+
+        // 2. Fiyata Göre Konum (Spread Offset in bps): (|P - P_best| / P_best) * 10,000
+        let spread_offset_bps = if let Some(best) = best_price {
+            if best > 0.0 {
+                ((price - best).abs() / best * 10_000.0).max(0.0)
+            } else {
+                5.0
+            }
+        } else {
+            5.0
+        };
+
+        // 3. Eş zamanlı aynı taraftaki diğer izlenen balina duvarları (Katmanlama / Layering analizi)
+        let concurrent_same_side = self
+            .tracked_walls
+            .keys()
+            .filter(|(w_side, _)| *w_side == side)
+            .count();
+
+        // 4. Boyut varyansı (izlenen duvarların miktarlarından normalize varyans)
+        let mut quantities: Vec<f64> = self
+            .tracked_walls
+            .values()
+            .filter(|w| w.side == side)
+            .map(|w| w.peak_qty)
+            .collect();
+        quantities.push(pulled_qty);
+
+        let size_variance_norm = if quantities.len() >= 2 {
+            let mean = quantities.iter().sum::<f64>() / (quantities.len() as f64);
+            if mean > 0.0 {
+                let var = quantities
+                    .iter()
+                    .map(|q| (q - mean).powi(2))
+                    .sum::<f64>()
+                    / (quantities.len() as f64);
+                (var.sqrt() / mean).min(5.0)
+            } else {
+                0.05
+            }
+        } else {
+            0.05
+        };
+
+        // 5. De-Jittered Algoritmik Kümeleme Kararı
+        // Çekilen duvar remove edildiği için concurrent_same_side >= 1 ise
+        // aynı anda tahtada en az 1 başka duvar daha vardır (Toplam 2+ kademede Katmanlı Avcı)
+        if concurrent_same_side >= 1 {
+            // Katmanlı Avcı (Layering Spoof): Birden fazla kademede eş zamanlı duvar veya kademeli yığınak
+            let confidence = (88 + (concurrent_same_side.min(2) * 4)).min(98) as u8;
+            WhaleFingerprint {
+                signature: WhaleSignatureKind::LayeringSpoof,
+                confidence_pct: confidence,
+                cancel_to_fill_ratio,
+                spread_offset_bps,
+                size_variance_norm,
+            }
+        } else if spread_offset_bps <= 15.0 && duration_ms <= 3_500 && cancel_to_fill_ratio >= 5.0 {
+            // HFT Market Maker Botu: Fiyata yapışık (< 15 bps), hızlı iptal döngüsü, yüksek iptal/işlem oranı
+            let mut conf: u8 = 82;
+            if spread_offset_bps <= 8.0 {
+                conf = conf.saturating_add(6);
+            }
+            if duration_ms <= 1_500 {
+                conf = conf.saturating_add(5);
+            }
+            if cancel_to_fill_ratio >= 15.0 {
+                conf = conf.saturating_add(4);
+            }
+            WhaleFingerprint {
+                signature: WhaleSignatureKind::HftMarketMaker,
+                confidence_pct: conf.min(97),
+                cancel_to_fill_ratio,
+                spread_offset_bps,
+                size_variance_norm,
+            }
+        } else {
+            // Fırsatçı Spekülatif Bot
+            let conf = if cancel_to_fill_ratio >= 10.0 { 85 } else { 78 };
+            WhaleFingerprint {
+                signature: WhaleSignatureKind::OpportunisticWhale,
+                confidence_pct: conf,
+                cancel_to_fill_ratio,
+                spread_offset_bps,
+                size_variance_norm,
+            }
+        }
+    }
+
+    /// Iceberg gizli emir gerçekleşmesi için kurumsal TWAP algoritma parmak izini hesaplar.
+    pub fn fingerprint_iceberg(
+        &self,
+        visible_qty: f64,
+        executed_qty: f64,
+    ) -> WhaleFingerprint {
+        let multiplier = if visible_qty > 0.0 {
+            executed_qty / visible_qty
+        } else {
+            3.0
+        };
+        let conf = (72.0 + (multiplier * 4.5).clamp(0.0, 24.0)) as u8;
+        WhaleFingerprint {
+            signature: WhaleSignatureKind::InstitutionalTwap,
+            confidence_pct: conf.clamp(75, 96),
+            cancel_to_fill_ratio: 0.0,
+            spread_offset_bps: 2.0,
+            size_variance_norm: 0.02,
+        }
+    }
+
+    /// Agresif piyasa baskını (Market Sweep) için algoritma parmak izini hesaplar.
+    pub fn fingerprint_sweep(
+        level_count: usize,
+        duration_ms: u64,
+        _total_usd: f64,
+    ) -> WhaleFingerprint {
+        if level_count >= 3 && duration_ms <= 400 {
+            WhaleFingerprint {
+                signature: WhaleSignatureKind::LayeringSpoof,
+                confidence_pct: 91,
+                cancel_to_fill_ratio: 0.0,
+                spread_offset_bps: 1.0,
+                size_variance_norm: 0.15,
+            }
+        } else {
+            WhaleFingerprint {
+                signature: WhaleSignatureKind::OpportunisticWhale,
+                confidence_pct: 84,
+                cancel_to_fill_ratio: 0.0,
+                spread_offset_bps: 1.0,
+                size_variance_norm: 0.25,
+            }
+        }
+    }
+
+    /// Ani OBI kayması için algoritma parmak izini hesaplar.
+    pub fn fingerprint_obi(&self, delta: f64) -> WhaleFingerprint {
+        WhaleFingerprint {
+            signature: WhaleSignatureKind::OpportunisticWhale,
+            confidence_pct: (70.0 + (delta.abs() * 20.0).clamp(0.0, 25.0)) as u8,
+            cancel_to_fill_ratio: 0.0,
+            spread_offset_bps: 0.0,
+            size_variance_norm: 0.1,
         }
     }
 
@@ -481,6 +702,14 @@ impl AnomalyDetector {
                         && duration_ms <= self.max_spoof_duration_ms
                         && fill_rate_pct <= self.max_spoof_fill_rate_pct
                     {
+                        let fingerprint = self.fingerprint_spoof(
+                            side,
+                            price,
+                            pulled_qty,
+                            wall.executed_qty,
+                            duration_ms,
+                            None,
+                        );
                         let record = AnomalyRecord {
                             timestamp: timestamp_label.to_string(),
                             kind: AnomalyKind::Spoof {
@@ -491,6 +720,7 @@ impl AnomalyDetector {
                                 duration_ms,
                                 fill_rate_pct,
                             },
+                            fingerprint: Some(fingerprint),
                         };
                         self.push_record(record.clone());
                         detected.push(record);
@@ -594,6 +824,7 @@ impl AnomalyDetector {
         if let Some((vis_qty, exec_qty)) = trigger_iceberg {
             // Tekrar eden alarmları önlemek için ilgili kademenin sayacını sıfırla
             self.iceberg_states.remove(&key);
+            let fingerprint = self.fingerprint_iceberg(vis_qty, exec_qty);
             let record = AnomalyRecord {
                 timestamp: timestamp_label.to_string(),
                 kind: AnomalyKind::Iceberg {
@@ -602,6 +833,7 @@ impl AnomalyDetector {
                     visible_qty: vis_qty,
                     executed_qty: exec_qty,
                 },
+                fingerprint: Some(fingerprint),
             };
             self.push_record(record.clone());
             return Some(record);
@@ -636,6 +868,9 @@ impl AnomalyDetector {
 
                 if level_count >= 3 && cluster.total_usd >= threshold_usd && cooldown_ok {
                     self.last_sweep_alert_ms = Some(now_ms);
+                    let dur_clamped = duration_ms.max(1);
+                    let sweep_total_usd = cluster.total_usd;
+                    let fingerprint = Self::fingerprint_sweep(level_count, dur_clamped, sweep_total_usd);
                     sweep_alert = Some(AnomalyRecord {
                         timestamp: timestamp_label.to_string(),
                         kind: AnomalyKind::MarketSweep {
@@ -644,9 +879,10 @@ impl AnomalyDetector {
                             price_end: cluster.price_end,
                             total_qty: cluster.total_qty,
                             total_usd: cluster.total_usd,
-                            duration_ms: duration_ms.max(1),
+                            duration_ms: dur_clamped,
                             level_count,
                         },
+                        fingerprint: Some(fingerprint),
                     });
                 }
             } else {
@@ -724,12 +960,14 @@ impl AnomalyDetector {
         if delta >= self.obi_shift_delta && cooldown_ok {
             self.last_obi_anchor = Some((current_obi, now_ms));
             self.last_obi_alert_ms = Some(now_ms);
+            let fingerprint = self.fingerprint_obi(delta);
             let record = AnomalyRecord {
                 timestamp: timestamp_label.to_string(),
                 kind: AnomalyKind::ObiShift {
                     previous_obi: anchor_obi,
                     current_obi,
                 },
+                fingerprint: Some(fingerprint),
             };
             self.push_record(record.clone());
             return Some(record);
@@ -911,5 +1149,103 @@ mod tests {
         assert_eq!(sweep.kind.headline(), "💥 AGRESİF ALIM BASKINI (SWEEP)");
         assert!(sweep.kind.detail_primary().contains("3 kademe"));
         assert!(sweep.kind.detail_secondary().contains("tahtayı"));
+    }
+
+    #[test]
+    fn test_statistical_whale_fingerprinting_hft_market_maker() {
+        let mut detector = AnomalyDetector::new(50);
+        let threshold_usd = 1_000_000.0;
+
+        // Fiyata yapışık, hızlı iptal ve sıfır işlem gören spoof duvarı
+        detector.on_depth_changes(
+            &[LevelChange {
+                side: BookSide::Ask,
+                price: 68_405.0,
+                previous_qty: 0.0,
+                new_qty: 20.0, // ~$1.36M
+            }],
+            threshold_usd,
+            1_000,
+            "01:00:00.000",
+        );
+
+        let alerts = detector.on_depth_changes(
+            &[LevelChange {
+                side: BookSide::Ask,
+                price: 68_405.0,
+                previous_qty: 20.0,
+                new_qty: 0.0,
+            }],
+            threshold_usd,
+            1_400, // 400ms içinde çekildi
+            "01:00:00.400",
+        );
+
+        assert_eq!(alerts.len(), 1);
+        let fp = alerts[0].fingerprint.as_ref().expect("Parmak izi hesaplanmalı");
+        assert_eq!(fp.signature, WhaleSignatureKind::HftMarketMaker);
+        assert!(fp.confidence_pct >= 85, "HFT güven skoru >= %85 olmalı");
+        assert!(fp.badge().contains("🤖 HFT Market Maker"));
+    }
+
+    #[test]
+    fn test_statistical_whale_fingerprinting_layering_spoof() {
+        let mut detector = AnomalyDetector::new(50);
+        let threshold_usd = 500_000.0;
+
+        // Aynı tarafta (ASK) 2 farklı kademeye eş zamanlı sahte duvar konuyor (Layering)
+        detector.on_depth_changes(
+            &[
+                LevelChange {
+                    side: BookSide::Ask,
+                    price: 68_450.0,
+                    previous_qty: 0.0,
+                    new_qty: 15.0,
+                },
+                LevelChange {
+                    side: BookSide::Ask,
+                    price: 68_460.0,
+                    previous_qty: 0.0,
+                    new_qty: 15.0,
+                },
+            ],
+            threshold_usd,
+            1_000,
+            "01:00:00.000",
+        );
+
+        // Kademelerden biri çekiliyor (Layering Spoof)
+        let alerts = detector.on_depth_changes(
+            &[LevelChange {
+                side: BookSide::Ask,
+                price: 68_450.0,
+                previous_qty: 15.0,
+                new_qty: 0.0,
+            }],
+            threshold_usd,
+            1_800,
+            "01:00:00.800",
+        );
+
+        assert_eq!(alerts.len(), 1);
+        let fp = alerts[0].fingerprint.as_ref().expect("Parmak izi hesaplanmalı");
+        assert_eq!(fp.signature, WhaleSignatureKind::LayeringSpoof);
+        assert!(fp.confidence_pct >= 88, "Katmanlı avcı güven skoru >= %88 olmalı");
+        assert!(fp.badge().contains("🎣 Katmanlı Avcı"));
+    }
+
+    #[test]
+    fn test_statistical_whale_fingerprinting_institutional_twap_iceberg() {
+        let mut detector = AnomalyDetector::new(50);
+        let threshold_usd = 200_000.0;
+
+        let record = detector
+            .on_trade(68_400.0, 30.0, true, 2.0, threshold_usd, 1_500, "01:00:01.500")
+            .expect("Iceberg alarmı üretilmeli");
+
+        let fp = record.fingerprint.as_ref().expect("Parmak izi olmalı");
+        assert_eq!(fp.signature, WhaleSignatureKind::InstitutionalTwap);
+        assert!(fp.confidence_pct >= 80);
+        assert!(fp.badge().contains("🐋 Kurumsal TWAP/VWAP"));
     }
 }

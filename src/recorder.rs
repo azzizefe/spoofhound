@@ -7,7 +7,7 @@ use std::{
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::detector::{format_usd_compact, AnomalyKind, AnomalyRecord, Side};
+use crate::detector::{format_usd_compact, AnomalyKind, AnomalyRecord, Side, WhaleFingerprint, WhaleSignatureKind};
 
 /// Varsayılan CSV anomali kayıt dosyası yolu.
 pub const DEFAULT_CSV_LOG_PATH: &str = "logs/anomalies.csv";
@@ -16,7 +16,7 @@ pub const DEFAULT_CSV_LOG_PATH: &str = "logs/anomalies.csv";
 pub const DEFAULT_JSONL_LOG_PATH: &str = "logs/anomalies.jsonl";
 
 /// CSV dosyası başlık satırı.
-const CSV_HEADER: &str = "timestamp,exchange,symbol,anomaly_type,side,price,primary_qty,secondary_qty,notional_usd,duration_ms,fill_rate_pct,headline\n";
+const CSV_HEADER: &str = "timestamp,exchange,symbol,anomaly_type,side,price,primary_qty,secondary_qty,notional_usd,duration_ms,fill_rate_pct,headline,signature,confidence_pct\n";
 
 /// Canlı oturum boyunca yakalanan anomalilerin kümülatif istatistik özeti.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -100,11 +100,15 @@ pub struct PersistedAnomalyEntry {
     pub notional_usd: f64,
     pub duration_ms: u64,
     pub fill_rate_pct: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fingerprint: Option<WhaleFingerprint>,
 }
 
 impl PersistedAnomalyEntry {
     /// Çalışma zamanındaki `AnomalyRecord` nesnesini diske kaydedilebilir yapıya dönüştürür.
     pub fn from_record(exchange: &str, symbol: &str, record: &AnomalyRecord) -> Self {
+        let fingerprint = record.fingerprint.clone();
+
         match &record.kind {
             AnomalyKind::Spoof {
                 side,
@@ -125,6 +129,7 @@ impl PersistedAnomalyEntry {
                 notional_usd: *notional_usd,
                 duration_ms: *duration_ms,
                 fill_rate_pct: *fill_rate_pct,
+                fingerprint,
             },
             AnomalyKind::Iceberg {
                 side,
@@ -143,6 +148,7 @@ impl PersistedAnomalyEntry {
                 notional_usd: price * executed_qty,
                 duration_ms: 0,
                 fill_rate_pct: 100.0,
+                fingerprint,
             },
             AnomalyKind::ObiShift {
                 previous_obi,
@@ -163,6 +169,7 @@ impl PersistedAnomalyEntry {
                 notional_usd: 0.0,
                 duration_ms: 0,
                 fill_rate_pct: 0.0,
+                fingerprint,
             },
             AnomalyKind::MarketSweep {
                 side,
@@ -184,6 +191,7 @@ impl PersistedAnomalyEntry {
                 notional_usd: *total_usd,
                 duration_ms: *duration_ms,
                 fill_rate_pct: *level_count as f64,
+                fingerprint,
             },
         }
     }
@@ -229,6 +237,7 @@ impl PersistedAnomalyEntry {
         AnomalyRecord {
             timestamp: self.timestamp.clone(),
             kind,
+            fingerprint: self.fingerprint.clone(),
         }
     }
 
@@ -238,8 +247,10 @@ impl PersistedAnomalyEntry {
             .replace(',', ";")
             .replace(['\r', '\n'], " ")
             .replace('"', "\"\"");
+        let sig_str = self.fingerprint.as_ref().map(|f| f.signature.as_str()).unwrap_or("-");
+        let conf_str = self.fingerprint.as_ref().map(|f| f.confidence_pct.to_string()).unwrap_or_else(|| "-".to_string());
         format!(
-            "{},{},{},{},{},{:.4},{:.4},{:.4},{:.2},{},{:.2},\"{}\"\n",
+            "{},{},{},{},{},{:.4},{:.4},{:.4},{:.2},{},{:.2},\"{}\",{},{}\n",
             self.timestamp,
             self.exchange,
             self.symbol,
@@ -251,7 +262,9 @@ impl PersistedAnomalyEntry {
             self.notional_usd,
             self.duration_ms,
             self.fill_rate_pct,
-            safe_headline
+            safe_headline,
+            sig_str,
+            conf_str,
         )
     }
 }
@@ -420,6 +433,13 @@ mod tests {
                 duration_ms: 320,
                 fill_rate_pct: 0.0,
             },
+            fingerprint: Some(WhaleFingerprint {
+                signature: WhaleSignatureKind::HftMarketMaker,
+                confidence_pct: 92,
+                cancel_to_fill_ratio: 80.0,
+                spread_offset_bps: 4.2,
+                size_variance_norm: 0.05,
+            }),
         };
         let iceberg_record = AnomalyRecord {
             timestamp: "01:01:45.110".to_string(),
@@ -429,6 +449,7 @@ mod tests {
                 visible_qty: 2.1,
                 executed_qty: 38.4,
             },
+            fingerprint: None,
         };
 
         recorder
@@ -467,6 +488,7 @@ mod tests {
                 previous_obi: 0.52,
                 current_obi: -0.68,
             },
+            fingerprint: None,
         };
         let entry = PersistedAnomalyEntry::from_record("OKX", "SOLUSDT", &obi_record);
         assert_eq!(entry.anomaly_type, "OBI_SHIFT");
