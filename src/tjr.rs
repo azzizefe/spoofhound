@@ -249,15 +249,19 @@ impl TjrEngine {
             return None;
         }
 
+        let mut is_new_extreme = false;
+
         // 1. Seans Zirvesi (Session High) Takibi
         match self.session_high {
             Some((high, _)) if price > high => {
                 self.session_high = Some((price, now_ms));
                 self.add_or_update_pool(price, 10.0, notional_usd, LiquidityLevelKind::SessionHigh);
+                is_new_extreme = true;
             }
             None => {
                 self.session_high = Some((price, now_ms));
                 self.add_or_update_pool(price, 10.0, notional_usd, LiquidityLevelKind::SessionHigh);
+                is_new_extreme = true;
             }
             _ => {}
         }
@@ -267,24 +271,29 @@ impl TjrEngine {
             Some((low, _)) if price < low => {
                 self.session_low = Some((price, now_ms));
                 self.add_or_update_pool(price, 10.0, notional_usd, LiquidityLevelKind::SessionLow);
+                is_new_extreme = true;
             }
             None => {
                 self.session_low = Some((price, now_ms));
                 self.add_or_update_pool(price, 10.0, notional_usd, LiquidityLevelKind::SessionLow);
+                is_new_extreme = true;
             }
             _ => {}
         }
 
-        // 3. Eşit Tepe (EQH) ve Eşit Dip (EQL) Tespiti: Fiyat mevcut bir tepe veya dibe yakın döndüğünde
-        for pool in &mut self.active_pools {
-            if !pool.is_swept && pool.contains_price(price) {
-                pool.touch_count += 1;
-                pool.total_notional_usd += notional_usd;
-                if pool.touch_count >= 2 {
-                    if pool.kind == LiquidityLevelKind::SessionHigh {
-                        pool.kind = LiquidityLevelKind::EqualHighs;
-                    } else if pool.kind == LiquidityLevelKind::SessionLow {
-                        pool.kind = LiquidityLevelKind::EqualLows;
+        // 3. Eşit Tepe (EQH) ve Eşit Dip (EQL) Tespiti:
+        // Eğer bu tick yeni bir zirve/dip oluşturmadıysa ve fiyat mevcut bir tepe/dibe retest yapıyorsa touch_count artırılır
+        if !is_new_extreme {
+            for pool in &mut self.active_pools {
+                if !pool.is_swept && pool.contains_price(price) {
+                    pool.touch_count += 1;
+                    pool.total_notional_usd += notional_usd;
+                    if pool.touch_count >= 2 {
+                        if pool.kind == LiquidityLevelKind::SessionHigh {
+                            pool.kind = LiquidityLevelKind::EqualHighs;
+                        } else if pool.kind == LiquidityLevelKind::SessionLow {
+                            pool.kind = LiquidityLevelKind::EqualLows;
+                        }
                     }
                 }
             }
@@ -412,8 +421,8 @@ mod tests {
         engine.on_trade_tick(68_500.0, 50_000.0, 2_000);
         assert_eq!(engine.session_high.unwrap().0, 68_500.0);
 
-        // Zirveye yakın 2. dokunuş -> EQH (Equal Highs) oluşmalı
-        engine.on_trade_tick(68_505.0, 80_000.0, 3_000);
+        // Zirveye yakın 2. dokunuş (yeni zirve yapmadan) -> EQH (Equal Highs) oluşmalı
+        engine.on_trade_tick(68_495.0, 80_000.0, 3_000);
         let eqh_pool = engine
             .active_pools
             .iter()
