@@ -14,7 +14,7 @@ use ratatui::{
 
 use crate::{
     config::{AppConfig, Exchange},
-    detector::{AnomalyDetector, AnomalyKind, SpotRegimeKind},
+    detector::{AnomalyDetector, AnomalyKind, ShadowSignalCategory, SpotRegimeKind},
     network::{LatencyTracker, MarketEvent},
     orderbook::{BookSide, LeadLagRadar, MarketBias, OrderBook},
     recorder::AnomalyRecorder,
@@ -207,6 +207,8 @@ pub struct AppState {
     pub show_telemetry_modal: bool,
     /// `[x]` çapraz borsa Lead-Lag & Arbitraj penceresi açık mı?
     pub show_lead_lag_modal: bool,
+    /// `[t]` komisyon ve kayma cezalı Gölge PnL & Kuant Alfa penceresi açık mı?
+    pub show_shadow_alpha_modal: bool,
     /// `[Space]` canlı akış donduruldu mu?
     pub is_frozen: bool,
     /// `[?]` / `[h]` Türkçe kuant yardım penceresi açık mı?
@@ -237,9 +239,20 @@ impl AppState {
             search_selected_idx: 0,
             show_telemetry_modal: false,
             show_lead_lag_modal: false,
+            show_shadow_alpha_modal: false,
             is_frozen: false,
             show_help_modal: false,
         }
+    }
+
+    /// Emir defterindeki anlık makası baz puan (`bps`) cinsinden döndürür.
+    pub fn current_spread_bps(&self) -> f64 {
+        if let (Some(spread), Some(mid)) = (self.orderbook.spread(), self.orderbook.mid_price()) {
+            if mid > 0.0 {
+                return ((spread.max(0.0) / mid) * 10_000.0).clamp(0.5, 50.0);
+            }
+        }
+        1.5
     }
 
     /// Aktif işlem çiftinin baz varlık adını döndürür (örn. `BTCUSDT` -> `BTC`).
@@ -372,6 +385,9 @@ impl AppState {
                 {
                     self.lead_lag
                         .on_quote(self.config.exchange, bid, ask, now_ms, now_ms);
+                    self.detector
+                        .shadow_alpha
+                        .on_price_tick((bid + ask) * 0.5, now_ms);
                 }
                 let eff_usd = self.effective_whale_threshold_usd();
                 self.detector.seed_from_orderbook(
@@ -397,11 +413,16 @@ impl AppState {
                     .apply_delta(first_update_id, final_update_id, &bids, &asks)
                 {
                     Ok(changes) => {
+                        let mid_opt = self.orderbook.mid_price();
+                        let spread_bps = self.current_spread_bps();
                         if let (Some((bid, _)), Some((ask, _))) =
                             (self.orderbook.best_bid(), self.orderbook.best_ask())
                         {
                             self.lead_lag
                                 .on_quote(self.config.exchange, bid, ask, now_ms, now_ms);
+                            self.detector
+                                .shadow_alpha
+                                .on_price_tick((bid + ask) * 0.5, now_ms);
                         }
                         if !changes.is_empty() {
                             let spoof_alerts = self.detector.on_depth_changes(
@@ -413,6 +434,12 @@ impl AppState {
                             for alert in &spoof_alerts {
                                 let _ = self.recorder.record(ex_str, &sym_str, alert);
                                 self.alarm.on_anomaly(&alert.kind, now_ms);
+                                self.detector.shadow_alpha.on_anomaly_signal(
+                                    &alert.kind,
+                                    mid_opt,
+                                    spread_bps,
+                                    now_ms,
+                                );
                             }
 
                             let current_obi =
@@ -423,6 +450,12 @@ impl AppState {
                             {
                                 let _ = self.recorder.record(ex_str, &sym_str, &obi_alert);
                                 self.alarm.on_anomaly(&obi_alert.kind, now_ms);
+                                self.detector.shadow_alpha.on_anomaly_signal(
+                                    &obi_alert.kind,
+                                    mid_opt,
+                                    spread_bps,
+                                    now_ms,
+                                );
                             }
                             self.detector.evaluate_spot_regime(&self.orderbook, now_ms);
                         }
@@ -449,9 +482,11 @@ impl AppState {
                     now_ms
                 };
 
-                // Kümülatif Hacim Deltasını (CVD) gerçek işlemle güncelle
+                // Kümülatif Hacim Deltasını (CVD) ve Gölge PnL fiyatını gerçek işlemle güncelle
                 let trade_notional_usd = price * quantity;
                 self.orderbook.cvd.on_trade(trade_notional_usd, is_buyer_maker, effective_ms);
+                self.detector.shadow_alpha.on_price_tick(price, effective_ms);
+                let spread_bps = self.current_spread_bps();
 
                 let resting_side = if is_buyer_maker {
                     BookSide::Bid
@@ -470,6 +505,12 @@ impl AppState {
                 ) {
                     let _ = self.recorder.record(ex_str, &sym_str, &trade_alert);
                     self.alarm.on_anomaly(&trade_alert.kind, effective_ms);
+                    self.detector.shadow_alpha.on_anomaly_signal(
+                        &trade_alert.kind,
+                        Some(price),
+                        spread_bps,
+                        effective_ms,
+                    );
                 }
                 self.detector
                     .evaluate_spot_regime(&self.orderbook, effective_ms);
@@ -543,6 +584,22 @@ impl AppState {
                     | KeyCode::Char('Q')
             ) {
                 self.show_lead_lag_modal = false;
+            }
+            return None;
+        }
+
+        // Gölge PnL & Kuant Alfa penceresi (`[t]`) açıksa girdi izolasyonu sağla
+        if self.show_shadow_alpha_modal {
+            if matches!(
+                key.code,
+                KeyCode::Char('t')
+                    | KeyCode::Char('T')
+                    | KeyCode::Esc
+                    | KeyCode::Enter
+                    | KeyCode::Char('q')
+                    | KeyCode::Char('Q')
+            ) {
+                self.show_shadow_alpha_modal = false;
             }
             return None;
         }
@@ -650,6 +707,10 @@ impl AppState {
                 self.show_lead_lag_modal = !self.show_lead_lag_modal;
                 None
             }
+            KeyCode::Char('t') | KeyCode::Char('T') => {
+                self.show_shadow_alpha_modal = !self.show_shadow_alpha_modal;
+                None
+            }
             KeyCode::Char('b') | KeyCode::Char('B') => {
                 let enabled = self.config.toggle_alarm();
                 self.alarm.enabled = enabled;
@@ -680,9 +741,11 @@ impl AppState {
             }
             KeyCode::Char('c') | KeyCode::Char('C') => {
                 self.detector.clear_logs();
+                self.detector.shadow_alpha.reset();
                 self.recorder.stats.reset();
                 self.orderbook.cvd.reset();
-                self.status_message = "IDS anomali kayıtları, sayaçlar ve CVD temizlendi.".to_string();
+                self.status_message =
+                    "IDS anomali kayıtları, Gölge PnL, sayaçlar ve CVD temizlendi.".to_string();
                 None
             }
             _ => None,
@@ -946,6 +1009,8 @@ pub fn render_ui(frame: &mut Frame, app: &AppState) {
         Span::raw(" Telemetri ─ "),
         Span::styled("[x]", Style::default().fg(Color::LightMagenta).add_modifier(Modifier::BOLD)),
         Span::raw(" Lead-Lag ─ "),
+        Span::styled("[t]", Style::default().fg(Color::LightCyan).add_modifier(Modifier::BOLD)),
+        Span::raw(" Alfa PnL ─ "),
         Span::styled("[b]", Style::default().fg(Color::LightYellow).add_modifier(Modifier::BOLD)),
         Span::raw(if app.alarm.enabled {
             " Alarm (AÇIK) ─ "
@@ -994,6 +1059,8 @@ pub fn render_ui(frame: &mut Frame, app: &AppState) {
         render_symbol_search_modal(frame, area, app);
     } else if app.show_help_modal {
         render_help_modal(frame, area, app);
+    } else if app.show_shadow_alpha_modal {
+        render_shadow_alpha_modal(frame, area, app);
     } else if app.show_lead_lag_modal {
         render_lead_lag_modal(frame, area, app);
     } else if app.show_telemetry_modal {
@@ -1443,6 +1510,10 @@ fn render_help_modal(frame: &mut Frame, area: Rect, app: &AppState) {
         Span::styled("Akıllı Soğuma (15s Cooldown) Korumalı Sesli Zil & Görsel Flaş Alarmı", Style::default().fg(Color::White)),
     ]));
     lines.push(Line::from(vec![
+        Span::styled("   • [t]      : ", Style::default().fg(Color::LightCyan).add_modifier(Modifier::BOLD)),
+        Span::styled("Komisyon (Taker Fee) & Kayma (Slippage) Cezalı Gölge PnL ve Alfa Karnesi", Style::default().fg(Color::White)),
+    ]));
+    lines.push(Line::from(vec![
         Span::styled("   • [w] / [r]: ", Style::default().fg(Color::LightRed).add_modifier(Modifier::BOLD)),
         Span::styled("Diske canlı anomali kaydı (CSV/JSONL) / Geçmişi Replay ile oynat", Style::default().fg(Color::White)),
     ]));
@@ -1781,6 +1852,174 @@ fn render_lead_lag_modal(frame: &mut Frame, area: Rect, app: &AppState) {
         lines.push(Line::from(Span::styled(
             " ⏳ Çapraz borsa makas analizi için en az 2 borsadan canlı BBO verisi bekleniyor...",
             Style::default().fg(Color::Yellow),
+        )));
+    }
+
+    let paragraph = Paragraph::new(lines).alignment(Alignment::Left);
+    frame.render_widget(paragraph, inner);
+}
+
+/// `[t]` tuşuna basıldığında açılan Gerçekçi Komisyon ve Kayma Cezalı Gölge PnL & Kuant Alfa Karnesi (Modal Popup).
+fn render_shadow_alpha_modal(frame: &mut Frame, area: Rect, app: &AppState) {
+    let popup_width = area.width.min(92).max(56);
+    let popup_height = area.height.min(25).max(18);
+    let popup_area = Rect {
+        x: area.x + area.width.saturating_sub(popup_width) / 2,
+        y: area.y + area.height.saturating_sub(popup_height) / 2,
+        width: popup_width,
+        height: popup_height,
+    };
+
+    frame.render_widget(Clear, popup_area);
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(
+            Style::default()
+                .fg(Color::LightCyan)
+                .add_modifier(Modifier::BOLD),
+        )
+        .title_top(Line::from(Span::styled(
+            format!(
+                " 🎯 KOMİSYON & KAYMA CEZALI GÖLGE PnL VE CANLI ALFA KARNESİ ({}) ",
+                app.config.symbol
+            ),
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        )))
+        .title_bottom(Line::from(Span::styled(
+            " [t] / [Esc] / [Enter] Kapat ── Sürtünme Cezası: ≥5.0 bps Taker Fee + 1-2 Kademe Kayma ",
+            Style::default().fg(Color::Gray),
+        )));
+
+    let inner = block.inner(popup_area);
+    frame.render_widget(block, popup_area);
+
+    let alpha = &app.detector.shadow_alpha;
+    let primary = alpha.primary_horizon();
+    let gross_wr = primary.gross_win_rate_pct();
+    let net_wr = primary.net_win_rate_pct();
+    let avg_net_bps = primary.avg_net_alpha_bps();
+    let cum_net_usd = primary.cumulative_net_usd;
+
+    let net_color = if cum_net_usd > 0.0 {
+        Color::LightGreen
+    } else if cum_net_usd < 0.0 {
+        Color::LightRed
+    } else {
+        Color::Yellow
+    };
+
+    let mut lines: Vec<Line> = Vec::new();
+    lines.push(Line::from(Span::styled(
+        " ── ÖZET KUANT ALFA PERFORMANSI (KOMİSYON VE KAYMA SONRASI NET) ─────────────",
+        Style::default().fg(Color::DarkGray),
+    )));
+    lines.push(Line::from(vec![
+        Span::styled("   • Toplam Sinyal Sayısı: ", Style::default().fg(Color::Gray)),
+        Span::styled(
+            format!(
+                "{} (Çözümlenen: {} | Açık: {})",
+                alpha.total_signals,
+                primary.resolved_count,
+                alpha.pending_trades.len()
+            ),
+            Style::default()
+                .fg(Color::White)
+                .add_modifier(Modifier::BOLD),
+        ),
+    ]));
+    lines.push(Line::from(vec![
+        Span::styled("   • Brüt Win Rate:        ", Style::default().fg(Color::Gray)),
+        Span::styled(
+            format!("%{gross_wr:.1}"),
+            Style::default().fg(Color::Yellow),
+        ),
+        Span::styled(
+            "  ──►  Net Win Rate (Komisyon & Kayma Sonrası): ",
+            Style::default().fg(Color::Gray),
+        ),
+        Span::styled(
+            format!("%{net_wr:.1}"),
+            Style::default().fg(net_color).add_modifier(Modifier::BOLD),
+        ),
+    ]));
+    lines.push(Line::from(vec![
+        Span::styled("   • Net Kuant Alfa:       ", Style::default().fg(Color::Gray)),
+        Span::styled(
+            format!("{avg_net_bps:+.2} bps"),
+            Style::default().fg(net_color).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            "    │  Kümülatif Net Sanal PnL ($10k/işlem): ",
+            Style::default().fg(Color::Gray),
+        ),
+        Span::styled(
+            format!("{:+.2}$", cum_net_usd),
+            Style::default().fg(net_color).add_modifier(Modifier::BOLD),
+        ),
+    ]));
+
+    let best_model_str = match alpha.best_signal_model() {
+        Some((cat, st)) => format!(
+            "👑 {} (Net %{:.1} İsabet | {:+.2} bps)",
+            cat.label_tr(),
+            st.net_win_rate_pct(),
+            st.avg_net_bps()
+        ),
+        None => "Veri Bekleniyor (İlk 5s vade tamamlandığında hesaplanır)".to_string(),
+    };
+    lines.push(Line::from(vec![
+        Span::styled("   • En Kârlı Sinyal Modeli: ", Style::default().fg(Color::Gray)),
+        Span::styled(
+            best_model_str,
+            Style::default()
+                .fg(Color::LightCyan)
+                .add_modifier(Modifier::BOLD),
+        ),
+    ]));
+
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        " ── VADE BAZLI ALFA MATRİSİ (5s / 30s / 60s HORIZON BREAKDOWN) ──────────────",
+        Style::default().fg(Color::DarkGray),
+    )));
+    for (label, h) in [
+        ("5s Vade (HFT Scalping) ", &alpha.horizon_5s),
+        ("30s Vade (Mikro Trend) ", &alpha.horizon_30s),
+        ("60s Vade (Kurumsal Akış)", &alpha.horizon_60s),
+    ] {
+        lines.push(Line::from(Span::styled(
+            format!(
+                "   • {label} │ Çözümlenen: {:>3} │ Brüt WR: %{:>5.1} │ Net WR: %{:>5.1} │ Net Alfa: {:>+6.2} bps │ Net PnL: {:>+8.2}$",
+                h.resolved_count,
+                h.gross_win_rate_pct(),
+                h.net_win_rate_pct(),
+                h.avg_net_alpha_bps(),
+                h.cumulative_net_usd
+            ),
+            Style::default().fg(Color::White),
+        )));
+    }
+
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        " ── SİNYAL MODELİ BAZINDA NET İSABET KARNESİ ────────────────────────────────",
+        Style::default().fg(Color::DarkGray),
+    )));
+    for cat in ShadowSignalCategory::ALL {
+        let st = alpha.category_stats[cat.index()];
+        lines.push(Line::from(Span::styled(
+            format!(
+                "   • {:<24} │ Sinyal: {:>3} │ Çözümlenen: {:>3} │ Net İsabet: %{:>5.1} │ Ort. Net: {:>+6.2} bps",
+                cat.label_tr(),
+                st.total_signals,
+                st.resolved_signals,
+                st.net_win_rate_pct(),
+                st.avg_net_bps()
+            ),
+            Style::default().fg(Color::Gray),
         )));
     }
 
@@ -2488,5 +2727,87 @@ mod tests {
         assert!(app.alarm.enabled);
         assert!(app.config.alarm_enabled);
         assert!(app.status_message.contains("🔔 Ses/Flaş: AÇIK"));
+    }
+
+    #[test]
+    fn test_shadow_alpha_modal_toggle_isolation_and_render() {
+        let mut app = AppState::new(AppConfig::default());
+        assert!(!app.show_shadow_alpha_modal);
+
+        // 1. Başlangıç L2 Snapshot ve agresif alım baskını (Market Sweep) sinyali oluştur
+        app.handle_market_event(
+            MarketEvent::DepthSnapshot {
+                symbol: "BTCUSDT".to_string(),
+                last_update_id: 1,
+                bids: vec![(68_000.0, 5.0)],
+                asks: vec![(68_005.0, 5.0)],
+            },
+            1_000,
+            "12:00:01.000",
+        );
+
+        for (i, price) in [68_005.0, 68_010.0, 68_015.0].into_iter().enumerate() {
+            app.handle_market_event(
+                MarketEvent::Trade {
+                    symbol: "BTCUSDT".to_string(),
+                    price,
+                    quantity: 10.0,
+                    is_buyer_maker: false,
+                    timestamp_ms: 1_100 + (i as u64) * 100,
+                },
+                1_100 + (i as u64) * 100,
+                "12:00:01.200",
+            );
+        }
+        assert_eq!(app.detector.shadow_alpha.total_signals, 1);
+
+        // 2. 6 saniye sonra fiyat yükseldiğinde 5s vadesinin çözümlendiğini doğrula
+        app.handle_market_event(
+            MarketEvent::Trade {
+                symbol: "BTCUSDT".to_string(),
+                price: 68_150.0,
+                quantity: 0.5,
+                is_buyer_maker: false,
+                timestamp_ms: 8_000,
+            },
+            8_000,
+            "12:00:08.000",
+        );
+        assert_eq!(app.detector.shadow_alpha.horizon_5s.resolved_count, 1);
+        assert_eq!(app.detector.shadow_alpha.horizon_5s.net_wins, 1);
+
+        // 3. [t] tuşuyla Gölge PnL modalını aç ve klavye izolasyonunu doğrula
+        app.handle_key_event(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::NONE));
+        assert!(app.show_shadow_alpha_modal);
+
+        let prev_sym = app.config.symbol.clone();
+        assert!(app
+            .handle_key_event(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE))
+            .is_none());
+        assert_eq!(app.config.symbol, prev_sym);
+        assert!(app.show_shadow_alpha_modal);
+
+        // 4. Modal çizimini doğrula
+        let backend = TestBackend::new(160, 32);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| render_ui(frame, &app))
+            .expect("Gölge PnL modalı hatasız çizilmeli");
+
+        let buffer = terminal.backend().buffer();
+        let mut rendered_text = String::new();
+        for y in 0..buffer.area.height {
+            for x in 0..buffer.area.width {
+                rendered_text.push_str(buffer[(x, y)].symbol());
+            }
+            rendered_text.push('\n');
+        }
+        assert!(rendered_text.contains("GÖLGE PnL VE CANLI ALFA KARNESİ"));
+        assert!(rendered_text.contains("Net Win Rate (Komisyon & Kayma Sonrası)"));
+        assert!(rendered_text.contains("Whale Market Sweep"));
+
+        // 5. [t] ile modalı kapat
+        app.handle_key_event(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::NONE));
+        assert!(!app.show_shadow_alpha_modal);
     }
 }
