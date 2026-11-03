@@ -14,7 +14,7 @@ use ratatui::{
 
 use crate::{
     config::{AppConfig, Exchange},
-    detector::{AnomalyDetector, AnomalyKind},
+    detector::{AnomalyDetector, AnomalyKind, SpotRegimeKind},
     network::{LatencyTracker, MarketEvent},
     orderbook::{BookSide, LeadLagRadar, MarketBias, OrderBook},
     recorder::AnomalyRecorder,
@@ -218,6 +218,7 @@ impl AppState {
                     eff_usd,
                     now_ms,
                 );
+                self.detector.evaluate_spot_regime(&self.orderbook, now_ms);
                 self.status_message = format!("[{ex_str}] Canlı L2 akışı aktif ({symbol})");
             }
             MarketEvent::DepthDelta {
@@ -260,6 +261,7 @@ impl AppState {
                             {
                                 let _ = self.recorder.record(ex_str, &sym_str, &obi_alert);
                             }
+                            self.detector.evaluate_spot_regime(&self.orderbook, now_ms);
                         }
                     }
                     Err(err) => {
@@ -305,6 +307,8 @@ impl AppState {
                 ) {
                     let _ = self.recorder.record(ex_str, &sym_str, &trade_alert);
                 }
+                self.detector
+                    .evaluate_spot_regime(&self.orderbook, effective_ms);
             }
             MarketEvent::CrossExchangeQuote {
                 exchange,
@@ -800,8 +804,8 @@ fn render_orderbook_panel(frame: &mut Frame, area: Rect, app: &AppState) {
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
-    // Başlık + ayırıcı + MAKAS + Kaleler satırı için ayrılan alan
-    let available_rows = inner.height.saturating_sub(5) as usize;
+    // Başlık + Rejim satırı + ayırıcı + MAKAS + Kaleler satırı için ayrılan alan
+    let available_rows = inner.height.saturating_sub(6) as usize;
     let depth_per_side = (available_rows / 2).clamp(3, 12);
 
     let effective_threshold = app.effective_whale_threshold_usd();
@@ -819,15 +823,29 @@ fn render_orderbook_panel(frame: &mut Frame, area: Rect, app: &AppState) {
         .fold(0.0_f64, f64::max);
 
     let base_asset = app.base_asset();
-    let mut lines: Vec<Line> = Vec::with_capacity(depth_per_side * 2 + 6);
+    let mut lines: Vec<Line> = Vec::with_capacity(depth_per_side * 2 + 7);
 
-    // Panel Başlığı
+    // Panel Başlığı ve Canlı Spot Mikro Yapı Rejim Rozeti (Faz 18)
     lines.push(Line::from(Span::styled(
         " 📊 CANLI L2 EMİR DEFTERİ (En İyi Alış/Satış)",
         Style::default()
             .fg(Color::White)
             .add_modifier(Modifier::BOLD),
     )));
+
+    let regime_color = match app.detector.current_regime.kind {
+        SpotRegimeKind::VacuumCascade { .. } => Color::LightMagenta,
+        SpotRegimeKind::InstitutionalAbsorption { .. } => Color::LightCyan,
+        SpotRegimeKind::FlashThinning { .. } => Color::LightRed,
+        SpotRegimeKind::TwoSidedConsolidation => Color::Yellow,
+    };
+    lines.push(Line::from(Span::styled(
+        format!(" {}", app.detector.current_regime.badge()),
+        Style::default()
+            .fg(regime_color)
+            .add_modifier(Modifier::BOLD),
+    )));
+
     lines.push(Line::from(Span::styled(
         " ──────────────────────────────────────────",
         Style::default().fg(Color::DarkGray),
@@ -2138,5 +2156,64 @@ mod tests {
         // 4. [x] ile modalı kapat
         app.handle_key_event(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
         assert!(!app.show_lead_lag_modal);
+    }
+
+    #[test]
+    fn test_spot_regime_badge_rendered_in_left_orderbook_panel() {
+        let mut app = AppState::new(AppConfig::default());
+
+        // 1. Başlangıç L2 Snapshot
+        app.handle_market_event(
+            MarketEvent::DepthSnapshot {
+                symbol: "BTCUSDT".to_string(),
+                last_update_id: 100,
+                bids: vec![(68_000.0, 5.0), (67_990.0, 5.0)],
+                asks: vec![(68_010.0, 2.0), (68_020.0, 5.0)],
+            },
+            1_000,
+            "12:00:01.000",
+        );
+        assert_eq!(
+            app.detector.current_regime.kind,
+            SpotRegimeKind::TwoSidedConsolidation
+        );
+
+        // 2. Dirençte gizli kurumsal emilim (Ask Iceberg: görünür 2.0 BTC kademede 30.0 BTC alım emiliyor)
+        app.handle_market_event(
+            MarketEvent::Trade {
+                symbol: "BTCUSDT".to_string(),
+                price: 68_010.0,
+                quantity: 30.0,
+                is_buyer_maker: false,
+                timestamp_ms: 1_200,
+            },
+            1_200,
+            "12:00:01.200",
+        );
+        assert_eq!(
+            app.detector.current_regime.kind,
+            SpotRegimeKind::InstitutionalAbsorption {
+                side: crate::detector::Side::Ask
+            }
+        );
+
+        // 3. Sol panelde rejim rozetinin çizildiğini doğrula
+        let backend = TestBackend::new(140, 26);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| render_ui(frame, &app))
+            .expect("Rejim rozetli arayüz çizimi başarılı olmalı");
+
+        let buffer = terminal.backend().buffer();
+        let mut rendered_text = String::new();
+        for y in 0..buffer.area.height {
+            for x in 0..buffer.area.width {
+                rendered_text.push_str(buffer[(x, y)].symbol());
+            }
+            rendered_text.push('\n');
+        }
+
+        assert!(rendered_text.contains("REJİM:"));
+        assert!(rendered_text.contains("GİZLİ EMİLİM (Dirençte Satış)"));
     }
 }
