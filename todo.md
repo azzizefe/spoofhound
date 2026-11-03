@@ -247,6 +247,11 @@ Aşağıdaki 5 yeni faz (**Faz 11 – Faz 15**), mevcut çalışan sistemi **hi�
 | **PR #18** | `feat/phase18-microstructure-regimes` | `src/detector.rs`, `src/ui.rs`, `todo.md` (Short/Long Squeeze & Kurumsal Emilim Rejimi) | ✅ Merge Edildi |
 | **PR #19** | `feat/phase19-audio-visual-alarms` | `src/ui.rs`, `src/config.rs`, `todo.md` (`[b]` Taktik Sesli Zil & Görsel Flaş Alarmı) | ✅ Merge Edildi |
 | **PR #20** | `feat/phase20-shadow-pnl-alpha-engine` | `src/detector.rs`, `src/ui.rs`, `README.md`, `todo.md` (`[t]` Gölge PnL & Canlı Alfa Karnesi) | 🚀 Açıldı |
+| **PR #21** | `feat/phase21-confluence-sniper-engine` | `src/detector.rs`, `src/orderbook.rs`, `src/ui.rs`, `todo.md` (Çoklu Faktör `A+` Sniper Sinyal & R:R Planlayıcı) | ⏳ Bekliyor |
+| **PR #22** | `feat/phase22-kelly-2x-compounding-vault` | `src/config.rs`, `src/detector.rs`, `src/ui.rs`, `todo.md` (`[k]` 60 Günde 2x Bileşik Kasa, Kelly Boyutlandırma & Zarar Kesici) | ⏳ Bekliyor |
+| **PR #23** | `feat/phase23-session-sweep-vwap-reclaim` | `src/orderbook.rs`, `src/detector.rs`, `src/ui.rs`, `todo.md` (TJR Likidite Avı, Seans High/Low Sweep & VWAP Mıknatısı) | ⏳ Bekliyor |
+| **PR #24** | `feat/phase24-multi-symbol-whale-radar` | `src/network.rs`, `src/ui.rs`, `todo.md` (`[m]` Çoklu Parite Fırsat Tarayıcı & Sıcak Coin Radarı) | ⏳ Bekliyor |
+| **PR #25** | `feat/phase25-trade-ticket-equity-curve` | `src/recorder.rs`, `src/ui.rs`, `README.md`, `todo.md` (`[g]` Tek Tuş İşlem Bileti & 60 Günlük 2x Hedef Eğrisi) | ⏳ Bekliyor |
 
 > **🛡️ Altın Kural (Sıfır Çakışma):**
 > Yeni bir faza geçmeden önce her zaman `git checkout main && git pull origin main` çalıştırılır ve yeni branch güncel `main` üzerinden (`git checkout -b <yeni-branch>`) açılır.
@@ -357,3 +362,116 @@ Aşağıdaki 5 yeni faz (**Faz 16 – Faz 20**), SpoofHound'un mevcut çalışan
 | **Faz 18: Spot Likidite Vakumu** | Metrikler ayrı ayrı okunuyordu. | Spot piyasa dinamiklerine uygun rejim tespiti (`Likidite Vakumu`, `Gizli Emilim`). | Sahte kırılımları (boğa/ayı tuzakları) önceden haber verir. |
 | **Faz 19: Akıllı Alarm (`[b]`)** | Sadece ekrana bakınca görülüyordu. | Üstel soğuma (15s cooldown) korumalı sesli zil ve görsel flaş (Visual Flash). | Alarm kirliliği yaratmadan kritik balina manipülasyonlarını bildirir. |
 | **Faz 20: Net Alfa & Gölge PnL (`[t]`)** | Sinyallerin başarısı bilinmiyordu. | Komisyon (Taker fee) ve kayma (Slippage) cezalı net sanal PnL karnesi. | Kağıt üstü hayalleri silip gerçekte kâr bırakan alarmları kanıtlar. |
+
+---
+---
+
+# 💰 BÖLÜM 5: 60 Günde 2x Sermaye Büyüme Motoru, A+ Sniper Tetiği ve Kelly Risk Kalkanı (v0.5.0 — Faz 21..25)
+
+**Matematiksel Hedef ($100 $\rightarrow$ $200 / 2 Ayda 2x):**
+60 günde sermayeyi **2 katına (`+100%`)** çıkarmak için kumar oynamaya veya 50x kaldıraçla kasa sıfırlamaya gerek yoktur. Bileşik büyüme formülüyle:
+$$(1 + r)^{60} = 2.0 \implies r = 2^{1/60} - 1 \approx \mathbf{+1.16\% / \text{gün}}$$
+Günde ortalama sadece **`+1.16%`** net bileşik getiri (veya işlem yapılan 35 aktif günde ortalama **`+2.0%`**), `$100` kasayı 60. günün sonunda **`$200.15`** seviyesine taşır.
+
+Aşağıdaki **5 yeni faz (Faz 21 – Faz 25)**, mevcut sıfır gecikmeli HFT mimarisini **hiç bozmadan**, ham anomalileri doğrudan **Giriş (Entry) + Stop-Loss (SL) + Kâr Al (TP1/TP2) + Pozisyon Büyüklüğü ($)** içeren eksiksiz bir **2x Sermaye Büyütme Makinesine** dönüştürür:
+
+---
+
+## 🎯 Faz 21: Çoklu Faktör Konfluens & `A+` Sniper İşlem Planlayıcı (Multi-Factor Confluence & Anti-Stop-Hunt Planner)
+> **⚠️ Acımasız Kuant Eleştirisi (İlk Tasarımın Kusuru ve Batırma Riski):**
+> *Sabit `%0.15` kale arkası stop ve sabit `1:2.0 / 1:3.5 R:R` hedefi gerçek piyasada intihardır!* Balinalar sahte destek duvarını yem olarak koyar, fiyatı duvarın `%0.20` altına sarkıtıp herkesin stopunu patlatır (Stop Hunt), sonra yukarı sürer. Ayrıca önünde devasa gerçek satış kalesi varken hayali `3.5R` beklemek kazanan işlemi zarara çevirir.
+- [ ] **21.1. 5-Faktörlü Kurumsal Konfluens ve "Sahte Kale" Filtresi (`detector.rs` & `orderbook.rs`):**
+  - 5 bağımsız kuant sinyalini `0..100` puanlık **Konviksiyon Skoru** altında birleştirme:
+    1. **Manipülasyon Kanıtı (+30p):** Karşı tarafta `👻 Spoof` duvarının çekilmesi veya aynı yönde `🧊 Iceberg` emilimi.
+    2. **Agresif Akış Onayı (+25p):** `💥 Market Sweep` veya 60s `CVD` alıcı/satıcı oranının $\ge \%65$ ile yönü desteklemesi.
+    3. **Doğrulanmış Kale Zırhı (+20p):** Sadece tahtada en az `10+ saniye` hayatta kalmış ve kısmi işlem görmüş (**Spoof olmayan gerçek kurumsal kale**) duvarları Stop-Loss zırhı olarak kabul etme.
+    4. **Çapraz Borsa Öncülüğü (+15p):** Faz 17 `Lead-Lag` radarında öncü borsanın (`👑 Coinbase/Binance`) hareketi onaylaması.
+    5. **Mikro Yapı Rejimi Uyumu (+10p):** Faz 18 rejiminin `💥 Likidite Vakumu` veya `🛡️ Gizli Emilim` olması.
+  - Yalnızca **Skor $\ge 80/100$** olan kurulumları **`🔥 A+ SNIPER SETUP`** olarak işaretleme.
+- [ ] **21.2. Mikro-Volatilite ($\sigma$) Uyarlamalı Stop-Loss ve Likidite Boşluğu (Liquidity Void) TP Hesaplayıcı (`ui.rs`):**
+  - **Dinamik Stop-Hunt Korumalı SL:** Sabit yüzde yerine, doğrulanan kalenin arkasına son 60 saniyelik gerçekleşen mikro-volatilitenin ($\sigma_{\text{micro}}$) `2.5x` katı tampon bırakarak iğnelerden (wick) korunma.
+  - **Gerçekçi Likidite Boşluğu Hedefleri (TP1 & TP2):** Sabit R:R dayatmak yerine, karşı taraftaki **Gerçek Direnç/Destek Kalesinin Hemen Önünü (`Kale - 2 tick`)** hedef alma; eğer karşı kale çok yakınsa ve net R:R `< 1.8` kalıyorsa işlemi **`⛔ ÖNÜ KAPALI (Düşük R:R) — GİRME`** diyerek otomatik veto etme!
+
+> **💡 Bu İyileştirme Ne Sağlar?**
+> Balinaların stop patlatma iğnelerine yem olmayı ve karşıdaki dev duvara çarpan işlemlerde kârı geri vermeyi engeller; önü gerçekten boş (`Liquidity Void`) olan işlemleri seçtirir.
+
+---
+
+## 🛡️ Faz 22: 60 Günde 2x Bileşik Kasa, Komisyon Kalkanı ve Anti-Martingale Kelly (`[k]` Kısayolu)
+> **⚠️ Acımasız Kuant Eleştirisi (İlk Tasarımın Kusuru ve Batırma Riski):**
+> *Klasik $\text{Pozisyon} = \frac{\text{Risk}}{\text{Stop Mesafesi}}$ formülü dar stoplarda (örn. `%0.15` stop) `$100` kasaya `$1,000` (`10x`) pozisyon açtırır!* `$1,000` pozisyonda gidiş-dönüş Taker komisyonu + kayma (`~12 bps` = `$1.20`), tek başına `$1.50` stop bütçesinin `%80`'ini komisyona yedirir! Üstelik kayıp serisinde sabit `%2` riskle devam etmek psikolojiyi ve kasayı eritir.
+- [ ] **22.1. Kaldıraç Tavanlı Kesirli Kelly ve Komisyon Erozyonu Filtresi (`config.rs` & `detector.rs`):**
+  - Başlangıç sermayesi (`$100`, `$300`, `$1,000`) ve **60 Günlük `2x` (`+1.16%/gün`) Hedef Yörüngesi** motoru.
+  - **Sert Kaldıraç Tavanı (`Max 3x Efektif Kaldıraç`) ve Komisyon Vetosu:**
+    - Stop ne kadar dar olursa olsun pozisyon büyüklüğü kasanın maksimum **`3x`** katını (örn. `$100` kasada maks `$300` pozisyon) aşamaz.
+    - Eğer gidiş-dönüş komisyon ve kayma maliyeti, beklenen brüt kârın **`%20`'sinden fazlaysa** sistem Taker girişi reddeder ve **`📌 MAKER (POST-ONLY) LİMİT EMİR KULLAN`** uyarısıyla sıfır/düşük komisyonlu limit giriş fiyatını verir.
+  - **Anti-Martingale Dinamik Risk Kısıcı (Drawdown Throttling):**
+    - Kasa zirvedeyken (`High-Water Mark`) işlem başı risk `%1.6`; üst üste 2 stop yenildiğinde risk otomatik olarak **`%0.8`'e (Yarıya)** düşürülür ve ancak net kârlı işlemle normale döner.
+- [ ] **22.2. Günlük Zarar Kesici Şalter (Circuit Breaker) ve `[k]` Kasa Modalı (`ui.rs`):**
+  - Günlük net zarar **`-%3.0`** sınırına ulaştığında **`🔒 GÜNLÜK RİSK ŞALTERİ ATILDI (Sermaye Korumada)`** kilidi.
+  - Günlük **`+1.16%` - `+2.0%`** hedef geçildiğinde **`✅ GÜNLÜK 2X BİLEŞİK HEDEF TAMAMLANDI (Kârı Koru)`** bildirimi ve `[k]` modalı.
+
+> **💡 Bu İyileştirme Ne Sağlar?**
+> Küçük kasayı (`$100`) borsa komisyonlarına yem etmekten ve kayıp serilerinde (cold streak) erimekten %100 kurtarır; kazandığında tam boyutta, kaybederken yarım boyutta işlem açtırarak pozitif asimetri yaratır.
+
+---
+
+## 🧲 Faz 23: 3-Aşamalı Seans Likidite Avı (Sweep $\rightarrow$ Emilim $\rightarrow$ Mikro-BOS) ve Anchored VWAP (`orderbook.rs` & `detector.rs`)
+> **⚠️ Acımasız Kuant Eleştirisi (İlk Tasarımın Kusuru ve Batırma Riski):**
+> *Fiyat seans dibini (`Session Low`) deldiği anda "Likidite süpürüldü, hemen Long aç!" demek, gerçek bir çöküşte düşen bıçağı tutmaktır!* Ayrıca uygulama yeni açıldığında 2 dakikalık veriden hesaplanan VWAP tamamen sahtedir ve yanlış yerde işlem açtırır.
+- [ ] **23.1. 3-Aşamalı "Sweep $\rightarrow$ Emilim $\rightarrow$ Mikro-BOS" Doğrulayıcı (`orderbook.rs` & `detector.rs`):**
+  - Bir likidite süpürmesinin **Gerçek Dönüş (Reversal)** sayılması için 3 şartın sırasıyla gerçekleşmesi zorunluluğu:
+    1. **Likidite Süpürmesi (Sweep):** Son `15dk / 1s` tepe veya dip seviyesinin delinmesi.
+    2. **Kurumsal Emilim (Absorption):** Kırılım noktasında `🧊 Iceberg` veya karşıt `CVD` uyumsuzluğu ile satışın/alımın emilmesi.
+    3. **Mikro Yapı Kırılımı (Micro-BOS / Reclaim):** Fiyatın süpürülen seviyenin içine geri dönüp ilk karşıt `Ask/Bid` kademesini hacimli kırması! (Bu 3. adım olmadan asla erken giriş sinyali üretilmez).
+- [ ] **23.2. Isınma Korumalı (Warm-Up Gated) Rolling VWAP ve $\pm 2\sigma$ Mıknatıs Bantları (`detector.rs` & `ui.rs`):**
+  - Minimum örneklem/süre eşiğini doldurmuş güvenilir **Rolling VWAP** ve $\pm 1\sigma, \pm 2\sigma$ standart sapma bantları.
+  - Fiyat $\pm 2\sigma$ bandı dışındayken 3-aşamalı `Sweep & Reclaim` gerçekleşirse kurulumu en yüksek öncelikli **`🧲 VWAP MIKNATIS DÖNÜŞÜ`** olarak işaretleme.
+
+> **💡 Bu İyileştirme Ne Sağlar?**
+> Sert şelale düşüşlerinde erken Long açıp stop olma ("düşen bıçağı tutma") hatasını sıfırlar; sadece balinanın dönüşü onayladığı (`Micro-BOS`) kanıtlı dip/tepeleri yakalar.
+
+---
+
+## 📡 Faz 24: "FOMO Korumalı" Patlama Öncesi Sıkışma & Hacim İvmesi Tarayıcı (`[m]` Kısayolu)
+> **⚠️ Acımasız Kuant Eleştirisi (İlk Tasarımın Kusuru ve Batırma Riski):**
+> *Çoktan `%10` yükselmiş coini "Sıcak Fırsat" diye listelemek, trader'ı tepeden mal alan "Çıkış Likiditesi (Exit Liquidity)" yapar!* Ayrıca makası (spread'i) açık ve tahtası sığ coinlere atlamak girdiğin saniye kaymadan zarar yazdırır.
+- [ ] **24.1. Patlama Öncesi Birikim (Pre-Breakout Ignition) ve Likidite Kalitesi Filtresi (`network.rs`):**
+  - Arka planda 20+ ana pariteyi tararken çoktan uçmuş (aşırı uzamış) coinleri elemek ve şu **3 Altın Kriteri** sağlayanları en üste çıkarmak:
+    1. **Hacim İvmesi (RVOL Spike):** İşlem hacmi son ortalamanın $\ge 2.5\times$ katına çıkmış,
+    2. **Fiyat Sıkışması (Pre-Explosion Compression):** Fiyat henüz aşırı uzaklaşmamış (taze kırılım başlangıcı),
+    3. **Sıkı Makas Kalitesi (Tight Spread Gate):** Anlık `Bid-Ask Spread <= 4.0 bps` (kayma olmadan girip çıkılabilir derin tahta).
+- [ ] **24.2. `[m]` Akıllı Alfa Tarayıcı Modalı ve FOMO Uyarı Etiketi (`ui.rs`):**
+  - **`[m]`** penceresinde her coinin yanında **`🔥 ERKEN BİRİKİM (Girilebilir)`** veya **`⚠️ AŞIRI UZAMIŞ (FOMO Riski - Uzak Dur)`** durumunu gösterme ve `Enter` ile seçili pariteye anında geçme.
+
+> **💡 Bu İyileştirme Ne Sağlar?**
+> Hareket bittikten sonra tepeden trene atlama (FOMO) hastalığını bitirir; hacmin girdiği ama fiyatın henüz patlamadığı likit tahtaları saniyesinde önüne getirir.
+
+---
+
+## 🎫 Faz 25: Parçalı Kâr Kilitleyen (`%50 TP1 + Breakeven`) İşlem Bileti ve 60 Günlük 2x Eğrisi (`[g]` Kısayolu)
+> **⚠️ Acımasız Kuant Eleştirisi (İlk Tasarımın Kusuru ve Batırma Riski):**
+> *`TP1`'de kârın yarısını cebine koymadan doğrudan `TP2` bekleyen trader'ların `%80`'i, fiyat geri döndüğünde kârlı işlemi zararla kapatır!* Ayrıca fiyat hedefe sadece iğne attığında limit emrin dolduğunu varsaymak kağıt üstü yanılsamadır.
+- [ ] **25.1. Parçalı Kâr Kilitleme (`Scale-Out %50 TP1`) ve Kuyruk Korumalı İşlem Bileti (`recorder.rs` & `ui.rs`):**
+  - **`[g]`** tuşuyla açılan aktif pozisyonda iki kademeli profesyonel çıkış motoru:
+    - **1. Kademe (`TP1` — Net `1.5R - 2.0R`):** Fiyat `TP1` seviyesini komisyon/kayma payıyla geçtiğinde pozisyonun **`%50`'si otomatik olarak net kârla kapatılır** ve kalan `%50`'nin Stop-Loss seviyesi **`Giriş + Komisyon (Tam Risk-Free Breakeven)`** noktasına çekilir!
+    - **2. Kademe (`TP2` veya İz Süren Kale Stopu):** Kalan `%50` pozisyon sıfır riskle `TP2` (`3.0R+`) hedefine taşınır.
+- [ ] **25.2. 60 Günlük `2x` ($100 $\rightarrow$ $200) Gerçekleşen Kasa Eğrisi ve Günlük Disiplin Karnesi (`ui.rs` & `README.md`):**
+  - Üst barda ve `[k]`/`[g]` ekranında canlı bileşik büyüme takibi:
+    `[ 💰 Kasa: $100.00 ──► $128.40 (+%28.4) │ 2x Hedef: %36 Tamamlandı (Gün 18/60) ]`.
+  - Tüm sonuçların `logs/compounding_journal.csv` dosyasına kaydedilmesi ve uçtan uca simülasyon testleri.
+
+> **💡 Bu İyileştirme Ne Sağlar?**
+> Kâra geçmiş hiçbir işlemin tekrar zarara dönmesine izin vermez (`%50 TP1 + Risk-Free Stop`). Her gün ufak ama garantili net kârları üst üste koyarak 60 günde `2x` (`$100 -> $200`) hedefini matematiksel olarak kilitler.
+
+---
+
+# 📊 Hangi Faz Bize Ne Kazandıracak? (v0.5.0 — 60 Günde 2x Karşılaştırma Tablosu)
+
+| Faz / Özellik | İlk Tasarımdaki Zayıflık (Kusur) | Güçlendirilmiş Kurumsal Çözüm (v0.5.0) | `$100 -> $200` (2 Ayda 2x) Hedefine Doğrudan Katkısı |
+| :--- | :--- | :--- | :--- |
+| **Faz 21: `A+` Sniper & R:R Planı** | Sabit `%0.15` stop iğnelere yem olur; karşıdaki duvarı görmez. | `10s+` doğrulanmış kale zırhı, $\sigma$ volatilite tamponlu SL ve `Liquidity Void` TP. | Stop patlatma (Stop Hunt) tuzaklarına düşmeden yüksek R:R'lı net giriş verir. |
+| **Faz 22: Kelly Kasa & Komisyon Kalkanı (`[k]`)** | Dar stopta aşırı kaldıraç açıp komisyona yem olur; kayıp serisinde erir. | `Max 3x` kaldıraç tavanı, `%20` komisyon vetosu, Anti-Martingale yarı-risk ve `-%3.0` şalter. | Komisyon erozyonunu ve üst üste stoplarda kasa çöküşünü %100 engeller. |
+| **Faz 23: 3-Aşamalı Sweep & VWAP** | Tek iğnede erken girip düşen bıçağı tutar; ilk dakikalarda VWAP yanılır. | `Sweep -> Emilim -> Mikro-BOS` 3 aşamalı onay + Isınma korumalı VWAP $\pm 2\sigma$. | Şelale düşüşlerde ezilmeyi önler; sadece kanıtlanmış kurumsal dönüşleri yakalar. |
+| **Faz 24: Pre-Pump Tarayıcı (`[m]`)** | Çoktan `%10` uçmuş coini önerip tepeden FOMO'ya sokar. | `RVOL >= 2.5x` + Fiyat sıkışması + `Spread <= 4 bps` filtresi ve FOMO uyarısı. | Tepeden mal almak yerine, hareket başlamadan hemen önceki likit tahtayı bulur. |
+| **Faz 25: `%50 TP1` Bilet & 2x Eğrisi (`[g]`)** | `TP2` beklerken kârı geri verir; iğne değmesini dolum sanır. | `TP1`'de `%50` kâr kilitleme + `Breakeven+Fee` stop ve `$100 -> $200` bileşik karne. | Kâra geçen işlemin zarara dönmesini imkansız kılar; bileşik büyümeyi garantiye alır. |
