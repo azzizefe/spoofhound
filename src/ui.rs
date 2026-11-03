@@ -18,7 +18,7 @@ use crate::{
         AnomalyDetector, AnomalyKind, OrderExecutionMode, ShadowSignalCategory, SniperPlanStatus,
         SpotRegimeKind, SweepReclaimStage, VaultDailyState,
     },
-    network::{LatencyTracker, MarketEvent},
+    network::{LatencyTracker, MarketEvent, PrePumpRadarCandidate, PrePumpRadarStatus},
     orderbook::{BookSide, LeadLagRadar, MarketBias, OrderBook},
     recorder::AnomalyRecorder,
 };
@@ -214,6 +214,12 @@ pub struct AppState {
     pub show_shadow_alpha_modal: bool,
     /// `[k]` 60 Günde 2x Bileşik Kasa, Kelly Boyutlandırma & Komisyon Kalkanı penceresi açık mı?
     pub show_kelly_vault_modal: bool,
+    /// `[m]` Faz 24: "FOMO Korumalı" Patlama Öncesi Sıkışma & Hacim İvmesi Tarayıcı penceresi açık mı?
+    pub show_pre_pump_modal: bool,
+    /// Faz 24: Arka plan tarayıcısından gelen sıralı parite adayları listesi
+    pub pre_pump_candidates: Vec<PrePumpRadarCandidate>,
+    /// Faz 24: `[m]` penceresinde seçili satır indeksi
+    pub pre_pump_selected_idx: usize,
     /// `[Space]` canlı akış donduruldu mu?
     pub is_frozen: bool,
     /// `[?]` / `[h]` Türkçe kuant yardım penceresi açık mı?
@@ -250,6 +256,9 @@ impl AppState {
             show_lead_lag_modal: false,
             show_shadow_alpha_modal: false,
             show_kelly_vault_modal: false,
+            show_pre_pump_modal: false,
+            pre_pump_candidates: Vec::new(),
+            pre_pump_selected_idx: 0,
             is_frozen: false,
             show_help_modal: false,
         }
@@ -364,6 +373,7 @@ impl AppState {
             }
             MarketEvent::DepthDelta { .. }
             | MarketEvent::DepthSnapshot { .. }
+            | MarketEvent::PrePumpRadarUpdate(_)
             | MarketEvent::Status(_) => {
                 self.telemetry.record_packet();
             }
@@ -550,6 +560,14 @@ impl AppState {
                     .on_quote(exchange, best_bid, best_ask, exchange_ts_ms, now_ms);
                 self.refresh_sniper_plan(now_ms);
             }
+            MarketEvent::PrePumpRadarUpdate(candidates) => {
+                self.pre_pump_candidates = candidates;
+                if !self.pre_pump_candidates.is_empty()
+                    && self.pre_pump_selected_idx >= self.pre_pump_candidates.len()
+                {
+                    self.pre_pump_selected_idx = self.pre_pump_candidates.len() - 1;
+                }
+            }
             MarketEvent::Status(status) => {
                 self.status_message = status;
             }
@@ -657,6 +675,52 @@ impl AppState {
                 _ => {}
             }
             return None;
+        }
+
+        // Faz 24: "FOMO Korumalı" Patlama Öncesi Sıkışma & Hacim İvmesi Tarayıcı penceresi (`[m]`) açıksa girdi izolasyonu sağla
+        if self.show_pre_pump_modal {
+            match key.code {
+                KeyCode::Up | KeyCode::Char('k') | KeyCode::Char('K') => {
+                    let count = self.pre_pump_candidates.len();
+                    if count > 0 {
+                        self.pre_pump_selected_idx = if self.pre_pump_selected_idx == 0 {
+                            count - 1
+                        } else {
+                            self.pre_pump_selected_idx - 1
+                        };
+                    }
+                    return None;
+                }
+                KeyCode::Down | KeyCode::Char('j') | KeyCode::Char('J') => {
+                    let count = self.pre_pump_candidates.len();
+                    if count > 0 {
+                        self.pre_pump_selected_idx = (self.pre_pump_selected_idx + 1) % count;
+                    }
+                    return None;
+                }
+                KeyCode::Enter => {
+                    let chosen = self
+                        .pre_pump_candidates
+                        .get(self.pre_pump_selected_idx)
+                        .map(|c| c.symbol.clone());
+                    self.show_pre_pump_modal = false;
+                    if let Some(target) = chosen {
+                        if let Some(normalized) = self.config.set_symbol(&target) {
+                            return self.apply_symbol_switch(normalized);
+                        }
+                    }
+                    return None;
+                }
+                KeyCode::Char('m')
+                | KeyCode::Char('M')
+                | KeyCode::Esc
+                | KeyCode::Char('q')
+                | KeyCode::Char('Q') => {
+                    self.show_pre_pump_modal = false;
+                    return None;
+                }
+                _ => return None,
+            }
         }
 
         // Kuant rehber penceresi (`[?]`/`[h]`) açıksa girdi izolasyonu sağla
@@ -768,6 +832,10 @@ impl AppState {
             }
             KeyCode::Char('k') | KeyCode::Char('K') => {
                 self.show_kelly_vault_modal = !self.show_kelly_vault_modal;
+                None
+            }
+            KeyCode::Char('m') | KeyCode::Char('M') => {
+                self.show_pre_pump_modal = !self.show_pre_pump_modal;
                 None
             }
             KeyCode::Char('b') | KeyCode::Char('B') => {
@@ -1073,6 +1141,8 @@ pub fn render_ui(frame: &mut Frame, app: &AppState) {
         Span::raw(" Alfa PnL ─ "),
         Span::styled("[k]", Style::default().fg(Color::LightGreen).add_modifier(Modifier::BOLD)),
         Span::raw(" 2x Kasa ─ "),
+        Span::styled("[m]", Style::default().fg(Color::LightMagenta).add_modifier(Modifier::BOLD)),
+        Span::raw(" Alfa Tarayıcı ─ "),
         Span::styled("[b]", Style::default().fg(Color::LightYellow).add_modifier(Modifier::BOLD)),
         Span::raw(if app.alarm.enabled {
             " Alarm (AÇIK) ─ "
@@ -1121,6 +1191,8 @@ pub fn render_ui(frame: &mut Frame, app: &AppState) {
         render_symbol_search_modal(frame, area, app);
     } else if app.show_help_modal {
         render_help_modal(frame, area, app);
+    } else if app.show_pre_pump_modal {
+        render_pre_pump_modal(frame, area, app);
     } else if app.show_kelly_vault_modal {
         render_kelly_vault_modal(frame, area, app);
     } else if app.show_shadow_alpha_modal {
@@ -2395,6 +2467,144 @@ fn render_kelly_vault_modal(frame: &mut Frame, area: Rect, app: &AppState) {
     frame.render_widget(paragraph, inner);
 }
 
+/// `[m]` tuşuna basıldığında açılan "FOMO Korumalı" Patlama Öncesi Sıkışma & Hacim İvmesi Tarayıcı Penceresi (Faz 24).
+fn render_pre_pump_modal(frame: &mut Frame, area: Rect, app: &AppState) {
+    let popup_width = area.width.min(118).max(76);
+    let popup_height = area.height.min(26).max(16);
+    let popup_area = Rect {
+        x: area.x + area.width.saturating_sub(popup_width) / 2,
+        y: area.y + area.height.saturating_sub(popup_height) / 2,
+        width: popup_width,
+        height: popup_height,
+    };
+
+    frame.render_widget(Clear, popup_area);
+
+    let early_count = app
+        .pre_pump_candidates
+        .iter()
+        .filter(|c| c.status == PrePumpRadarStatus::EarlyAccumulation)
+        .count();
+    let fomo_count = app
+        .pre_pump_candidates
+        .iter()
+        .filter(|c| c.status == PrePumpRadarStatus::OverextendedFomo)
+        .count();
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(
+            Style::default()
+                .fg(Color::LightMagenta)
+                .add_modifier(Modifier::BOLD),
+        )
+        .title_top(Line::from(Span::styled(
+            format!(
+                " 📡 FOMO KORUMALI PATLAMA ÖNCESİ SIKIŞMA & RVOL TARAYICI (Aktif: {} │ Erken Birikim: {} │ FOMO Veto: {}) ",
+                app.config.symbol, early_count, fomo_count
+            ),
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        )))
+        .title_bottom(Line::from(Span::styled(
+            " [↑/↓] veya [j/k] Seç ── [Enter] Pariteye Anında Geç ── [m] / [Esc] Kapat ",
+            Style::default().fg(Color::Gray),
+        )));
+
+    let inner = block.inner(popup_area);
+    frame.render_widget(block, popup_area);
+
+    let mut lines: Vec<Line> = Vec::new();
+    lines.push(Line::from(Span::styled(
+        " 3 Altın Kriter: (1) RVOL İvmesi ≥ 2.5x │ (2) Fiyat Sıkışması |ΔP| ≤ %4.5 (FOMO Veto ≥ %6.5) │ (3) Makas ≤ 4.0 bps",
+        Style::default()
+            .fg(Color::LightCyan)
+            .add_modifier(Modifier::BOLD),
+    )));
+    lines.push(Line::from(Span::styled(
+        " ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+        Style::default().fg(Color::DarkGray),
+    )));
+    lines.push(Line::from(Span::styled(
+        "   SEMBOL       SON FİYAT      24s ΔP      RVOL     MAKAS     SKOR   KURUMSAL FOMO & LİKİDİTE DURUMU",
+        Style::default()
+            .fg(Color::Gray)
+            .add_modifier(Modifier::BOLD),
+    )));
+
+    if app.pre_pump_candidates.is_empty() {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            "   ⏳ Çoklu parite arka plan tarayıcısı (20+ ana tahta) ilk anlık görüntüyü topluyor...",
+            Style::default().fg(Color::Yellow),
+        )));
+    } else {
+        let max_rows = inner.height.saturating_sub(4) as usize;
+        let visible_rows = max_rows.max(1).min(app.pre_pump_candidates.len());
+        let start_idx = if app.pre_pump_selected_idx >= visible_rows {
+            app.pre_pump_selected_idx + 1 - visible_rows
+        } else {
+            0
+        };
+
+        for (idx, cand) in app
+            .pre_pump_candidates
+            .iter()
+            .enumerate()
+            .skip(start_idx)
+            .take(visible_rows)
+        {
+            let is_selected = idx == app.pre_pump_selected_idx;
+            let prefix = if is_selected { " ► " } else { "   " };
+            let status_color = match cand.status {
+                PrePumpRadarStatus::EarlyAccumulation => Color::LightGreen,
+                PrePumpRadarStatus::NeutralConsolidation => Color::Cyan,
+                PrePumpRadarStatus::WideSpreadIlliquid => Color::Yellow,
+                PrePumpRadarStatus::OverextendedFomo => Color::LightRed,
+            };
+            let row_bg = if is_selected {
+                Color::DarkGray
+            } else {
+                Color::Reset
+            };
+
+            let price_str = format!("${}", format_price_with_commas(cand.last_price));
+            lines.push(Line::from(vec![
+                Span::styled(
+                    format!(
+                        "{prefix}{:<10} {:>12}   {:>+6.2}%   {:>5.2}x   {:>4.1} bps   {:>3}/100  ",
+                        cand.symbol,
+                        price_str,
+                        cand.price_change_pct,
+                        cand.rvol_ratio,
+                        cand.spread_bps,
+                        cand.ignition_score,
+                    ),
+                    Style::default()
+                        .fg(if is_selected { Color::White } else { Color::Gray })
+                        .bg(row_bg)
+                        .add_modifier(if is_selected {
+                            Modifier::BOLD
+                        } else {
+                            Modifier::empty()
+                        }),
+                ),
+                Span::styled(
+                    cand.status.label_tr(),
+                    Style::default()
+                        .fg(status_color)
+                        .bg(row_bg)
+                        .add_modifier(Modifier::BOLD),
+                ),
+            ]));
+        }
+    }
+
+    let paragraph = Paragraph::new(lines).alignment(Alignment::Left);
+    frame.render_widget(paragraph, inner);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3362,5 +3572,84 @@ mod tests {
         }
         assert!(rendered_text.contains("VWAP: $68,000.00"));
         assert!(rendered_text.contains("VWAP MIKNATIS DÖNÜŞÜ (3/3 ONAYLI LONG)"));
+    }
+
+    #[test]
+    fn test_pre_pump_modal_toggle_navigation_enter_switch_and_render() {
+        use ratatui::{backend::TestBackend, Terminal};
+
+        let mut app = AppState::new(AppConfig::default());
+        assert!(!app.show_pre_pump_modal);
+
+        // 1. Arka plan tarayıcısından aday listesi geldiğinde kaydetmeli
+        app.handle_market_event(
+            MarketEvent::PrePumpRadarUpdate(vec![
+                PrePumpRadarCandidate {
+                    symbol: "SUIUSDT".to_string(),
+                    last_price: 2.1505,
+                    price_change_pct: 1.80,
+                    quote_volume_usd: 150_000_000.0,
+                    rvol_ratio: 3.00,
+                    spread_bps: 1.8,
+                    ignition_score: 92,
+                    status: PrePumpRadarStatus::EarlyAccumulation,
+                },
+                PrePumpRadarCandidate {
+                    symbol: "SOLUSDT".to_string(),
+                    last_price: 185.40,
+                    price_change_pct: 2.40,
+                    quote_volume_usd: 130_000_000.0,
+                    rvol_ratio: 2.60,
+                    spread_bps: 1.1,
+                    ignition_score: 86,
+                    status: PrePumpRadarStatus::EarlyAccumulation,
+                },
+                PrePumpRadarCandidate {
+                    symbol: "DOGEUSDT".to_string(),
+                    last_price: 0.1852,
+                    price_change_pct: 11.40,
+                    quote_volume_usd: 220_000_000.0,
+                    rvol_ratio: 4.40,
+                    spread_bps: 1.2,
+                    ignition_score: 25,
+                    status: PrePumpRadarStatus::OverextendedFomo,
+                },
+            ]),
+            5_000,
+            "12:00:05.000",
+        );
+
+        // 2. [m] ile Alfa Tarayıcı modalını aç
+        app.handle_key_event(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE));
+        assert!(app.show_pre_pump_modal);
+        assert_eq!(app.pre_pump_selected_idx, 0);
+
+        // 3. Modalı çiz ve hem ERKEN BİRİKİM hem AŞIRI UZAMIŞ (FOMO) etiketlerini doğrula
+        let backend = TestBackend::new(160, 28);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| render_ui(frame, &app))
+            .expect("Pre-Pump Alfa Tarayıcı modalı hatasız çizilmeli");
+
+        let buffer = terminal.backend().buffer();
+        let mut rendered_text = String::new();
+        for y in 0..buffer.area.height {
+            for x in 0..buffer.area.width {
+                rendered_text.push_str(buffer[(x, y)].symbol());
+            }
+            rendered_text.push('\n');
+        }
+        assert!(rendered_text.contains("FOMO KORUMALI PATLAMA ÖNCESİ SIKIŞMA"));
+        assert!(rendered_text.contains("ERKEN BİRİKİM (Girilebilir)"));
+        assert!(rendered_text.contains("AŞIRI UZAMIŞ (FOMO Riski - Uzak Dur)"));
+
+        // 4. [Down] ile 2. sıradaki SOLUSDT paritesine in ve [Enter] ile anında geçiş yap
+        app.handle_key_event(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        assert_eq!(app.pre_pump_selected_idx, 1);
+
+        let switched = app.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(!app.show_pre_pump_modal);
+        assert_eq!(switched.as_deref(), Some("SOLUSDT"));
+        assert_eq!(app.config.symbol, "SOLUSDT");
     }
 }

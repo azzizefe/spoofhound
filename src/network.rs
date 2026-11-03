@@ -36,8 +36,136 @@ const COINBASE_REST_ENDPOINT: &str = "https://api.exchange.coinbase.com/products
 /// Başlangıç REST Snapshot derinlik limiti
 const SNAPSHOT_LIMIT: u16 = 1000;
 
-/// WebSocket okuma zaman aşımı süresi
+///WebSocket okuma zaman aşımı süresi
 const WS_READ_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Faz 24: Arka plan Pre-Pump & Hacim İvmesi Tarayıcısının (`[m]`) izlediği 24 ana parite havuzu.
+pub const SCANNER_WATCHLIST_SYMBOLS: &[&str] = &[
+    "BTCUSDT",
+    "ETHUSDT",
+    "SOLUSDT",
+    "BNBUSDT",
+    "XRPUSDT",
+    "DOGEUSDT",
+    "SUIUSDT",
+    "PEPEUSDT",
+    "AVAXUSDT",
+    "LINKUSDT",
+    "WIFUSDT",
+    "TAOUSDT",
+    "FETUSDT",
+    "RENDERUSDT",
+    "NEARUSDT",
+    "APTUSDT",
+    "ARBUSDT",
+    "OPUSDT",
+    "INJUSDT",
+    "ENAUSDT",
+    "PENDLEUSDT",
+    "ONDOUSDT",
+    "AAVEUSDT",
+    "UNIUSDT",
+];
+
+/// Faz 24: "FOMO Korumalı" Patlama Öncesi Sıkışma & Hacim İvmesi Tarayıcı Durumu (`[m]`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrePumpRadarStatus {
+    /// 3 Altın Kriter sağlandı (`RVOL >= 2.5x`, `|ΔP| <= %4.5` sıkışma, `Spread <= 4.0 bps`)
+    EarlyAccumulation,
+    /// Fiyat çoktan uçmuş (`|ΔP| >= %6.5`) -> Çıkış likiditesi (Exit Liquidity) / FOMO tuzağı!
+    OverextendedFomo,
+    /// Anlık makas çok açık (`Spread > 4.0 bps`) -> Kayma (Slippage) riski yüksek!
+    WideSpreadIlliquid,
+    /// Normal seyir / hacim ivmesi bekleniyor
+    NeutralConsolidation,
+}
+
+impl PrePumpRadarStatus {
+    /// `[m]` modalında her coinin yanında gösterilecek Türkçe durum etiketini döndürür.
+    pub fn label_tr(&self) -> &'static str {
+        match self {
+            PrePumpRadarStatus::EarlyAccumulation => "🔥 ERKEN BİRİKİM (Girilebilir)",
+            PrePumpRadarStatus::OverextendedFomo => "⚠️ AŞIRI UZAMIŞ (FOMO Riski - Uzak Dur)",
+            PrePumpRadarStatus::WideSpreadIlliquid => "⛔ SIĞ TAHTA (Spread > 4 bps - Girme)",
+            PrePumpRadarStatus::NeutralConsolidation => "⚖️ NÖTR SIKIŞMA (İzleniyor)",
+        }
+    }
+}
+
+/// Faz 24: Tek bir paritenin Patlama Öncesi Birikim (Pre-Breakout Ignition) ve Likidite Kalitesi özeti.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PrePumpRadarCandidate {
+    pub symbol: String,
+    pub last_price: f64,
+    pub price_change_pct: f64,
+    pub quote_volume_usd: f64,
+    /// Ortalama/medyan hacme göre bağıl hacim ivmesi çarpanı (`RVOL`, örn. `3.2x`)
+    pub rvol_ratio: f64,
+    /// Anlık En İyi Alış-Satış makası (`bps`)
+    pub spread_bps: f64,
+    /// FOMO ve likidite filtresinden geçmiş sıralama puanı (`0..=100`)
+    pub ignition_score: u8,
+    pub status: PrePumpRadarStatus,
+}
+
+impl PrePumpRadarCandidate {
+    /// 3 Altın Kriteri (`RVOL >= 2.5x`, `|ΔP| <= %4.5` sıkışma, `Spread <= 4.0 bps`) ve
+    /// FOMO filtresini (`|ΔP| >= %6.5`) değerlendirerek adayı sınıflandırır.
+    pub fn evaluate(
+        symbol: String,
+        last_price: f64,
+        price_change_pct: f64,
+        quote_volume_usd: f64,
+        baseline_volume_usd: f64,
+        best_bid: f64,
+        best_ask: f64,
+    ) -> Self {
+        let mid = if best_bid > 0.0 && best_ask >= best_bid {
+            (best_bid + best_ask) * 0.5
+        } else {
+            last_price.max(1e-9)
+        };
+        let spread_bps = if best_bid > 0.0 && best_ask >= best_bid && mid > 0.0 {
+            (((best_ask - best_bid) / mid) * 10_000.0).max(0.1)
+        } else {
+            99.9
+        };
+        let rvol_ratio = (quote_volume_usd / baseline_volume_usd.max(1.0)).clamp(0.1, 25.0);
+        let abs_change = price_change_pct.abs();
+
+        let (status, ignition_score) = if abs_change >= 6.5 {
+            // Çoktan %6.5+ uçmuş coini "Sıcak Fırsat" diye önermek FOMO / Exit Liquidity tuzağıdır!
+            let penalty_score = (35.0 - (abs_change - 6.5).min(20.0)) as u8;
+            (PrePumpRadarStatus::OverextendedFomo, penalty_score)
+        } else if spread_bps > 4.0 {
+            // Makası > 4.0 bps olan sığ tahta girdiğin saniye kaymadan zarar yazdırır!
+            (PrePumpRadarStatus::WideSpreadIlliquid, 25)
+        } else if rvol_ratio >= 2.5 && abs_change <= 4.5 && spread_bps <= 4.0 {
+            // 3 ALTIN KRİTER SAĞLANDI: Hacim patlamış (RVOL >= 2.5x), fiyat henüz sıkışık (<= %4.5) ve tahta likit (<= 4.0 bps)!
+            let rvol_bonus = ((rvol_ratio - 2.5) * 4.0).clamp(0.0, 14.0) as u8;
+            let tight_spread_bonus = ((4.0 - spread_bps) * 1.5).clamp(0.0, 5.0) as u8;
+            let score = (80u8)
+                .saturating_add(rvol_bonus)
+                .saturating_add(tight_spread_bonus)
+                .min(99);
+            (PrePumpRadarStatus::EarlyAccumulation, score)
+        } else {
+            let base = (45.0 + (rvol_ratio * 8.0).clamp(0.0, 25.0)) as u8;
+            (PrePumpRadarStatus::NeutralConsolidation, base.min(74))
+        };
+
+        Self {
+            symbol,
+            last_price,
+            price_change_pct,
+            quote_volume_usd,
+            rvol_ratio,
+            spread_bps,
+            ignition_score,
+            status,
+        }
+    }
+}
 
 /// Borsadan gelen canlı piyasa olaylarını temsil eder.
 #[derive(Debug, Clone, PartialEq)]
@@ -73,6 +201,8 @@ pub enum MarketEvent {
         best_ask: f64,
         exchange_ts_ms: u64,
     },
+    /// Faz 24: Arka plan çoklu parite FOMO korumalı Pre-Pump & RVOL tarayıcı güncellemesi (`[m]`)
+    PrePumpRadarUpdate(Vec<PrePumpRadarCandidate>),
     /// Bağlantı durumu bilgisi
     Status(String),
 }
@@ -996,6 +1126,160 @@ async fn run_cross_exchange_bbo_poller(
     }
 }
 
+/// Faz 24: Binance 24s ticker dizisini (`GET /api/v3/ticker/24hr`) ayrıştırır,
+/// sepet medyan hacmine göre bağıl hacim ivmesini (`RVOL`) hesaplar ve
+/// **3 Altın Kriteri** (`RVOL >= 2.5x`, `|ΔP| <= %4.5` sıkışma, `Spread <= 4.0 bps`) sağlayan
+/// `🔥 ERKEN BİRİKİM` paritelerini en üste sıralar; çoktan uçmuş (`|ΔP| >= %6.5`) FOMO paritelerini işaretler.
+pub fn parse_binance_24hr_tickers_for_radar(
+    root: &Value,
+    watchlist: &[&str],
+) -> Vec<PrePumpRadarCandidate> {
+    let Some(arr) = root.as_array() else {
+        return Vec::new();
+    };
+
+    struct RawTicker {
+        symbol: String,
+        last_price: f64,
+        price_change_pct: f64,
+        quote_volume_usd: f64,
+        best_bid: f64,
+        best_ask: f64,
+    }
+
+    let mut raw_items: Vec<RawTicker> = Vec::with_capacity(watchlist.len());
+    for item in arr {
+        let Some(sym) = item.get("symbol").and_then(Value::as_str) else {
+            continue;
+        };
+        if !watchlist.is_empty() && !watchlist.iter().any(|w| w.eq_ignore_ascii_case(sym)) {
+            continue;
+        }
+        let last_price = item
+            .get("lastPrice")
+            .and_then(Value::as_str)
+            .and_then(|s| s.parse::<f64>().ok())
+            .unwrap_or(0.0);
+        let price_change_pct = item
+            .get("priceChangePercent")
+            .and_then(Value::as_str)
+            .and_then(|s| s.parse::<f64>().ok())
+            .unwrap_or(0.0);
+        let quote_volume_usd = item
+            .get("quoteVolume")
+            .and_then(Value::as_str)
+            .and_then(|s| s.parse::<f64>().ok())
+            .unwrap_or(0.0);
+        let best_bid = item
+            .get("bidPrice")
+            .and_then(Value::as_str)
+            .and_then(|s| s.parse::<f64>().ok())
+            .unwrap_or(0.0);
+        let best_ask = item
+            .get("askPrice")
+            .and_then(Value::as_str)
+            .and_then(|s| s.parse::<f64>().ok())
+            .unwrap_or(0.0);
+
+        if last_price > 0.0 && quote_volume_usd > 0.0 {
+            raw_items.push(RawTicker {
+                symbol: sym.to_ascii_uppercase(),
+                last_price,
+                price_change_pct,
+                quote_volume_usd,
+                best_bid,
+                best_ask,
+            });
+        }
+    }
+
+    if raw_items.is_empty() {
+        return Vec::new();
+    }
+
+    // Sepet medyan hacmini referans taban (`baseline_volume_usd`) olarak hesapla
+    let mut vols: Vec<f64> = raw_items.iter().map(|r| r.quote_volume_usd).collect();
+    vols.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let mid_idx = vols.len() / 2;
+    let baseline_volume_usd = if vols.len() % 2 == 1 {
+        vols[mid_idx]
+    } else {
+        (vols[mid_idx - 1] + vols[mid_idx]) * 0.5
+    }
+    .max(1.0);
+
+    let mut candidates: Vec<PrePumpRadarCandidate> = raw_items
+        .into_iter()
+        .map(|r| {
+            PrePumpRadarCandidate::evaluate(
+                r.symbol,
+                r.last_price,
+                r.price_change_pct,
+                r.quote_volume_usd,
+                baseline_volume_usd,
+                r.best_bid,
+                r.best_ask,
+            )
+        })
+        .collect();
+
+    // Sıralama: Önce `EarlyAccumulation` ve yüksek `ignition_score`, sonra `rvol_ratio`
+    candidates.sort_by(|a, b| {
+        b.ignition_score.cmp(&a.ignition_score).then_with(|| {
+            b.rvol_ratio
+                .partial_cmp(&a.rvol_ratio)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+    });
+
+    candidates
+}
+
+/// Faz 24: 20+ ana paritenin anlık 24s hacim ivmesi, fiyat sıkışması ve makas kalitesini tek REST çağrısıyla çeker.
+async fn fetch_pre_pump_radar_snapshot(client: &Client) -> Option<Vec<PrePumpRadarCandidate>> {
+    let symbols_json = serde_json::to_string(SCANNER_WATCHLIST_SYMBOLS).ok()?;
+    let url = format!("https://api.binance.com/api/v3/ticker/24hr?symbols={symbols_json}");
+    let resp = client
+        .get(&url)
+        .timeout(Duration::from_millis(2_500))
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let json: Value = resp.json().await.ok()?;
+    let list = parse_binance_24hr_tickers_for_radar(&json, SCANNER_WATCHLIST_SYMBOLS);
+    if list.is_empty() {
+        None
+    } else {
+        Some(list)
+    }
+}
+
+/// Faz 24: Arka planda 20+ ana pariteyi FOMO ve makas filtresiyle tarayıp `[m]` modalını besleyen görev.
+async fn run_pre_pump_scanner_poller(
+    http_client: Client,
+    mut target_rx: watch::Receiver<StreamTarget>,
+    event_tx: mpsc::Sender<MarketEvent>,
+) {
+    let mut interval = tokio::time::interval(Duration::from_secs(8));
+    loop {
+        tokio::select! {
+            _ = interval.tick() => {
+                if let Some(candidates) = fetch_pre_pump_radar_snapshot(&http_client).await {
+                    let _ = event_tx.try_send(MarketEvent::PrePumpRadarUpdate(candidates));
+                }
+            }
+            changed = target_rx.changed() => {
+                if changed.is_err() {
+                    break;
+                }
+            }
+        }
+    }
+}
+
 /// Çoklu Borsa (`Binance`, `Bybit`, `OKX`, `Coinbase`) WebSocket ve REST veri akışını yöneten ana asenkron görev döngüsü.
 pub async fn run_market_stream(
     mut target_rx: watch::Receiver<StreamTarget>,
@@ -1012,6 +1296,14 @@ pub async fn run_market_stream(
     let bbo_event_tx = event_tx.clone();
     let bbo_handle = tokio::spawn(async move {
         run_cross_exchange_bbo_poller(bbo_client, bbo_target_rx, bbo_event_tx).await;
+    });
+
+    // Faz 24: Çoklu parite FOMO korumalı Pre-Pump & Hacim İvmesi tarayıcısını başlat
+    let scanner_client = http_client.clone();
+    let scanner_target_rx = target_rx.clone();
+    let scanner_event_tx = event_tx.clone();
+    let scanner_handle = tokio::spawn(async move {
+        run_pre_pump_scanner_poller(scanner_client, scanner_target_rx, scanner_event_tx).await;
     });
 
     let mut endpoint_idx = 0usize;
@@ -1089,6 +1381,7 @@ pub async fn run_market_stream(
     }
 
     bbo_handle.abort();
+    scanner_handle.abort();
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1792,5 +2085,48 @@ mod tests {
                 exchange_ts_ms: 1_700_000_000_000,
             }
         );
+    }
+
+    #[test]
+    fn test_pre_pump_radar_golden_criteria_and_fomo_filter() {
+        let json: Value = serde_json::from_str(
+            r#"[
+                {"symbol":"SUIUSDT","lastPrice":"2.0000","priceChangePercent":"1.80","quoteVolume":"320000000.0","bidPrice":"1.9998","askPrice":"2.0002"},
+                {"symbol":"PEPEUSDT","lastPrice":"0.00001200","priceChangePercent":"12.40","quoteVolume":"450000000.0","bidPrice":"0.00001199","askPrice":"0.00001201"},
+                {"symbol":"ARBUSDT","lastPrice":"1.0000","priceChangePercent":"0.90","quoteVolume":"100000000.0","bidPrice":"0.9990","askPrice":"1.0010"},
+                {"symbol":"OPUSDT","lastPrice":"1.8000","priceChangePercent":"1.10","quoteVolume":"90000000.0","bidPrice":"1.7998","askPrice":"1.8002"},
+                {"symbol":"APTUSDT","lastPrice":"9.0000","priceChangePercent":"0.50","quoteVolume":"100000000.0","bidPrice":"8.9990","askPrice":"9.0010"}
+            ]"#,
+        )
+        .unwrap();
+
+        let list = parse_binance_24hr_tickers_for_radar(
+            &json,
+            &["SUIUSDT", "PEPEUSDT", "ARBUSDT", "OPUSDT", "APTUSDT"],
+        );
+        assert_eq!(list.len(), 5);
+
+        // 1. SUIUSDT: RVOL = 3.2x (>= 2.5x), |ΔP| = %1.80 (<= %4.5 sıkışma), Spread = 2.0 bps (<= 4.0 bps)
+        // -> 3 Altın Kriteri sağladığı için `EarlyAccumulation` ile 1. sırada yer almalı!
+        assert_eq!(list[0].symbol, "SUIUSDT");
+        assert_eq!(list[0].status, PrePumpRadarStatus::EarlyAccumulation);
+        assert!(list[0].ignition_score >= 80);
+        assert!(list[0]
+            .status
+            .label_tr()
+            .contains("ERKEN BİRİKİM (Girilebilir)"));
+
+        // 2. PEPEUSDT: Hacmi en yüksek olmasına rağmen fiyatı +%12.40 (>= %6.5) uçtuğu için
+        // FOMO filtresine takılmalı (`OverextendedFomo`) ve en üste çıkarılmamalı!
+        let pepe = list.iter().find(|c| c.symbol == "PEPEUSDT").unwrap();
+        assert_eq!(pepe.status, PrePumpRadarStatus::OverextendedFomo);
+        assert!(pepe
+            .status
+            .label_tr()
+            .contains("AŞIRI UZAMIŞ (FOMO Riski - Uzak Dur)"));
+
+        // 3. ARBUSDT: Spread = 20.0 bps (> 4.0 bps) olduğu için `WideSpreadIlliquid` olarak elenmeli!
+        let arb = list.iter().find(|c| c.symbol == "ARBUSDT").unwrap();
+        assert_eq!(arb.status, PrePumpRadarStatus::WideSpreadIlliquid);
     }
 }
