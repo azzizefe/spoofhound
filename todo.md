@@ -242,8 +242,8 @@ Aşağıdaki 5 yeni faz (**Faz 11 – Faz 15**), mevcut çalışan sistemi **hi�
 | **PR #13** | `feat/phase13-liquidity-walls` | `src/orderbook.rs`, `src/ui.rs`, `todo.md` (`🛡️ Destek` & `⚔️ Direnç` Kaleleri) | ✅ Merge Edildi |
 | **PR #14** | `feat/phase14-latency-telemetry` | `src/network.rs`, `src/ui.rs`, `src/main.rs`, `todo.md` (`[l]` Gecikme Takibi & Operasyonel Titizlik) | ✅ Merge Edildi |
 | **PR #15** | `feat/phase15-operational-control-tests` | `src/ui.rs`, `README.md`, `todo.md` (`[Space]` Dondurma, `[?]` Rehber & Testler) | ✅ Merge Edildi |
-| **PR #16** | `feat/phase16-whale-fingerprinting` | `src/detector.rs`, `src/ui.rs`, `src/recorder.rs`, `todo.md` (Balina Algoritma İmzası & Profilleme) | 🚀 Açıldı |
-| **PR #17** | `feat/phase17-cross-exchange-lead-lag` | `src/network.rs`, `src/orderbook.rs`, `src/ui.rs`, `todo.md` (`[x]` Çapraz Borsa Arbitraj & Fiyat Öncülüğü) | ⏳ Bekliyor |
+| **PR #16** | `feat/phase16-whale-fingerprinting` | `src/detector.rs`, `src/ui.rs`, `src/recorder.rs`, `todo.md` (Balina Algoritma İmzası & Profilleme) | ✅ Merge Edildi |
+| **PR #17** | `feat/phase17-cross-exchange-lead-lag` | `src/network.rs`, `src/orderbook.rs`, `src/ui.rs`, `todo.md` (`[x]` Çapraz Borsa Arbitraj & Fiyat Öncülüğü) | 🚀 Açıldı |
 | **PR #18** | `feat/phase18-microstructure-regimes` | `src/detector.rs`, `src/ui.rs`, `todo.md` (Short/Long Squeeze & Kurumsal Emilim Rejimi) | ⏳ Bekliyor |
 | **PR #19** | `feat/phase19-audio-visual-alarms` | `src/ui.rs`, `src/config.rs`, `todo.md` (`[b]` Taktik Sesli Zil & Görsel Flaş Alarmı) | ⏳ Bekliyor |
 | **PR #20** | `feat/phase20-shadow-pnl-alpha-engine` | `src/detector.rs`, `src/ui.rs`, `README.md`, `todo.md` (`[t]` Gölge PnL & Canlı Alfa Karnesi) | ⏳ Bekliyor |
@@ -285,12 +285,12 @@ Aşağıdaki 5 yeni faz (**Faz 16 – Faz 20**), SpoofHound'un mevcut çalışan
 ---
 
 ## ⚡ Faz 17: Saat Kayması Kalibreli Çapraz Borsa Lead-Lag Radarı (Calibrated Lead-Lag & Spread Radar — `[x]` Kısayolu)
-- [ ] **17.1. Göreceli Borsa Zaman Senkronizasyonu & Makas Takipçisi (`network.rs` & `orderbook.rs`):**
+- [x] **17.1. Göreceli Borsa Zaman Senkronizasyonu & Makas Takipçisi (`network.rs` & `orderbook.rs`):**
   - Yerel bilgisayarın asimetrik ping farkından (örneğin ABD Coinbase 120ms vs AB Binance 35ms) kaynaklanan **Ters Nedensellik (Inverted Causality)** hatasını önleme:
     - Borsaların kendi resmi WebSocket zaman damgaları (`exchange_ts`) ve RTT hareketli ortalaması üzerinden göreceli saat farkını ($\Delta t_{\text{rel}}$) kalibre etme.
     - Anlık En İyi Alış (Best Bid) ve En İyi Satış (Best Ask) makasını ($\Delta P$) hesaplama.
   - Asenkron Yük İzolasyonu: 4 borsadan gelen veri akışını ana UI thread'ini dondurmayacak şekilde hafifletilmiş Best-Level ring buffer üzerinden tüketme.
-- [ ] **17.2. Üst Barda Arbitraj Rozeti ve `[x]` Detay Modalı (`ui.rs`):**
+- [x] **17.2. Üst Barda Arbitraj Rozeti ve `[x]` Detay Modalı (`ui.rs`):**
   - Üst barda minimalist özet: `[ ⚡ Arb Makası: Bybit +$14.20 (Coinbase Öncü - Kalibreli) ]`.
   - **`[x]`** kısayolu ile tüm 4 borsanın anlık fiyatlarını, saat kayması düzeltilmiş lead-lag öncülük tablosunu ve net arbitraj farkını gösteren karşılaştırma penceresini açma.
 

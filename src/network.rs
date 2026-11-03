@@ -65,6 +65,14 @@ pub enum MarketEvent {
         is_buyer_maker: bool,
         timestamp_ms: u64,
     },
+    /// Çapraz Borsa (Lead-Lag & Arbitraj) için saat kayması kalibreli En İyi Alış/Satış (BBO) paketi
+    CrossExchangeQuote {
+        exchange: Exchange,
+        symbol: String,
+        best_bid: f64,
+        best_ask: f64,
+        exchange_ts_ms: u64,
+    },
     /// Bağlantı durumu bilgisi
     Status(String),
 }
@@ -783,15 +791,227 @@ async fn fetch_coinbase_depth_snapshot(
     })
 }
 
+/// Dört borsanın (`Binance`, `Bybit`, `OKX`, `Coinbase`) resmi BBO / Ticker JSON yanıtlarını
+/// saat kayması kalibreli `MarketEvent::CrossExchangeQuote` yapısına dönüştürür (Faz 17).
+pub fn parse_cross_exchange_bbo_json(
+    exchange: Exchange,
+    canonical_symbol: &str,
+    root: &Value,
+) -> Option<MarketEvent> {
+    let fallback_ts = chrono::Utc::now().timestamp_millis().max(0) as u64;
+
+    match exchange {
+        Exchange::Binance => {
+            let bid = root
+                .get("bidPrice")
+                .or_else(|| root.get("b"))
+                .and_then(Value::as_str)?
+                .parse::<f64>()
+                .ok()?;
+            let ask = root
+                .get("askPrice")
+                .or_else(|| root.get("a"))
+                .and_then(Value::as_str)?
+                .parse::<f64>()
+                .ok()?;
+            let ts = root
+                .get("time")
+                .or_else(|| root.get("E"))
+                .and_then(Value::as_u64)
+                .unwrap_or(fallback_ts);
+            if bid > 0.0 && ask >= bid {
+                Some(MarketEvent::CrossExchangeQuote {
+                    exchange,
+                    symbol: canonical_symbol.to_string(),
+                    best_bid: bid,
+                    best_ask: ask,
+                    exchange_ts_ms: ts,
+                })
+            } else {
+                None
+            }
+        }
+        Exchange::Bybit => {
+            let ts = root
+                .get("time")
+                .or_else(|| root.get("ts"))
+                .and_then(Value::as_u64)
+                .unwrap_or(fallback_ts);
+            let item = root
+                .get("result")
+                .and_then(|r| r.get("list"))
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.first())
+                .or_else(|| root.get("data"))?;
+            let bid = item
+                .get("bid1Price")
+                .and_then(Value::as_str)?
+                .parse::<f64>()
+                .ok()?;
+            let ask = item
+                .get("ask1Price")
+                .and_then(Value::as_str)?
+                .parse::<f64>()
+                .ok()?;
+            if bid > 0.0 && ask >= bid {
+                Some(MarketEvent::CrossExchangeQuote {
+                    exchange,
+                    symbol: canonical_symbol.to_string(),
+                    best_bid: bid,
+                    best_ask: ask,
+                    exchange_ts_ms: ts,
+                })
+            } else {
+                None
+            }
+        }
+        Exchange::Okx => {
+            let item = root
+                .get("data")
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.first())?;
+            let bid = item
+                .get("bidPx")
+                .and_then(Value::as_str)?
+                .parse::<f64>()
+                .ok()?;
+            let ask = item
+                .get("askPx")
+                .and_then(Value::as_str)?
+                .parse::<f64>()
+                .ok()?;
+            let ts = item
+                .get("ts")
+                .and_then(Value::as_str)
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(fallback_ts);
+            if bid > 0.0 && ask >= bid {
+                Some(MarketEvent::CrossExchangeQuote {
+                    exchange,
+                    symbol: canonical_symbol.to_string(),
+                    best_bid: bid,
+                    best_ask: ask,
+                    exchange_ts_ms: ts,
+                })
+            } else {
+                None
+            }
+        }
+        Exchange::Coinbase => {
+            let bid = root
+                .get("bid")
+                .or_else(|| root.get("best_bid"))
+                .and_then(Value::as_str)?
+                .parse::<f64>()
+                .ok()?;
+            let ask = root
+                .get("ask")
+                .or_else(|| root.get("best_ask"))
+                .and_then(Value::as_str)?
+                .parse::<f64>()
+                .ok()?;
+            let ts = root
+                .get("time")
+                .and_then(Value::as_str)
+                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                .map(|dt| dt.timestamp_millis().max(0) as u64)
+                .unwrap_or(fallback_ts);
+            if bid > 0.0 && ask >= bid {
+                Some(MarketEvent::CrossExchangeQuote {
+                    exchange,
+                    symbol: canonical_symbol.to_string(),
+                    best_bid: bid,
+                    best_ask: ask,
+                    exchange_ts_ms: ts,
+                })
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// Tek bir borsadan hafifletilmiş En İyi Alış/Satış (BBO) fiyatını çeker.
+async fn fetch_single_exchange_bbo(
+    client: &Client,
+    exchange: Exchange,
+    canonical_symbol: &str,
+) -> Option<MarketEvent> {
+    let formatted = exchange.format_symbol(canonical_symbol);
+    let url = match exchange {
+        Exchange::Binance => {
+            format!("https://api.binance.com/api/v3/ticker/bookTicker?symbol={formatted}")
+        }
+        Exchange::Bybit => {
+            format!("https://api.bybit.com/v5/market/tickers?category=spot&symbol={formatted}")
+        }
+        Exchange::Okx => {
+            format!("https://www.okx.com/api/v5/market/ticker?instId={formatted}")
+        }
+        Exchange::Coinbase => {
+            format!("{COINBASE_REST_ENDPOINT}/{formatted}/ticker")
+        }
+    };
+
+    let resp = client
+        .get(&url)
+        .timeout(Duration::from_millis(1_800))
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let json: Value = resp.json().await.ok()?;
+    parse_cross_exchange_bbo_json(exchange, canonical_symbol, &json)
+}
+
+/// Arka planda diğer borsaların En İyi Alış/Satış (BBO) verilerini ana L2 akışını
+/// hiç bloklamadan (`try_send` ile asenkron yük izolasyonlu) besleyen yardımcı görev.
+async fn run_cross_exchange_bbo_poller(
+    http_client: Client,
+    mut target_rx: watch::Receiver<StreamTarget>,
+    event_tx: mpsc::Sender<MarketEvent>,
+) {
+    let mut interval = tokio::time::interval(Duration::from_millis(1_500));
+    loop {
+        tokio::select! {
+            _ = interval.tick() => {
+                let target = target_rx.borrow().clone();
+                let sym = target.symbol;
+                for &ex in Exchange::ALL {
+                    if let Some(ev) = fetch_single_exchange_bbo(&http_client, ex, &sym).await {
+                        // Asenkron yük izolasyonu: kuyruk doluysa ana L2 akışını asla bekletme
+                        let _ = event_tx.try_send(ev);
+                    }
+                }
+            }
+            changed = target_rx.changed() => {
+                if changed.is_err() {
+                    break;
+                }
+            }
+        }
+    }
+}
+
 /// Çoklu Borsa (`Binance`, `Bybit`, `OKX`, `Coinbase`) WebSocket ve REST veri akışını yöneten ana asenkron görev döngüsü.
 pub async fn run_market_stream(
     mut target_rx: watch::Receiver<StreamTarget>,
     event_tx: mpsc::Sender<MarketEvent>,
 ) {
     let http_client = Client::builder()
-        .user_agent("SpoofHound/0.2.0")
+        .user_agent("SpoofHound/0.3.0")
         .build()
         .unwrap_or_else(|_| Client::new());
+
+    // Çapraz borsa Lead-Lag radarı için izole arka plan BBO senkronize edicisini başlat
+    let bbo_client = http_client.clone();
+    let bbo_target_rx = target_rx.clone();
+    let bbo_event_tx = event_tx.clone();
+    let bbo_handle = tokio::spawn(async move {
+        run_cross_exchange_bbo_poller(bbo_client, bbo_target_rx, bbo_event_tx).await;
+    });
 
     let mut endpoint_idx = 0usize;
     let mut backoff_ms = 500u64;
@@ -866,6 +1086,8 @@ pub async fn run_market_stream(
             }
         }
     }
+
+    bbo_handle.abort();
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1499,5 +1721,75 @@ mod tests {
         // Zaman farkı kaydı
         tracker.record_exchange_event(1_000_000, 1_000_025); // 25ms
         assert_eq!(tracker.last_latency_ms, 25);
+    }
+
+    #[test]
+    fn test_parse_cross_exchange_bbo_json_all_exchanges() {
+        let binance_json: Value = serde_json::from_str(
+            r#"{"symbol":"BTCUSDT","bidPrice":"68000.50","bidQty":"1.2","askPrice":"68001.00","askQty":"0.8","time":1700000001000}"#,
+        )
+        .unwrap();
+        let ev_bin =
+            parse_cross_exchange_bbo_json(Exchange::Binance, "BTCUSDT", &binance_json).unwrap();
+        assert_eq!(
+            ev_bin,
+            MarketEvent::CrossExchangeQuote {
+                exchange: Exchange::Binance,
+                symbol: "BTCUSDT".to_string(),
+                best_bid: 68000.50,
+                best_ask: 68001.00,
+                exchange_ts_ms: 1_700_000_001_000,
+            }
+        );
+
+        let bybit_json: Value = serde_json::from_str(
+            r#"{"retCode":0,"result":{"category":"spot","list":[{"symbol":"BTCUSDT","bid1Price":"68014.20","ask1Price":"68015.20"}]},"time":1700000001040}"#,
+        )
+        .unwrap();
+        let ev_byb =
+            parse_cross_exchange_bbo_json(Exchange::Bybit, "BTCUSDT", &bybit_json).unwrap();
+        assert_eq!(
+            ev_byb,
+            MarketEvent::CrossExchangeQuote {
+                exchange: Exchange::Bybit,
+                symbol: "BTCUSDT".to_string(),
+                best_bid: 68014.20,
+                best_ask: 68015.20,
+                exchange_ts_ms: 1_700_000_001_040,
+            }
+        );
+
+        let okx_json: Value = serde_json::from_str(
+            r#"{"code":"0","data":[{"instId":"BTC-USDT","bidPx":"68005.00","askPx":"68006.00","ts":"1700000001020"}]}"#,
+        )
+        .unwrap();
+        let ev_okx = parse_cross_exchange_bbo_json(Exchange::Okx, "BTCUSDT", &okx_json).unwrap();
+        assert_eq!(
+            ev_okx,
+            MarketEvent::CrossExchangeQuote {
+                exchange: Exchange::Okx,
+                symbol: "BTCUSDT".to_string(),
+                best_bid: 68005.00,
+                best_ask: 68006.00,
+                exchange_ts_ms: 1_700_000_001_020,
+            }
+        );
+
+        let cb_json: Value = serde_json::from_str(
+            r#"{"bid":"68000.00","ask":"68001.00","time":"2023-11-14T22:13:20.000Z"}"#,
+        )
+        .unwrap();
+        let ev_cb =
+            parse_cross_exchange_bbo_json(Exchange::Coinbase, "BTCUSDT", &cb_json).unwrap();
+        assert_eq!(
+            ev_cb,
+            MarketEvent::CrossExchangeQuote {
+                exchange: Exchange::Coinbase,
+                symbol: "BTCUSDT".to_string(),
+                best_bid: 68000.00,
+                best_ask: 68001.00,
+                exchange_ts_ms: 1_700_000_000_000,
+            }
+        );
     }
 }

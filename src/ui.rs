@@ -13,10 +13,10 @@ use ratatui::{
 };
 
 use crate::{
-    config::AppConfig,
+    config::{AppConfig, Exchange},
     detector::{AnomalyDetector, AnomalyKind},
     network::{LatencyTracker, MarketEvent},
-    orderbook::{BookSide, MarketBias, OrderBook},
+    orderbook::{BookSide, LeadLagRadar, MarketBias, OrderBook},
     recorder::AnomalyRecorder,
 };
 
@@ -33,6 +33,8 @@ pub struct AppState {
     pub detector: AnomalyDetector,
     pub recorder: AnomalyRecorder,
     pub telemetry: LatencyTracker,
+    /// Saat kayması kalibreli 4-borsa çapraz fiyat keşfi (Lead-Lag) ve arbitraj radarı
+    pub lead_lag: LeadLagRadar,
     pub status_message: String,
     pub should_quit: bool,
     pub resync_requested: bool,
@@ -44,6 +46,8 @@ pub struct AppState {
     pub search_selected_idx: usize,
     /// `[l]` telemetri penceresi açık mı?
     pub show_telemetry_modal: bool,
+    /// `[x]` çapraz borsa Lead-Lag & Arbitraj penceresi açık mı?
+    pub show_lead_lag_modal: bool,
     /// `[Space]` canlı akış donduruldu mu?
     pub is_frozen: bool,
     /// `[?]` / `[h]` Türkçe kuant yardım penceresi açık mı?
@@ -63,6 +67,7 @@ impl AppState {
             detector: AnomalyDetector::new(200),
             recorder: AnomalyRecorder::new(),
             telemetry: LatencyTracker::new(),
+            lead_lag: LeadLagRadar::new(),
             status_message: initial_status,
             should_quit: false,
             resync_requested: false,
@@ -70,6 +75,7 @@ impl AppState {
             search_query: String::new(),
             search_selected_idx: 0,
             show_telemetry_modal: false,
+            show_lead_lag_modal: false,
             is_frozen: false,
             show_help_modal: false,
         }
@@ -168,6 +174,10 @@ impl AppState {
             MarketEvent::Trade { timestamp_ms, .. } => {
                 self.telemetry.record_exchange_event(*timestamp_ms, now_ms);
             }
+            MarketEvent::CrossExchangeQuote { exchange_ts_ms, .. } => {
+                self.telemetry
+                    .record_exchange_event(*exchange_ts_ms, now_ms);
+            }
             MarketEvent::DepthDelta { .. }
             | MarketEvent::DepthSnapshot { .. }
             | MarketEvent::Status(_) => {
@@ -196,6 +206,12 @@ impl AppState {
                     return;
                 }
                 self.orderbook.apply_snapshot(last_update_id, &bids, &asks);
+                if let (Some((bid, _)), Some((ask, _))) =
+                    (self.orderbook.best_bid(), self.orderbook.best_ask())
+                {
+                    self.lead_lag
+                        .on_quote(self.config.exchange, bid, ask, now_ms, now_ms);
+                }
                 let eff_usd = self.effective_whale_threshold_usd();
                 self.detector.seed_from_orderbook(
                     &self.orderbook,
@@ -219,6 +235,12 @@ impl AppState {
                     .apply_delta(first_update_id, final_update_id, &bids, &asks)
                 {
                     Ok(changes) => {
+                        if let (Some((bid, _)), Some((ask, _))) =
+                            (self.orderbook.best_bid(), self.orderbook.best_ask())
+                        {
+                            self.lead_lag
+                                .on_quote(self.config.exchange, bid, ask, now_ms, now_ms);
+                        }
                         if !changes.is_empty() {
                             let spoof_alerts = self.detector.on_depth_changes(
                                 &changes,
@@ -284,6 +306,19 @@ impl AppState {
                     let _ = self.recorder.record(ex_str, &sym_str, &trade_alert);
                 }
             }
+            MarketEvent::CrossExchangeQuote {
+                exchange,
+                symbol,
+                best_bid,
+                best_ask,
+                exchange_ts_ms,
+            } => {
+                if !symbol.eq_ignore_ascii_case(&sym_str) {
+                    return;
+                }
+                self.lead_lag
+                    .on_quote(exchange, best_bid, best_ask, exchange_ts_ms, now_ms);
+            }
             MarketEvent::Status(status) => {
                 self.status_message = status;
             }
@@ -324,6 +359,22 @@ impl AppState {
                     | KeyCode::Char('Q')
             ) {
                 self.show_telemetry_modal = false;
+            }
+            return None;
+        }
+
+        // Çapraz borsa Lead-Lag penceresi (`[x]`) açıksa girdi izolasyonu sağla
+        if self.show_lead_lag_modal {
+            if matches!(
+                key.code,
+                KeyCode::Char('x')
+                    | KeyCode::Char('X')
+                    | KeyCode::Esc
+                    | KeyCode::Enter
+                    | KeyCode::Char('q')
+                    | KeyCode::Char('Q')
+            ) {
+                self.show_lead_lag_modal = false;
             }
             return None;
         }
@@ -427,6 +478,10 @@ impl AppState {
                 self.show_telemetry_modal = !self.show_telemetry_modal;
                 None
             }
+            KeyCode::Char('x') | KeyCode::Char('X') => {
+                self.show_lead_lag_modal = !self.show_lead_lag_modal;
+                None
+            }
             KeyCode::Char(' ') => {
                 self.is_frozen = !self.is_frozen;
                 if self.is_frozen {
@@ -516,6 +571,7 @@ impl AppState {
     fn apply_symbol_switch(&mut self, new_symbol: String) -> Option<String> {
         self.orderbook.clear();
         self.detector.reset_all();
+        self.lead_lag.reset();
         self.status_message = format!(
             "[{}] Parite değiştirildi: {new_symbol} (Snapshot bekleniyor...)",
             self.config.exchange.as_str()
@@ -612,6 +668,7 @@ pub fn render_ui(frame: &mut Frame, app: &AppState) {
     } else {
         Color::Red
     };
+    let arb_badge = app.lead_lag.formatted_header_badge();
 
     let mut header_spans = vec![
         Span::styled(
@@ -658,6 +715,13 @@ pub fn render_ui(frame: &mut Frame, app: &AppState) {
         ),
         Span::raw(" ── "),
         Span::styled(
+            format!("[ {} ]", arb_badge),
+            Style::default()
+                .fg(Color::LightMagenta)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::raw(" ── "),
+        Span::styled(
             format!("[ {} ] ", latency_badge),
             Style::default().fg(badge_color).add_modifier(Modifier::BOLD),
         ),
@@ -685,6 +749,8 @@ pub fn render_ui(frame: &mut Frame, app: &AppState) {
         Span::raw(" CVD Sıfırla ─ "),
         Span::styled("[l]", Style::default().fg(Color::LightGreen).add_modifier(Modifier::BOLD)),
         Span::raw(" Telemetri ─ "),
+        Span::styled("[x]", Style::default().fg(Color::LightMagenta).add_modifier(Modifier::BOLD)),
+        Span::raw(" Lead-Lag ─ "),
         Span::styled("[Space]", Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
         Span::raw(if app.is_frozen { " Devam ─ " } else { " Dondur ─ " }),
         Span::styled("[?]", Style::default().fg(Color::LightCyan).add_modifier(Modifier::BOLD)),
@@ -719,6 +785,8 @@ pub fn render_ui(frame: &mut Frame, app: &AppState) {
         render_symbol_search_modal(frame, area, app);
     } else if app.show_help_modal {
         render_help_modal(frame, area, app);
+    } else if app.show_lead_lag_modal {
+        render_lead_lag_modal(frame, area, app);
     } else if app.show_telemetry_modal {
         render_telemetry_modal(frame, area, app);
     }
@@ -1144,6 +1212,10 @@ fn render_help_modal(frame: &mut Frame, area: Rect, app: &AppState) {
         Span::styled("Düşük Gecikmeli Telemetri & Tampon Sağlık Monitörü", Style::default().fg(Color::White)),
     ]));
     lines.push(Line::from(vec![
+        Span::styled("   • [x]      : ", Style::default().fg(Color::LightMagenta).add_modifier(Modifier::BOLD)),
+        Span::styled("Saat Kayması Kalibreli 4-Borsa Lead-Lag & Arbitraj Radarı", Style::default().fg(Color::White)),
+    ]));
+    lines.push(Line::from(vec![
         Span::styled("   • [w] / [r]: ", Style::default().fg(Color::LightRed).add_modifier(Modifier::BOLD)),
         Span::styled("Diske canlı anomali kaydı (CSV/JSONL) / Geçmişi Replay ile oynat", Style::default().fg(Color::White)),
     ]));
@@ -1301,6 +1373,189 @@ fn render_telemetry_modal(frame: &mut Frame, area: Rect, app: &AppState) {
         Span::styled(" │ • Durum:           ", Style::default().fg(Color::Gray)),
         Span::styled("🟢 HFT Senkronize", Style::default().fg(Color::Green).add_modifier(Modifier::BOLD)),
     ]));
+
+    let paragraph = Paragraph::new(lines).alignment(Alignment::Left);
+    frame.render_widget(paragraph, inner);
+}
+
+/// `[x]` tuşuna basıldığında açılan Saat Kayması Kalibreli 4-Borsa Lead-Lag ve Arbitraj Radarı (Modal Popup).
+fn render_lead_lag_modal(frame: &mut Frame, area: Rect, app: &AppState) {
+    let popup_width = area.width.min(88).max(52);
+    let popup_height = area.height.min(22).max(15);
+    let popup_area = Rect {
+        x: area.x + area.width.saturating_sub(popup_width) / 2,
+        y: area.y + area.height.saturating_sub(popup_height) / 2,
+        width: popup_width,
+        height: popup_height,
+    };
+
+    frame.render_widget(Clear, popup_area);
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(
+            Style::default()
+                .fg(Color::LightMagenta)
+                .add_modifier(Modifier::BOLD),
+        )
+        .title_top(Line::from(Span::styled(
+            format!(
+                " ⚡ SAAT KAYMASI KALİBRELİ 4-BORSA LEAD-LAG & ARBİTRAJ RADARI ({}) ",
+                app.config.symbol
+            ),
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        )))
+        .title_bottom(Line::from(Span::styled(
+            " [x] / [Esc] / [Enter] Kapat ── Ters Nedensellik Koruması (Δt_rel EMA) Aktif ",
+            Style::default().fg(Color::Gray),
+        )));
+
+    let inner = block.inner(popup_area);
+    frame.render_widget(block, popup_area);
+
+    let mut lines: Vec<Line> = Vec::new();
+    lines.push(Line::from(Span::styled(
+        " BORSA      │ EN İYİ ALIŞ (BID) │ EN İYİ SATIŞ (ASK) │ ORTA FİYAT   │ Δt_rel (EMA) │ ÖNCÜLÜK",
+        Style::default()
+            .fg(Color::Cyan)
+            .add_modifier(Modifier::BOLD),
+    )));
+    lines.push(Line::from(Span::styled(
+        " ───────────┼───────────────────┼────────────────────┼──────────────┼──────────────┼─────────",
+        Style::default().fg(Color::DarkGray),
+    )));
+
+    let exchanges = [
+        Exchange::Binance,
+        Exchange::Bybit,
+        Exchange::Okx,
+        Exchange::Coinbase,
+    ];
+    let summary = app.lead_lag.summary();
+
+    for ex in exchanges {
+        let is_leader = summary.map(|s| s.leader_exchange == ex).unwrap_or(false);
+        let is_active_ex = app.config.exchange == ex;
+
+        if let Some(state) = app.lead_lag.quote_for(ex) {
+            let row_style = if is_leader {
+                Style::default()
+                    .fg(Color::LightGreen)
+                    .add_modifier(Modifier::BOLD)
+            } else if is_active_ex {
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(Color::White)
+            };
+
+            let leader_tag = if is_leader { "👑" } else { "  " };
+            lines.push(Line::from(Span::styled(
+                format!(
+                    " {:<8}{} │ {:>17} │ {:>18} │ {:>12} │ {:>+9.1} ms │ {:>7}",
+                    ex.as_str(),
+                    leader_tag,
+                    format_price_with_commas(state.best_bid),
+                    format_price_with_commas(state.best_ask),
+                    format_price_with_commas(state.mid_price),
+                    state.clock_offset_ema_ms,
+                    state.lead_count
+                ),
+                row_style,
+            )));
+        } else {
+            lines.push(Line::from(Span::styled(
+                format!(
+                    " {:<10} │ {:>17} │ {:>18} │ {:>12} │ {:>12} │ {:>7}",
+                    ex.as_str(),
+                    "Bekleniyor...",
+                    "Bekleniyor...",
+                    "--",
+                    "--",
+                    "0"
+                ),
+                Style::default().fg(Color::DarkGray),
+            )));
+        }
+    }
+
+    lines.push(Line::from(Span::styled(
+        " ───────────┴───────────────────┴────────────────────┴──────────────┴──────────────┴─────────",
+        Style::default().fg(Color::DarkGray),
+    )));
+
+    if let Some(s) = summary {
+        lines.push(Line::from(vec![
+            Span::styled(
+                " • Orta Fiyat Makası (ΔP): ",
+                Style::default().fg(Color::Gray),
+            ),
+            Span::styled(
+                format!(
+                    "{} (+${:.2} / {:+.1} bps) vs {}",
+                    s.high_exchange.as_str(),
+                    s.spread_usd,
+                    s.spread_bps,
+                    s.low_exchange.as_str()
+                ),
+                Style::default()
+                    .fg(Color::LightMagenta)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]));
+
+        let arb_color = if s.direct_arb_usd > 0.0 {
+            Color::LightGreen
+        } else {
+            Color::Yellow
+        };
+        let arb_status = if s.direct_arb_usd > 0.0 {
+            format!(
+                "⚡ AÇIK ARBİTRAJ FIRSATI: +${:.2} ({} Al -> {} Sat)",
+                s.direct_arb_usd,
+                s.low_exchange.as_str(),
+                s.high_exchange.as_str()
+            )
+        } else {
+            format!(
+                "Doğrudan Makas (Best Bid - Best Ask): ${:.2} (Verimli Piyasa)",
+                s.direct_arb_usd
+            )
+        };
+        lines.push(Line::from(vec![
+            Span::styled(
+                " • Doğrudan Arbitraj:      ",
+                Style::default().fg(Color::Gray),
+            ),
+            Span::styled(arb_status, Style::default().fg(arb_color).add_modifier(Modifier::BOLD)),
+        ]));
+
+        lines.push(Line::from(vec![
+            Span::styled(
+                " • Kalibreli Fiyat Öncüsü: ",
+                Style::default().fg(Color::Gray),
+            ),
+            Span::styled(
+                format!(
+                    "👑 {} (Son İmpuls Avantajı: +{} ms | Senkronize Borsa: {}/4)",
+                    s.leader_exchange.as_str(),
+                    s.lead_advantage_ms,
+                    s.active_exchange_count
+                ),
+                Style::default()
+                    .fg(Color::LightCyan)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]));
+    } else {
+        lines.push(Line::from(Span::styled(
+            " ⏳ Çapraz borsa makas analizi için en az 2 borsadan canlı BBO verisi bekleniyor...",
+            Style::default().fg(Color::Yellow),
+        )));
+    }
 
     let paragraph = Paragraph::new(lines).alignment(Alignment::Left);
     frame.render_widget(paragraph, inner);
@@ -1815,5 +2070,73 @@ mod tests {
         let found = buffer.content.iter().any(|c| c.symbol() == "H" || c.symbol() == "M");
         assert!(found, "HFT Market Maker hücreleri çizilmiş olmalı");
         assert!(rendered_text.contains("92"), "Güven skoru çizilmiş olmalı");
+    }
+
+    #[test]
+    fn test_lead_lag_modal_toggle_isolation_and_render() {
+        let mut app = AppState::new(AppConfig::default());
+        assert!(!app.show_lead_lag_modal);
+
+        // 1. İki borsadan çapraz BBO kotasyonu besle
+        app.handle_market_event(
+            MarketEvent::CrossExchangeQuote {
+                exchange: Exchange::Coinbase,
+                symbol: "BTCUSDT".to_string(),
+                best_bid: 68_000.0,
+                best_ask: 68_002.0,
+                exchange_ts_ms: 10_000,
+            },
+            10_120,
+            "12:00:10.120",
+        );
+        app.handle_market_event(
+            MarketEvent::CrossExchangeQuote {
+                exchange: Exchange::Bybit,
+                symbol: "BTCUSDT".to_string(),
+                best_bid: 68_014.0,
+                best_ask: 68_016.0,
+                exchange_ts_ms: 10_000,
+            },
+            10_040,
+            "12:00:10.040",
+        );
+
+        let badge = app.lead_lag.formatted_header_badge();
+        assert!(badge.contains("Arb Makası: Bybit +$14.00"));
+
+        // 2. [x] tuşuyla Lead-Lag modalını aç
+        app.handle_key_event(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
+        assert!(app.show_lead_lag_modal);
+
+        // Modal açıkken diğer kısayollar (örn. 's' sembol değiştirme) izole edilmeli
+        let prev_sym = app.config.symbol.clone();
+        assert!(app
+            .handle_key_event(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE))
+            .is_none());
+        assert_eq!(app.config.symbol, prev_sym);
+        assert!(app.show_lead_lag_modal);
+
+        // 3. Modal açıkken çizim doğrulaması
+        let backend = TestBackend::new(160, 32);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| render_ui(frame, &app))
+            .expect("Lead-Lag modalı hatasız çizilmeli");
+
+        let buffer = terminal.backend().buffer();
+        let mut rendered_text = String::new();
+        for y in 0..buffer.area.height {
+            for x in 0..buffer.area.width {
+                rendered_text.push_str(buffer[(x, y)].symbol());
+            }
+            rendered_text.push('\n');
+        }
+        assert!(rendered_text.contains("LEAD-LAG & ARBİTRAJ RADARI"));
+        assert!(rendered_text.contains("BYBIT"));
+        assert!(rendered_text.contains("COINBASE"));
+
+        // 4. [x] ile modalı kapat
+        app.handle_key_event(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
+        assert!(!app.show_lead_lag_modal);
     }
 }
