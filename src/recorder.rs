@@ -7,7 +7,10 @@ use std::{
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::detector::{format_usd_compact, AnomalyKind, AnomalyRecord, Side, WhaleFingerprint, WhaleSignatureKind};
+use crate::detector::{
+    format_usd_compact, AnomalyKind, AnomalyRecord, KellyCompoundingVault, Side, SniperTradePlan,
+    WhaleFingerprint, WhaleSignatureKind,
+};
 
 /// Varsayılan CSV anomali kayıt dosyası yolu.
 pub const DEFAULT_CSV_LOG_PATH: &str = "logs/anomalies.csv";
@@ -15,8 +18,414 @@ pub const DEFAULT_CSV_LOG_PATH: &str = "logs/anomalies.csv";
 /// Varsayılan JSONL (Replay) anomali kayıt dosyası yolu.
 pub const DEFAULT_JSONL_LOG_PATH: &str = "logs/anomalies.jsonl";
 
+/// Faz 25: Varsayılan 60 günlük 2x bileşik kasa ve işlem bileti günlüğü CSV yolu.
+pub const DEFAULT_COMPOUNDING_JOURNAL_PATH: &str = "logs/compounding_journal.csv";
+
 /// CSV dosyası başlık satırı.
 const CSV_HEADER: &str = "timestamp,exchange,symbol,anomaly_type,side,price,primary_qty,secondary_qty,notional_usd,duration_ms,fill_rate_pct,headline,signature,confidence_pct\n";
+
+/// Faz 25: 60 günlük 2x bileşik büyüme günlüğü (`compounding_journal.csv`) başlık satırı.
+const COMPOUNDING_JOURNAL_HEADER: &str = "timestamp,day,exchange,symbol,direction,entry_price,initial_stop,tp1_price,tp2_price,close_reason,position_size_usd,tp1_locked_net_usd,tp2_net_usd,total_net_pnl_usd,equity_before_usd,equity_after_usd,growth_pct,progress_2x_pct\n";
+
+/// Faz 25: Parçalı Kâr Kilitleyen (`%50 TP1 + Breakeven`) İşlem Biletinin yaşam döngüsü aşaması (`[g]`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SniperTicketStage {
+    /// 1. Kademe: Pozisyonun `%100`'ü açık, `TP1` (`1.5R - 2.0R`) kuyruk korumalı dolumu bekleniyor.
+    Stage1FullPosition,
+    /// 2. Kademe: `TP1`'de `%50` net kâr cebimize kilitlendi; kalan `%50`'nin stopu `Giriş + Komisyon (Tam Risk-Free Breakeven)` noktasına çekildi!
+    Stage2ScaleOutBreakeven,
+    /// Pozisyon tamamen kapatıldı ve bileşik kasa günlüğüne işlendi.
+    Closed,
+}
+
+impl SniperTicketStage {
+    pub fn label_tr(&self) -> &'static str {
+        match self {
+            SniperTicketStage::Stage1FullPosition => {
+                "1. KADEME (%100 AÇIK) — TP1 (%50 Kâr Kilidi) Bekleniyor"
+            }
+            SniperTicketStage::Stage2ScaleOutBreakeven => {
+                "🔥 2. KADEME (%50 TP1 KİLİTLENDİ) — Kalan %50 Risk-Free Breakeven Stopta!"
+            }
+            SniperTicketStage::Closed => "✅ KAPANDI (Bileşik Kasaya İşlendi)",
+        }
+    }
+}
+
+/// Faz 25: İşlem biletinin kapanış nedeni.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TicketCloseReason {
+    /// Hem `%50 TP1` hem de kalan `%50 TP2` tam hedeften kârla kapandı (`3.0R+`).
+    Tp2FullTargetHit,
+    /// `%50 TP1` net kârla kilitlendikten sonra fiyat geri döndü ve kalan `%50` `Giriş+Komisyon` (Breakeven) stopundan `$0` zararla korundu!
+    Tp1LockedThenBreakevenStop,
+    /// `TP1` görülmeden doğrudan ilk Stop-Loss seviyesinde kapandı.
+    InitialStopLossHit,
+    /// Kullanıcı tarafından `[g]` ekranından manuel kapatıldı.
+    ManualClose,
+}
+
+impl TicketCloseReason {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            TicketCloseReason::Tp2FullTargetHit => "TP1_AND_TP2_FULL_WIN",
+            TicketCloseReason::Tp1LockedThenBreakevenStop => "TP1_LOCKED_BREAKEVEN_SAVED",
+            TicketCloseReason::InitialStopLossHit => "INITIAL_STOP_LOSS",
+            TicketCloseReason::ManualClose => "MANUAL_CLOSE",
+        }
+    }
+
+    pub fn label_tr(&self) -> &'static str {
+        match self {
+            TicketCloseReason::Tp2FullTargetHit => "🎯 TP1 (%50) + TP2 (%50) TAM HEDEF",
+            TicketCloseReason::Tp1LockedThenBreakevenStop => {
+                "🛡️ %50 TP1 KÂRI KORUNDU (Kalan %50 Breakeven Stop)"
+            }
+            TicketCloseReason::InitialStopLossHit => "🛑 İLK STOP-LOSS (Kontrollü Risk)",
+            TicketCloseReason::ManualClose => "✋ MANUEL KAPANIŞ",
+        }
+    }
+}
+
+/// Faz 25: `logs/compounding_journal.csv` dosyasına yazılan ve 60 günlük `2x` (`$100 -> $200`) eğrisini besleyen işlem kaydı.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CompoundingJournalEntry {
+    pub timestamp: String,
+    pub day: u32,
+    pub exchange: String,
+    pub symbol: String,
+    pub direction: Side,
+    pub entry_price: f64,
+    pub initial_stop: f64,
+    pub tp1_price: f64,
+    pub tp2_price: f64,
+    pub close_reason: TicketCloseReason,
+    pub position_size_usd: f64,
+    pub tp1_locked_net_usd: f64,
+    pub tp2_net_usd: f64,
+    pub total_net_pnl_usd: f64,
+    pub equity_before_usd: f64,
+    pub equity_after_usd: f64,
+    pub growth_pct: f64,
+    pub progress_2x_pct: f64,
+}
+
+impl CompoundingJournalEntry {
+    pub fn to_csv_row(&self) -> String {
+        format!(
+            "{},{},{},{},{},{:.6},{:.6},{:.6},{:.6},{},{:.2},{:.4},{:.4},{:.4},{:.2},{:.2},{:.2},{:.1}\n",
+            self.timestamp,
+            self.day,
+            self.exchange,
+            self.symbol,
+            self.direction.as_str(),
+            self.entry_price,
+            self.initial_stop,
+            self.tp1_price,
+            self.tp2_price,
+            self.close_reason.as_str(),
+            self.position_size_usd,
+            self.tp1_locked_net_usd,
+            self.tp2_net_usd,
+            self.total_net_pnl_usd,
+            self.equity_before_usd,
+            self.equity_after_usd,
+            self.growth_pct,
+            self.progress_2x_pct,
+        )
+    }
+}
+
+/// Faz 25: Kuyruk Korumalı ve Parçalı Kâr Kilitleyen (`Scale-Out %50 TP1 + Risk-Free Breakeven`) İşlem Bileti (`[g]`).
+///
+/// İğne değmesini dolum sanan kağıt üstü yanılsamaları önlemek için `TP1` ve `TP2` seviyelerinin
+/// `fill_buffer_bps` (varsayılan `2.5 bps`) komisyon/kayma payıyla geçilmesini şart koşar.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GuidedSniperTicket {
+    pub exchange: String,
+    pub symbol: String,
+    pub direction: Side,
+    pub entry_price: f64,
+    pub initial_stop_loss: f64,
+    /// Aktif Stop-Loss: 1. kademede `initial_stop_loss`, `TP1` alındıktan sonra `breakeven_stop_price`!
+    pub active_stop_loss: f64,
+    /// `Giriş + Komisyon` tam başabaş (Risk-Free Breakeven) stop fiyatı
+    pub breakeven_stop_price: f64,
+    pub tp1_price: f64,
+    pub tp2_price: f64,
+    pub position_size_usd: f64,
+    /// Kalan açık pozisyon oranı (`1.0` -> `0.5` -> `0.0`)
+    pub remaining_fraction: f64,
+    /// Çift yönlü komisyon + kayma oranı (`bps`, varsayılan `7.0 bps`)
+    pub roundtrip_fee_bps: f64,
+    /// Limit emrin gerçekten dolduğunu doğrulayan iğne koruması (`bps`, varsayılan `2.5 bps`)
+    pub fill_buffer_bps: f64,
+    pub stage: SniperTicketStage,
+    /// 1. Kademede (`TP1`) realize edilip cebimize kilitlenen `%50` net kâr (`USD`)
+    pub tp1_realized_net_usd: f64,
+    /// 2. Kademede (`TP2` veya Breakeven/Stop) kalan `%50`'den realize edilen net PnL (`USD`)
+    pub tp2_realized_net_usd: f64,
+    pub last_mark_price: f64,
+    pub opened_at_ms: u64,
+    pub close_reason: Option<TicketCloseReason>,
+}
+
+impl GuidedSniperTicket {
+    /// Yeni bir Parçalı Kâr Kilitleyen (`%50 TP1 + Breakeven`) işlem bileti oluşturur.
+    pub fn new(
+        exchange: impl Into<String>,
+        symbol: impl Into<String>,
+        direction: Side,
+        entry_price: f64,
+        initial_stop_loss: f64,
+        tp1_price: f64,
+        tp2_price: f64,
+        position_size_usd: f64,
+        roundtrip_fee_bps: f64,
+        now_ms: u64,
+    ) -> Self {
+        let safe_entry = entry_price.max(1e-8);
+        let fee_ratio = (roundtrip_fee_bps.max(2.0)) / 10_000.0;
+        // Tam Risk-Free Breakeven = Giriş + Komisyon
+        let breakeven_stop_price = match direction {
+            Side::Bid => safe_entry * (1.0 + fee_ratio),
+            Side::Ask => safe_entry * (1.0 - fee_ratio),
+        };
+
+        Self {
+            exchange: exchange.into(),
+            symbol: symbol.into(),
+            direction,
+            entry_price: safe_entry,
+            initial_stop_loss,
+            active_stop_loss: initial_stop_loss,
+            breakeven_stop_price,
+            tp1_price,
+            tp2_price,
+            position_size_usd: position_size_usd.max(10.0),
+            remaining_fraction: 1.0,
+            roundtrip_fee_bps: roundtrip_fee_bps.max(2.0),
+            fill_buffer_bps: 2.5,
+            stage: SniperTicketStage::Stage1FullPosition,
+            tp1_realized_net_usd: 0.0,
+            tp2_realized_net_usd: 0.0,
+            last_mark_price: safe_entry,
+            opened_at_ms: now_ms,
+            close_reason: None,
+        }
+    }
+
+    /// Faz 21 `SniperTradePlan` üzerinden doğrudan işlem bileti başlatır.
+    pub fn from_sniper_plan(
+        exchange: impl Into<String>,
+        symbol: impl Into<String>,
+        plan: &SniperTradePlan,
+        position_size_usd: f64,
+        roundtrip_fee_bps: f64,
+        now_ms: u64,
+    ) -> Self {
+        Self::new(
+            exchange,
+            symbol,
+            plan.direction,
+            plan.entry_price,
+            plan.stop_loss_price,
+            plan.tp1_price,
+            plan.tp2_price,
+            position_size_usd,
+            roundtrip_fee_bps,
+            now_ms,
+        )
+    }
+
+    /// `TP1` limit emrinin sadece iğne değmesiyle değil, komisyon/kayma tamponuyla (`fill_buffer_bps`)
+    /// gerçekten dolduğunu doğrulayan tetik fiyatı.
+    pub fn tp1_fill_trigger_price(&self) -> f64 {
+        let buf = self.fill_buffer_bps / 10_000.0;
+        match self.direction {
+            Side::Bid => self.tp1_price * (1.0 + buf),
+            Side::Ask => self.tp1_price * (1.0 - buf),
+        }
+    }
+
+    /// `TP2` limit emrinin komisyon/kayma tamponuyla (`fill_buffer_bps`) dolum tetik fiyatı.
+    pub fn tp2_fill_trigger_price(&self) -> f64 {
+        let buf = self.fill_buffer_bps / 10_000.0;
+        match self.direction {
+            Side::Bid => self.tp2_price * (1.0 + buf),
+            Side::Ask => self.tp2_price * (1.0 - buf),
+        }
+    }
+
+    /// Belirtilen çıkış fiyatı ve pozisyon dilimi (`notional_usd`) için komisyon düşülmüş net PnL (`USD`) hesaplar.
+    fn calc_slice_net_pnl_usd(&self, exit_price: f64, slice_notional_usd: f64) -> f64 {
+        let raw_move_ratio = match self.direction {
+            Side::Bid => (exit_price - self.entry_price) / self.entry_price,
+            Side::Ask => (self.entry_price - exit_price) / self.entry_price,
+        };
+        let fee_ratio = self.roundtrip_fee_bps / 10_000.0;
+        slice_notional_usd * (raw_move_ratio - fee_ratio)
+    }
+
+    /// Açık kalan pozisyonun anlık (`last_mark_price`) gerçekleşmemiş net PnL değerini (`USD`) döndürür.
+    pub fn unrealized_net_pnl_usd(&self) -> f64 {
+        if self.stage == SniperTicketStage::Closed || self.remaining_fraction <= 0.0 {
+            return 0.0;
+        }
+        let open_notional = self.position_size_usd * self.remaining_fraction;
+        self.calc_slice_net_pnl_usd(self.last_mark_price, open_notional)
+    }
+
+    /// Kilitlenmiş `TP1` kârı + açık/kapanmış `TP2` net PnL toplamını (`USD`) döndürür.
+    pub fn total_net_pnl_usd(&self) -> f64 {
+        if self.stage == SniperTicketStage::Closed {
+            self.tp1_realized_net_usd + self.tp2_realized_net_usd
+        } else {
+            self.tp1_realized_net_usd + self.unrealized_net_pnl_usd()
+        }
+    }
+
+    /// Canlı işlem fiyatını (`mark_price`) değerlendirir:
+    /// - 1. Kademede `TP1` kuyruk korumalı tetik geçildiyse pozisyonun `%50`'sini net kârla kapatır
+    ///   ve kalan `%50`'nin stopunu `Giriş + Komisyon (Tam Risk-Free Breakeven)` seviyesine çeker.
+    /// - 2. Kademede fiyat geri dönerse kalan `%50` Breakeven stopta `$0.00` zararla kapanır (`TP1` kârı %100 korunur),
+    ///   `TP2` geçilirse kalan `%50` de `TP2` kârıyla kapatılır.
+    /// - Pozisyon tamamen kapandıysa `Some(TicketCloseReason)` döndürür.
+    pub fn on_price_tick(&mut self, mark_price: f64) -> Option<TicketCloseReason> {
+        if !mark_price.is_finite() || mark_price <= 0.0 || self.stage == SniperTicketStage::Closed {
+            return None;
+        }
+        self.last_mark_price = mark_price;
+
+        if self.stage == SniperTicketStage::Stage1FullPosition {
+            // 1. Önce İlk Stop-Loss kontrolü
+            let hit_initial_sl = match self.direction {
+                Side::Bid => mark_price <= self.active_stop_loss,
+                Side::Ask => mark_price >= self.active_stop_loss,
+            };
+            if hit_initial_sl {
+                let net_loss =
+                    self.calc_slice_net_pnl_usd(self.active_stop_loss, self.position_size_usd);
+                self.tp1_realized_net_usd = 0.0;
+                self.tp2_realized_net_usd = net_loss;
+                self.remaining_fraction = 0.0;
+                self.stage = SniperTicketStage::Closed;
+                self.close_reason = Some(TicketCloseReason::InitialStopLossHit);
+                return self.close_reason;
+            }
+
+            // 2. TP1 Kuyruk Korumalı (%50 Scale-Out) Dolum Kontrolü
+            let tp1_trigger = self.tp1_fill_trigger_price();
+            let hit_tp1 = match self.direction {
+                Side::Bid => mark_price >= tp1_trigger,
+                Side::Ask => mark_price <= tp1_trigger,
+            };
+            if hit_tp1 {
+                let half_notional = self.position_size_usd * 0.5;
+                self.tp1_realized_net_usd = self.calc_slice_net_pnl_usd(self.tp1_price, half_notional);
+                self.remaining_fraction = 0.5;
+                self.active_stop_loss = self.breakeven_stop_price;
+                self.stage = SniperTicketStage::Stage2ScaleOutBreakeven;
+
+                // Aynı fiyat adımı TP2 tetiğini de geçtiyse kalan %50'yi de TP2'den kapat
+                let tp2_trigger = self.tp2_fill_trigger_price();
+                let hit_tp2 = match self.direction {
+                    Side::Bid => mark_price >= tp2_trigger,
+                    Side::Ask => mark_price <= tp2_trigger,
+                };
+                if hit_tp2 {
+                    self.tp2_realized_net_usd =
+                        self.calc_slice_net_pnl_usd(self.tp2_price, half_notional);
+                    self.remaining_fraction = 0.0;
+                    self.stage = SniperTicketStage::Closed;
+                    self.close_reason = Some(TicketCloseReason::Tp2FullTargetHit);
+                    return self.close_reason;
+                }
+                return None;
+            }
+        } else if self.stage == SniperTicketStage::Stage2ScaleOutBreakeven {
+            let half_notional = self.position_size_usd * 0.5;
+
+            // 1. Kalan %50 için Tam Risk-Free Breakeven (Giriş + Komisyon) Stop kontrolü
+            let hit_breakeven_sl = match self.direction {
+                Side::Bid => mark_price <= self.active_stop_loss,
+                Side::Ask => mark_price >= self.active_stop_loss,
+            };
+            if hit_breakeven_sl {
+                // Giriş + Komisyon seviyesinde kapandığı için kalan %50 net 0.0$ yazar; TP1 kârı %100 cepte kalır!
+                self.tp2_realized_net_usd = 0.0;
+                self.remaining_fraction = 0.0;
+                self.stage = SniperTicketStage::Closed;
+                self.close_reason = Some(TicketCloseReason::Tp1LockedThenBreakevenStop);
+                return self.close_reason;
+            }
+
+            // 2. Kalan %50 için TP2 Kuyruk Korumalı Dolum Kontrolü
+            let tp2_trigger = self.tp2_fill_trigger_price();
+            let hit_tp2 = match self.direction {
+                Side::Bid => mark_price >= tp2_trigger,
+                Side::Ask => mark_price <= tp2_trigger,
+            };
+            if hit_tp2 {
+                self.tp2_realized_net_usd =
+                    self.calc_slice_net_pnl_usd(self.tp2_price, half_notional);
+                self.remaining_fraction = 0.0;
+                self.stage = SniperTicketStage::Closed;
+                self.close_reason = Some(TicketCloseReason::Tp2FullTargetHit);
+                return self.close_reason;
+            }
+        }
+
+        None
+    }
+
+    /// Açık pozisyonu anlık fiyattan (`last_mark_price`) manuel kapatır.
+    pub fn close_manually(&mut self) -> Option<TicketCloseReason> {
+        if self.stage == SniperTicketStage::Closed {
+            return None;
+        }
+        let open_notional = self.position_size_usd * self.remaining_fraction;
+        self.tp2_realized_net_usd = self.calc_slice_net_pnl_usd(self.last_mark_price, open_notional);
+        self.remaining_fraction = 0.0;
+        self.stage = SniperTicketStage::Closed;
+        self.close_reason = Some(TicketCloseReason::ManualClose);
+        self.close_reason
+    }
+}
+
+/// Faz 25: Başlangıç sermayesinden `2x` (`+100%`) hedefine olan bileşik (logaritmik) tamamlanma yüzdesini hesaplar.
+///
+/// Örn: `$100.00 -> $128.40 (+%28.4)` için $\ln(1.284) / \ln(2.0) \approx \%36.0$ döndürür.
+pub fn calculate_2x_compound_progress_pct(initial_equity: f64, current_equity: f64) -> f64 {
+    if !initial_equity.is_finite()
+        || !current_equity.is_finite()
+        || initial_equity <= 0.0
+        || current_equity <= initial_equity
+    {
+        return 0.0;
+    }
+    let ratio = current_equity / initial_equity;
+    ((ratio.ln() / std::f64::consts::LN_2) * 100.0).clamp(0.0, 100.0)
+}
+
+/// Faz 25: Üst barda ve `[k]`/`[g]` ekranlarında gösterilen 60 günlük `2x` bileşik büyüme rozetini üretir:
+/// `💰 Kasa: $100.00 ──► $128.40 (+%28.4) │ 2x Hedef: %36 Tamamlandı (Gün 18/60)`
+pub fn format_compounding_curve_banner(vault: &KellyCompoundingVault, active_day: u32) -> String {
+    let growth_pct = vault.total_growth_pct();
+    let progress_pct =
+        calculate_2x_compound_progress_pct(vault.initial_equity_usd, vault.current_equity_usd);
+    let clamped_day = active_day.clamp(1, vault.target_days_2x);
+    let sign = if growth_pct >= 0.0 { "+" } else { "" };
+    format!(
+        "💰 Kasa: ${:.2} ──► ${:.2} ({sign}%{:.1}) │ 2x Hedef: %{:.0} Tamamlandı (Gün {}/{})",
+        vault.initial_equity_usd,
+        vault.current_equity_usd,
+        growth_pct,
+        progress_pct.round(),
+        clamped_day,
+        vault.target_days_2x,
+    )
+}
 
 /// Canlı oturum boyunca yakalanan anomalilerin kümülatif istatistik özeti.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -269,14 +678,22 @@ impl PersistedAnomalyEntry {
     }
 }
 
-/// Gerçek zamanlı CSV / JSONL anomali kaydedicisi ve Geri Sarma (Replay) yöneticisi.
+/// Gerçek zamanlı CSV / JSONL anomali kaydedicisi, Geri Sarma (Replay) ve 60 Günlük 2x İşlem Bileti Günlüğü (`[g]`) yöneticisi.
 #[derive(Debug, Clone)]
 pub struct AnomalyRecorder {
     pub enabled: bool,
     pub csv_path: PathBuf,
     pub jsonl_path: PathBuf,
+    /// Faz 25: 60 günlük 2x bileşik kasa günlüğü (`logs/compounding_journal.csv`) dosya yolu
+    pub compounding_journal_path: PathBuf,
     pub stats: SessionStats,
     pub persisted_count: usize,
+    /// Faz 25: `[g]` ekranında takip edilen aktif Parçalı Kâr Kilitleyen (`%50 TP1 + Breakeven`) işlem bileti
+    pub active_ticket: Option<GuidedSniperTicket>,
+    /// Faz 25: Oturum boyunca tamamlanan işlem bileti kayıtları
+    pub journal_entries: Vec<CompoundingJournalEntry>,
+    /// Faz 25: 60 günlük `2x` (`$100 -> $200`) bileşik büyüme takvimindeki aktif gün (`1..=60`)
+    pub active_compounding_day: u32,
 }
 
 impl Default for AnomalyRecorder {
@@ -293,19 +710,32 @@ impl AnomalyRecorder {
             enabled: !cfg!(test),
             csv_path: PathBuf::from(DEFAULT_CSV_LOG_PATH),
             jsonl_path: PathBuf::from(DEFAULT_JSONL_LOG_PATH),
+            compounding_journal_path: PathBuf::from(DEFAULT_COMPOUNDING_JOURNAL_PATH),
             stats: SessionStats::default(),
             persisted_count: 0,
+            active_ticket: None,
+            journal_entries: Vec::new(),
+            active_compounding_day: 1,
         }
     }
 
     /// Özel dosya yolları ile aktif bir kaydedici oluşturur.
     pub fn with_paths(csv_path: impl Into<PathBuf>, jsonl_path: impl Into<PathBuf>) -> Self {
+        let csv_p: PathBuf = csv_path.into();
+        let journal_p = csv_p
+            .parent()
+            .map(|p| p.join("compounding_journal.csv"))
+            .unwrap_or_else(|| PathBuf::from(DEFAULT_COMPOUNDING_JOURNAL_PATH));
         Self {
             enabled: true,
-            csv_path: csv_path.into(),
+            csv_path: csv_p,
             jsonl_path: jsonl_path.into(),
+            compounding_journal_path: journal_p,
             stats: SessionStats::default(),
             persisted_count: 0,
+            active_ticket: None,
+            journal_entries: Vec::new(),
+            active_compounding_day: 1,
         }
     }
 
@@ -313,6 +743,114 @@ impl AnomalyRecorder {
     pub fn toggle(&mut self) -> bool {
         self.enabled = !self.enabled;
         self.enabled
+    }
+
+    /// Faz 25: Tamamlanan bir `GuidedSniperTicket` işlemini `KellyCompoundingVault` kasasına işler,
+    /// `CompoundingJournalEntry` üretir ve kayıt aktifse `logs/compounding_journal.csv` dosyasına yazar.
+    pub fn finalize_closed_ticket(
+        &mut self,
+        ticket: &GuidedSniperTicket,
+        vault: &mut KellyCompoundingVault,
+        timestamp: &str,
+    ) -> Result<CompoundingJournalEntry> {
+        let close_reason = ticket
+            .close_reason
+            .unwrap_or(TicketCloseReason::ManualClose);
+        let equity_before_usd = vault.current_equity_usd;
+        let total_net_pnl_usd = ticket.total_net_pnl_usd();
+
+        vault.record_trade_outcome(total_net_pnl_usd);
+
+        let equity_after_usd = vault.current_equity_usd;
+        let growth_pct = vault.total_growth_pct();
+        let progress_2x_pct =
+            calculate_2x_compound_progress_pct(vault.initial_equity_usd, equity_after_usd);
+
+        let entry = CompoundingJournalEntry {
+            timestamp: timestamp.to_string(),
+            day: self.active_compounding_day.clamp(1, vault.target_days_2x),
+            exchange: ticket.exchange.clone(),
+            symbol: ticket.symbol.clone(),
+            direction: ticket.direction,
+            entry_price: ticket.entry_price,
+            initial_stop: ticket.initial_stop_loss,
+            tp1_price: ticket.tp1_price,
+            tp2_price: ticket.tp2_price,
+            close_reason,
+            position_size_usd: ticket.position_size_usd,
+            tp1_locked_net_usd: ticket.tp1_realized_net_usd,
+            tp2_net_usd: ticket.tp2_realized_net_usd,
+            total_net_pnl_usd,
+            equity_before_usd,
+            equity_after_usd,
+            growth_pct,
+            progress_2x_pct,
+        };
+
+        if self.journal_entries.len() >= 100 {
+            self.journal_entries.remove(0);
+        }
+        self.journal_entries.push(entry.clone());
+
+        if self.enabled {
+            self.append_compounding_journal(&entry)?;
+        }
+
+        Ok(entry)
+    }
+
+    /// Faz 25: Canlı fiyat (`mark_price`) ile aktif işlem biletini günceller;
+    /// pozisyon kapandıysa otomatik olarak kasaya ve `logs/compounding_journal.csv` günlüğüne işler.
+    pub fn on_price_tick_ticket(
+        &mut self,
+        symbol: &str,
+        mark_price: f64,
+        vault: &mut KellyCompoundingVault,
+        timestamp: &str,
+    ) -> Option<CompoundingJournalEntry> {
+        let should_finalize = if let Some(ticket) = self.active_ticket.as_mut() {
+            if !ticket.symbol.eq_ignore_ascii_case(symbol) {
+                return None;
+            }
+            ticket.on_price_tick(mark_price).is_some()
+        } else {
+            false
+        };
+
+        if should_finalize {
+            if let Some(closed_ticket) = self.active_ticket.take() {
+                return self
+                    .finalize_closed_ticket(&closed_ticket, vault, timestamp)
+                    .ok();
+            }
+        }
+        None
+    }
+
+    fn append_compounding_journal(&self, entry: &CompoundingJournalEntry) -> Result<()> {
+        if let Some(parent) = self.compounding_journal_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+
+        let needs_header = !self.compounding_journal_path.exists()
+            || fs::metadata(&self.compounding_journal_path)
+                .map(|m| m.len() == 0)
+                .unwrap_or(true);
+
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.compounding_journal_path)
+            .context("compounding_journal.csv dosyası açılamadı")?;
+
+        if needs_header {
+            file.write_all(COMPOUNDING_JOURNAL_HEADER.as_bytes())?;
+        }
+        let row = entry.to_csv_row();
+        file.write_all(row.as_bytes())?;
+        Ok(())
     }
 
     /// Yakalanan bir anomaliyi oturum istatistiklerine işler ve kayıt aktifse CSV + JSONL dosyalarına yazar.
@@ -499,6 +1037,77 @@ mod tests {
             csv_row.contains(r#""⚖️ ANİ ""OBI"" KAYMASI; TEST""#),
             "CSV çift tırnak ve virgül kaçırma (escaping) kurallarına uymalı"
         );
+    }
+
+    #[test]
+    fn test_guided_sniper_ticket_scale_out_tp1_breakeven_and_compounding_journal_csv() {
+        let unique_suffix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let temp_dir = std::env::temp_dir().join(format!("spoofhound_journal_test_{unique_suffix}"));
+        let csv_path = temp_dir.join("anomalies.csv");
+        let jsonl_path = temp_dir.join("anomalies.jsonl");
+
+        let mut recorder = AnomalyRecorder::with_paths(&csv_path, &jsonl_path);
+        recorder.active_compounding_day = 18;
+        let mut vault = KellyCompoundingVault::new(100.0);
+
+        // Senaryo 1: TP1 (%50) alınır, ardından fiyat geri dönüp Breakeven Stop olur -> Kâr zarara dönmez!
+        let mut ticket1 = GuidedSniperTicket::new(
+            "BINANCE",
+            "BTCUSDT",
+            Side::Bid,
+            68_000.0,
+            67_800.0,
+            68_400.0,
+            68_800.0,
+            300.0,
+            7.0,
+            1_000,
+        );
+        // Sadece iğne değmesi (fill_buffer_bps = 2.5 bps -> tetik ~68,417.10) henüz TP1'i doldurmamalı!
+        assert_eq!(ticket1.on_price_tick(68_400.0), None);
+        assert_eq!(ticket1.stage, SniperTicketStage::Stage1FullPosition);
+
+        // Kuyruk korumalı TP1 tetiği geçildiğinde %50 kâr kilitlenmeli ve stop Giriş+Komisyon (Breakeven) olmalı!
+        assert_eq!(ticket1.on_price_tick(68_425.0), None);
+        assert_eq!(ticket1.stage, SniperTicketStage::Stage2ScaleOutBreakeven);
+        assert!((ticket1.remaining_fraction - 0.5).abs() < 1e-6);
+        assert!(ticket1.tp1_realized_net_usd > 0.70);
+        assert!(ticket1.active_stop_loss > ticket1.entry_price);
+
+        // Fiyat geri dönüp Giriş+Komisyon (Breakeven) seviyesine çarptığında kalan %50 $0.00 zararla kapanmalı!
+        let reason1 = ticket1.on_price_tick(ticket1.breakeven_stop_price - 1.0);
+        assert_eq!(
+            reason1,
+            Some(TicketCloseReason::Tp1LockedThenBreakevenStop)
+        );
+        assert_eq!(ticket1.tp2_realized_net_usd, 0.0);
+        assert!(
+            ticket1.total_net_pnl_usd() > 0.70,
+            "TP1'de kilitlenen %50 kâr geri dönüşte %100 korunmalı!"
+        );
+
+        let entry1 = recorder
+            .finalize_closed_ticket(&ticket1, &mut vault, "12:10:00.000")
+            .expect("Bileşik kasa günlüğüne yazılmalı");
+        assert!(entry1.equity_after_usd > 100.70);
+
+        // Senaryo 2: 60 günlük 2x eğrisi rozeti doğrulaması ($100.00 -> $128.40 = +%28.4, %36 2x Hedef)
+        vault.current_equity_usd = 128.40;
+        let banner = format_compounding_curve_banner(&vault, 18);
+        assert_eq!(
+            banner,
+            "💰 Kasa: $100.00 ──► $128.40 (+%28.4) │ 2x Hedef: %36 Tamamlandı (Gün 18/60)"
+        );
+
+        let journal_csv = fs::read_to_string(&recorder.compounding_journal_path)
+            .expect("compounding_journal.csv okunabilmeli");
+        assert!(journal_csv.starts_with("timestamp,day,exchange,symbol,direction"));
+        assert!(journal_csv.contains("TP1_LOCKED_BREAKEVEN_SAVED"));
+
+        let _ = fs::remove_dir_all(&temp_dir);
     }
 }
 

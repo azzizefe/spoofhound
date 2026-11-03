@@ -452,11 +452,11 @@ Aşağıdaki **5 yeni faz (Faz 21 – Faz 25)**, mevcut sıfır gecikmeli HFT mi
 ## 🎫 Faz 25: Parçalı Kâr Kilitleyen (`%50 TP1 + Breakeven`) İşlem Bileti ve 60 Günlük 2x Eğrisi (`[g]` Kısayolu)
 > **⚠️ Acımasız Kuant Eleştirisi (İlk Tasarımın Kusuru ve Batırma Riski):**
 > *`TP1`'de kârın yarısını cebine koymadan doğrudan `TP2` bekleyen trader'ların `%80`'i, fiyat geri döndüğünde kârlı işlemi zararla kapatır!* Ayrıca fiyat hedefe sadece iğne attığında limit emrin dolduğunu varsaymak kağıt üstü yanılsamadır.
-- [ ] **25.1. Parçalı Kâr Kilitleme (`Scale-Out %50 TP1`) ve Kuyruk Korumalı İşlem Bileti (`recorder.rs` & `ui.rs`):**
+- [x] **25.1. Parçalı Kâr Kilitleme (`Scale-Out %50 TP1`) ve Kuyruk Korumalı İşlem Bileti (`recorder.rs` & `ui.rs`):**
   - **`[g]`** tuşuyla açılan aktif pozisyonda iki kademeli profesyonel çıkış motoru:
     - **1. Kademe (`TP1` — Net `1.5R - 2.0R`):** Fiyat `TP1` seviyesini komisyon/kayma payıyla geçtiğinde pozisyonun **`%50`'si otomatik olarak net kârla kapatılır** ve kalan `%50`'nin Stop-Loss seviyesi **`Giriş + Komisyon (Tam Risk-Free Breakeven)`** noktasına çekilir!
     - **2. Kademe (`TP2` veya İz Süren Kale Stopu):** Kalan `%50` pozisyon sıfır riskle `TP2` (`3.0R+`) hedefine taşınır.
-- [ ] **25.2. 60 Günlük `2x` ($100 $\rightarrow$ $200) Gerçekleşen Kasa Eğrisi ve Günlük Disiplin Karnesi (`ui.rs` & `README.md`):**
+- [x] **25.2. 60 Günlük `2x` ($100 $\rightarrow$ $200) Gerçekleşen Kasa Eğrisi ve Günlük Disiplin Karnesi (`ui.rs` & `README.md`):**
   - Üst barda ve `[k]`/`[g]` ekranında canlı bileşik büyüme takibi:
     `[ 💰 Kasa: $100.00 ──► $128.40 (+%28.4) │ 2x Hedef: %36 Tamamlandı (Gün 18/60) ]`.
   - Tüm sonuçların `logs/compounding_journal.csv` dosyasına kaydedilmesi ve uçtan uca simülasyon testleri.
