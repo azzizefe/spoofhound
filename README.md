@@ -5,10 +5,10 @@
 **Gerçek Zamanlı L2 Emir Defteri Anomalisi, Balina Spoofing ve Piyasa Manipülasyonu Tespit TUI'si**
 
 [![Rust](https://img.shields.io/badge/Rust-1.80%2B-orange.svg?logo=rust)](https://www.rust-lang.org/)
-[![Version](https://img.shields.io/badge/Version-0.4.0-blue.svg)](https://github.com/azzizefe/spoofhound)
+[![Version](https://img.shields.io/badge/Version-0.5.0-blue.svg)](https://github.com/azzizefe/spoofhound)
 [![TUI](https://img.shields.io/badge/TUI-Ratatui_0.29-blue.svg)](https://ratatui.rs/)
 [![Exchanges](https://img.shields.io/badge/Exchanges-Binance_Bybit_OKX_Coinbase-yellow.svg)](https://github.com/azzizefe/spoofhound)
-[![Tests](https://img.shields.io/badge/Tests-51%2F51_Passing-brightgreen.svg)](https://github.com/azzizefe/spoofhound)
+[![Tests](https://img.shields.io/badge/Tests-63%2F63_Passing-brightgreen.svg)](https://github.com/azzizefe/spoofhound)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](https://opensource.org/licenses/MIT)
 
 *Kripto emir defterini bir ağ paket akışı gibi ele alın. Balinaları halıyı altınızdan çekmeden (rug pull) önce yakalayın.*
@@ -36,6 +36,11 @@ Bireysel yatırımcılar mum grafiklerine bakar; piyasa yapıcılar ve balinalar
 - **🌪️ Spot Likidite Vakumu & Kurumsal Emilim Rejimi (Faz 18):** Sol panelde canlı `💥 Likidite Vakumu`, `🛡️ Gizli Emilim`, `🕳️ Ani Derinlik Çökmesi` ve `⚖️ Dengeli Piyasa Yapıcılığı` rejimini sınıflandırır.
 - **🔔 Akıllı Soğuma Korumalı Taktik Alarm (`[b]` — Faz 19):** 15s taban üstel soğuma (`15s -> 30s -> 60s -> 120s`) ve 1.5s kenarlık görsel flaşı ile alarm yorgunluğunu önler.
 - **🎯 Komisyon ve Kayma Cezalı Gölge PnL & Alfa Karnesi (`[t]` — Faz 20):** Her sinyale $\ge 5.0\text{ bps}$ Taker komisyonu ve 1-2 kademe kayma cezası uygulayarak `5s`, `30s` ve `60s` vadelerinde gerçekçi Net Win Rate ve Net Alfa (bps/USD) hesaplar.
+- **🎯 Çoklu Faktör Konfluens & `A+` Sniper İşlem Planlayıcı (Faz 21):** 5 kurumsal faktör (`Spoof/Iceberg`, `OBI`, `CVD`, `Lead-Lag`, `Spot Rejimi`), $\ge 10\text{s}$ doğrulanmış kale zırhı ve karşı duvar farkındalıklı dinamik `R:R` vetosu (`Net R:R < 1.8` engeli).
+- **🛡️ 60 Günde 2x Bileşik Kasa, Komisyon Kalkanı & Anti-Martingale Kelly (`[k]` — Faz 22):** `Max 3x` efektif kaldıraç tavanı, `%20` Taker komisyon erozyonu vetosu (`Maker Post-Only` zorunluluğu), ardışık stoplarda yarı-risk (`%1.6 -> %0.8`) ve `-%3.0` günlük devre kesici şalter.
+- **🧲 3-Aşamalı Seans Likidite Avı (`Sweep -> Emilim -> Mikro-BOS`) & Isınmalı VWAP $\pm 2\sigma$ (Faz 23):** Düşen bıçağı tutma hatasını sıfırlayan 3 aşamalı dönüş onayı ve ısınma korumalı (`Warm-Up Gated`) Rolling VWAP mıknatıs bantları.
+- **📡 FOMO Korumalı Patlama Öncesi Sıkışma & Hacim İvmesi Tarayıcı (`[m]` — Faz 24):** 24 ana paritede `RVOL >= 2.5x`, fiyat sıkışması (`|ΔP| <= %4.5`) ve dar makas (`Spread <= 4.0 bps`) filtresiyle erken birikimleri yakalar; çoktan uçmuş FOMO tuzaklarını (`|ΔP| >= %6.5`) eler.
+- **🎫 Parçalı Kâr Kilitleyen (`%50 TP1 + Breakeven`) İşlem Bileti ve 60 Günlük 2x Eğrisi (`[g]` — Faz 25):** İğne korumalı `TP1` dolumunda pozisyonun `%50`'sini net kârla cebine koyar, kalan `%50`'nin stopunu `Giriş + Komisyon (Tam Risk-Free Breakeven)` seviyesine çeker ve tüm işlemleri `logs/compounding_journal.csv` günlüğüne yazar.
 
 ---
 
@@ -129,6 +134,9 @@ Farklı fiyat skalasındaki varlıklar (`BTC` ~\$68,000 vs `PEPE` ~\$0.000009) i
 | **`[l]`** | **Gecikme & Telemetri** | Uçtan uca mikrosaniyelik/milisaniyelik gecikme (Avg/P99), paket hızı ve tampon sağlık monitörünü açar. |
 | **`[x]`** | **Çapraz Borsa Lead-Lag** | Saat kayması kalibreli 4-borsa BBO makası, doğrudan arbitraj ve öncü borsa (`👑`) tablosunu açar. |
 | **`[t]`** | **Gölge PnL & Alfa Karnesi** | Komisyon (`≥5 bps` Taker Fee) ve kayma (`1-2 kademe`) cezalı `5s / 30s / 60s` Net Alfa ve Net Win Rate modalını açar. |
+| **`[k]`** | **60 Günde 2x Kasa & Kelly** | `Max 3x` kaldıraç tavanı, `%20` komisyon kalkanı, Anti-Martingale yarı-risk ve `-%3.0` şalter modalını açar (`[v]` kasa seçimi). |
+| **`[m]`** | **FOMO Korumalı Alfa Tarayıcı** | 24 ana paritede `RVOL >= 2.5x` + Fiyat sıkışması + `Spread <= 4 bps` tarayıcısını açar; `Enter` ile seçili pariteye anında geçer. |
+| **`[g]`** | **`%50 TP1` İşlem Bileti & 2x Eğrisi** | Parçalı kâr kilitleyen (`%50 TP1 + Risk-Free Breakeven`) işlem biletini ve `[ 💰 Kasa: $100 ──► $200 ]` 60 günlük 2x karnesini açar. |
 | **`[b]`** | **Taktik Ses/Flaş Alarmı** | 15s üstel soğuma korumalı sesli zil ve terminal kenarlığı görsel flaş (Visual Flash) alarmını açıp kapatır. |
 | **`[w]`** | **Disk Kaydı (CSV/JSONL)** | Yakalanan anomalilerin `logs/anomalies.csv` ve `logs/anomalies.jsonl` dosyalarına canlı kaydını açıp kapatır. |
 | **`[r]`** | **Geri Sarma (Replay)** | `logs/anomalies.jsonl` dosyasındaki geçmiş anomali kayıtlarını ve istatistikleri IDS radarına geri yükler. |

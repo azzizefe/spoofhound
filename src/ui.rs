@@ -20,7 +20,10 @@ use crate::{
     },
     network::{LatencyTracker, MarketEvent, PrePumpRadarCandidate, PrePumpRadarStatus},
     orderbook::{BookSide, LeadLagRadar, MarketBias, OrderBook},
-    recorder::AnomalyRecorder,
+    recorder::{
+        calculate_2x_compound_progress_pct, format_compounding_curve_banner, AnomalyRecorder,
+        GuidedSniperTicket, SniperTicketStage, TicketCloseReason,
+    },
 };
 
 /// Sol paneldeki hacim çubuğunun (`████░░░░░░`) karakter genişliği.
@@ -220,6 +223,8 @@ pub struct AppState {
     pub pre_pump_candidates: Vec<PrePumpRadarCandidate>,
     /// Faz 24: `[m]` penceresinde seçili satır indeksi
     pub pre_pump_selected_idx: usize,
+    /// `[g]` Faz 25: Parçalı Kâr Kilitleyen (`%50 TP1 + Breakeven`) İşlem Bileti ve 60 Günlük 2x Eğrisi penceresi açık mı?
+    pub show_sniper_ticket_modal: bool,
     /// `[Space]` canlı akış donduruldu mu?
     pub is_frozen: bool,
     /// `[?]` / `[h]` Türkçe kuant yardım penceresi açık mı?
@@ -259,6 +264,7 @@ impl AppState {
             show_pre_pump_modal: false,
             pre_pump_candidates: Vec::new(),
             pre_pump_selected_idx: 0,
+            show_sniper_ticket_modal: false,
             is_frozen: false,
             show_help_modal: false,
         }
@@ -544,6 +550,20 @@ impl AppState {
                     is_buyer_maker,
                     effective_ms,
                 );
+                if let Some(entry) = self.recorder.on_price_tick_ticket(
+                    &sym_str,
+                    price,
+                    &mut self.detector.kelly_vault,
+                    timestamp_label,
+                ) {
+                    self.status_message = format!(
+                        "🎫 İşlem Bileti Kapandı [{}]: Net {:+.2}$ │ Güncel Kasa: ${:.2} ({:+.1}%)",
+                        entry.close_reason.label_tr(),
+                        entry.total_net_pnl_usd,
+                        entry.equity_after_usd,
+                        entry.growth_pct,
+                    );
+                }
                 self.refresh_sniper_plan(effective_ms);
             }
             MarketEvent::CrossExchangeQuote {
@@ -581,6 +601,81 @@ impl AppState {
         let lead_short = self.lead_lag.confirms_direction(ex, false);
         self.detector
             .evaluate_sniper_confluence(&self.orderbook, lead_long, lead_short, now_ms);
+    }
+
+    /// Faz 25: Mevcut `A+ Sniper Planı` veya anlık emir defteri fiyatı üzerinden
+    /// Parçalı Kâr Kilitleyen (`%50 TP1 + Breakeven`) işlem biletini (`[g]`) başlatır.
+    pub fn launch_guided_sniper_ticket(&mut self, now_ms: u64) {
+        let ex_str = self.config.exchange.as_str().to_string();
+        let sym_str = self.config.symbol.clone();
+        let spread_bps = self.current_spread_bps();
+
+        let ticket = if let Some(plan) = &self.detector.active_sniper_plan {
+            let is_long = plan.direction == crate::detector::Side::Bid;
+            let alloc = self.detector.kelly_vault.evaluate_position_sizing(
+                plan.stop_distance_bps,
+                plan.net_rr,
+                plan.entry_price,
+                is_long,
+                spread_bps,
+            );
+            GuidedSniperTicket::from_sniper_plan(
+                ex_str,
+                sym_str.clone(),
+                plan,
+                alloc.position_size_usd.max(25.0),
+                7.0,
+                now_ms,
+            )
+        } else {
+            let entry = self.orderbook.mid_price().unwrap_or(68_000.0);
+            let sl = entry * (1.0 - 0.0020);
+            let tp1 = entry * (1.0 + 0.0040);
+            let tp2 = entry * (1.0 + 0.0070);
+            let alloc = self
+                .detector
+                .kelly_vault
+                .evaluate_position_sizing(20.0, 2.2, entry, true, spread_bps);
+            GuidedSniperTicket::new(
+                ex_str,
+                sym_str.clone(),
+                crate::detector::Side::Bid,
+                entry,
+                sl,
+                tp1,
+                tp2,
+                alloc.position_size_usd.max(25.0),
+                7.0,
+                now_ms,
+            )
+        };
+
+        self.status_message = format!(
+            "🎫 Parçalı Kâr Bilet Başlatıldı ({} {}): Giriş ${} │ TP1 (%50): ${} │ TP2: ${}",
+            ticket.symbol,
+            ticket.direction.as_str(),
+            format_price_with_commas(ticket.entry_price),
+            format_price_with_commas(ticket.tp1_price),
+            format_price_with_commas(ticket.tp2_price),
+        );
+        self.recorder.active_ticket = Some(ticket);
+    }
+
+    /// Faz 25: Aktif işlem biletini anlık fiyattan manuel kapatır, kasayı ve `compounding_journal.csv` dosyasını günceller.
+    pub fn close_active_sniper_ticket_manually(&mut self, timestamp_label: &str) {
+        if let Some(mut ticket) = self.recorder.active_ticket.take() {
+            let _ = ticket.close_manually();
+            if let Ok(entry) = self.recorder.finalize_closed_ticket(
+                &ticket,
+                &mut self.detector.kelly_vault,
+                timestamp_label,
+            ) {
+                self.status_message = format!(
+                    "🎫 İşlem Bileti Manuel Kapatıldı: Net {:+.2}$ │ Güncel Kasa: ${:.2} ({:+.1}%)",
+                    entry.total_net_pnl_usd, entry.equity_after_usd, entry.growth_pct,
+                );
+            }
+        }
     }
 
     /// Klavye kısayollarını (`[q]`, `[e]`, `[s]`, `[p]`, `[/]`, `[f]`, `[w]`, `[r]`, `[c]`) işler.
@@ -723,6 +818,47 @@ impl AppState {
             }
         }
 
+        // Faz 25: Parçalı Kâr Kilitleyen (`%50 TP1 + Breakeven`) İşlem Bileti ve 60 Günlük 2x Eğrisi penceresi (`[g]`) açıksa girdi izolasyonu sağla
+        if self.show_sniper_ticket_modal {
+            match key.code {
+                KeyCode::Enter | KeyCode::Char('o') | KeyCode::Char('O') => {
+                    if self.recorder.active_ticket.is_none() {
+                        self.launch_guided_sniper_ticket(current_epoch_ms());
+                    }
+                    return None;
+                }
+                KeyCode::Char('x') | KeyCode::Char('X') | KeyCode::Backspace => {
+                    if self.recorder.active_ticket.is_some() {
+                        self.close_active_sniper_ticket_manually("MANUEL");
+                    }
+                    return None;
+                }
+                KeyCode::Char('n') | KeyCode::Char('N') => {
+                    self.recorder.active_compounding_day = (self.recorder.active_compounding_day
+                        % self.detector.kelly_vault.target_days_2x.max(1))
+                        + 1;
+                    self.detector.kelly_vault.active_day = self.recorder.active_compounding_day;
+                    self.detector.kelly_vault.day_start_equity_usd =
+                        self.detector.kelly_vault.current_equity_usd;
+                    self.status_message = format!(
+                        "60 Günlük 2x Bileşik Kasa Takvimi: Gün {}/{} başlatıldı.",
+                        self.recorder.active_compounding_day,
+                        self.detector.kelly_vault.target_days_2x
+                    );
+                    return None;
+                }
+                KeyCode::Char('g')
+                | KeyCode::Char('G')
+                | KeyCode::Esc
+                | KeyCode::Char('q')
+                | KeyCode::Char('Q') => {
+                    self.show_sniper_ticket_modal = false;
+                    return None;
+                }
+                _ => return None,
+            }
+        }
+
         // Kuant rehber penceresi (`[?]`/`[h]`) açıksa girdi izolasyonu sağla
         if self.show_help_modal {
             if matches!(
@@ -836,6 +972,10 @@ impl AppState {
             }
             KeyCode::Char('m') | KeyCode::Char('M') => {
                 self.show_pre_pump_modal = !self.show_pre_pump_modal;
+                None
+            }
+            KeyCode::Char('g') | KeyCode::Char('G') => {
+                self.show_sniper_ticket_modal = !self.show_sniper_ticket_modal;
                 None
             }
             KeyCode::Char('b') | KeyCode::Char('B') => {
@@ -1108,8 +1248,21 @@ pub fn render_ui(frame: &mut Frame, app: &AppState) {
         ),
         Span::raw(" ── "),
         Span::styled(
-            format!("[ {} ] ", latency_badge),
+            format!("[ {} ]", latency_badge),
             Style::default().fg(badge_color).add_modifier(Modifier::BOLD),
+        ),
+        Span::raw(" ── "),
+        Span::styled(
+            format!(
+                "[ {} ] ",
+                format_compounding_curve_banner(
+                    &app.detector.kelly_vault,
+                    app.recorder.active_compounding_day
+                )
+            ),
+            Style::default()
+                .fg(Color::LightGreen)
+                .add_modifier(Modifier::BOLD),
         ),
     ]);
     let header_title = Line::from(header_spans);
@@ -1143,6 +1296,8 @@ pub fn render_ui(frame: &mut Frame, app: &AppState) {
         Span::raw(" 2x Kasa ─ "),
         Span::styled("[m]", Style::default().fg(Color::LightMagenta).add_modifier(Modifier::BOLD)),
         Span::raw(" Alfa Tarayıcı ─ "),
+        Span::styled("[g]", Style::default().fg(Color::LightCyan).add_modifier(Modifier::BOLD)),
+        Span::raw(" 2x Bilet ─ "),
         Span::styled("[b]", Style::default().fg(Color::LightYellow).add_modifier(Modifier::BOLD)),
         Span::raw(if app.alarm.enabled {
             " Alarm (AÇIK) ─ "
@@ -1191,6 +1346,8 @@ pub fn render_ui(frame: &mut Frame, app: &AppState) {
         render_symbol_search_modal(frame, area, app);
     } else if app.show_help_modal {
         render_help_modal(frame, area, app);
+    } else if app.show_sniper_ticket_modal {
+        render_sniper_ticket_modal(frame, area, app);
     } else if app.show_pre_pump_modal {
         render_pre_pump_modal(frame, area, app);
     } else if app.show_kelly_vault_modal {
@@ -2605,6 +2762,245 @@ fn render_pre_pump_modal(frame: &mut Frame, area: Rect, app: &AppState) {
     frame.render_widget(paragraph, inner);
 }
 
+/// `[g]` tuşuna basıldığında açılan Parçalı Kâr Kilitleyen (`%50 TP1 + Breakeven`) İşlem Bileti ve 60 Günlük 2x Eğrisi Penceresi (Faz 25).
+fn render_sniper_ticket_modal(frame: &mut Frame, area: Rect, app: &AppState) {
+    let popup_width = area.width.min(116).max(74);
+    let popup_height = area.height.min(28).max(20);
+    let popup_area = Rect {
+        x: area.x + area.width.saturating_sub(popup_width) / 2,
+        y: area.y + area.height.saturating_sub(popup_height) / 2,
+        width: popup_width,
+        height: popup_height,
+    };
+
+    frame.render_widget(Clear, popup_area);
+
+    let vault = &app.detector.kelly_vault;
+    let banner = format_compounding_curve_banner(vault, app.recorder.active_compounding_day);
+    let progress_pct =
+        calculate_2x_compound_progress_pct(vault.initial_equity_usd, vault.current_equity_usd);
+    let progress_bar = render_volume_bar(progress_pct, 100.0, 24);
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(
+            Style::default()
+                .fg(Color::LightCyan)
+                .add_modifier(Modifier::BOLD),
+        )
+        .title_top(Line::from(Span::styled(
+            format!(
+                " 🎫 PARÇALI KÂR KİLİTLEYEN (%50 TP1 + BREAKEVEN) İŞLEM BİLETİ VE 60 GÜNLÜK 2X EĞRİSİ ({}) ",
+                app.config.symbol
+            ),
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        )))
+        .title_bottom(Line::from(Span::styled(
+            " [Enter/o] A+ Bilet Başlat ── [x] Aktif Bileti Kapat ── [n] Yeni Gün (+1/60) ── [g/Esc] Kapat ",
+            Style::default().fg(Color::Gray),
+        )));
+
+    let inner = block.inner(popup_area);
+    frame.render_widget(block, popup_area);
+
+    let mut lines: Vec<Line> = Vec::new();
+    lines.push(Line::from(Span::styled(
+        format!(" [ {banner} ]"),
+        Style::default()
+            .fg(Color::LightGreen)
+            .add_modifier(Modifier::BOLD),
+    )));
+    lines.push(Line::from(vec![
+        Span::styled("   2x Bileşik İlerleme: ", Style::default().fg(Color::Gray)),
+        Span::styled(
+            format!("{progress_bar} %{progress_pct:.1}"),
+            Style::default()
+                .fg(Color::LightCyan)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!(
+                " │ Günlük Hedef: +1.16% │ Günlük Şalter: -3.00% │ Kayıt: {}",
+                app.recorder.compounding_journal_path.display()
+            ),
+            Style::default().fg(Color::DarkGray),
+        ),
+    ]));
+
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        " ── 1. AKTİF PARÇALI KÂR KİLİTLEYEN (%50 TP1 + TAM RISK-FREE BREAKEVEN) İŞLEM BİLETİ ────────────",
+        Style::default().fg(Color::DarkGray),
+    )));
+
+    if let Some(ticket) = &app.recorder.active_ticket {
+        let dir_label = if ticket.direction == crate::detector::Side::Bid {
+            "🟢 LONG (ALIŞ)"
+        } else {
+            "🔴 SHORT (SATIŞ)"
+        };
+        let stage_color = match ticket.stage {
+            SniperTicketStage::Stage1FullPosition => Color::Yellow,
+            SniperTicketStage::Stage2ScaleOutBreakeven => Color::LightGreen,
+            SniperTicketStage::Closed => Color::LightCyan,
+        };
+        lines.push(Line::from(vec![
+            Span::styled("   • Bilet Durumu:      ", Style::default().fg(Color::Gray)),
+            Span::styled(
+                ticket.stage.label_tr(),
+                Style::default()
+                    .fg(stage_color)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]));
+        lines.push(Line::from(vec![
+            Span::styled("   • Parite & Boyut:    ", Style::default().fg(Color::Gray)),
+            Span::styled(
+                format!(
+                    "{} ({}) │ {} │ Başlangıç Boyut: ${:.2} (Açık Kalan: %{:.0})",
+                    ticket.symbol,
+                    ticket.exchange,
+                    dir_label,
+                    ticket.position_size_usd,
+                    ticket.remaining_fraction * 100.0,
+                ),
+                Style::default()
+                    .fg(Color::White)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]));
+        lines.push(Line::from(vec![
+            Span::styled("   • Giriş & Stop-Loss: ", Style::default().fg(Color::Gray)),
+            Span::styled(
+                format!(
+                    "Giriş: ${} │ Aktif Stop: ${} (Tam Risk-Free Breakeven: ${})",
+                    format_price_with_commas(ticket.entry_price),
+                    format_price_with_commas(ticket.active_stop_loss),
+                    format_price_with_commas(ticket.breakeven_stop_price),
+                ),
+                Style::default().fg(if ticket.stage == SniperTicketStage::Stage2ScaleOutBreakeven {
+                    Color::LightGreen
+                } else {
+                    Color::LightRed
+                }),
+            ),
+        ]));
+        lines.push(Line::from(vec![
+            Span::styled("   • 2 Kademeli Çıkış:  ", Style::default().fg(Color::Gray)),
+            Span::styled(
+                format!(
+                    "1. Kademe TP1 (%50 Kilitle): ${} (İğne Korumalı Tetik: ${}) │ 2. Kademe TP2 (Kalan %50): ${}",
+                    format_price_with_commas(ticket.tp1_price),
+                    format_price_with_commas(ticket.tp1_fill_trigger_price()),
+                    format_price_with_commas(ticket.tp2_price),
+                ),
+                Style::default().fg(Color::LightCyan),
+            ),
+        ]));
+        let total_net = ticket.total_net_pnl_usd();
+        lines.push(Line::from(vec![
+            Span::styled("   • Net PnL Muhasebesi:", Style::default().fg(Color::Gray)),
+            Span::styled(
+                format!(
+                    " Cepte Kilitlenen TP1 (%50): {:+.2}$ │ Açık Kalan Net PnL: {:+.2}$ │ Toplam Net: {:+.2}$",
+                    ticket.tp1_realized_net_usd,
+                    ticket.unrealized_net_pnl_usd(),
+                    total_net,
+                ),
+                Style::default()
+                    .fg(if total_net >= 0.0 {
+                        Color::LightGreen
+                    } else {
+                        Color::LightRed
+                    })
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]));
+    } else {
+        lines.push(Line::from(Span::styled(
+            "   ⏳ Şu anda açık işlem bileti yok. [Enter] veya [o] tuşuna basarak mevcut A+ Sniper Planından",
+            Style::default().fg(Color::Yellow),
+        )));
+        lines.push(Line::from(Span::styled(
+            "      %50 TP1 Kâr Kilitlemeli + Risk-Free Breakeven Korumalı yeni işlem bileti başlatabilirsiniz.",
+            Style::default().fg(Color::Gray),
+        )));
+    }
+
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        " ── 2. GÜNLÜK DİSİPLİN KARNESİ VE SON KAPANAN İŞLEM BİLETLERİ (compounding_journal.csv) ──────────",
+        Style::default().fg(Color::DarkGray),
+    )));
+
+    let total_closed = app.recorder.journal_entries.len();
+    let tp1_saved_count = app
+        .recorder
+        .journal_entries
+        .iter()
+        .filter(|e| {
+            matches!(
+                e.close_reason,
+                TicketCloseReason::Tp2FullTargetHit
+                    | TicketCloseReason::Tp1LockedThenBreakevenStop
+            )
+        })
+        .count();
+    lines.push(Line::from(Span::styled(
+        format!(
+            "   • Tamamlanan Bilet: {} │ TP1 Kâr Kilitleme Başarısı: {} │ Güncel Kasa: ${:.2} ──► 60. Gün 2x Hedef: ${:.2}",
+            total_closed,
+            tp1_saved_count,
+            vault.current_equity_usd,
+            vault.target_equity_for_day(vault.target_days_2x),
+        ),
+        Style::default().fg(Color::White),
+    )));
+
+    if app.recorder.journal_entries.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "   • Henüz kapanmış işlem bileti kaydı bulunmuyor.",
+            Style::default().fg(Color::DarkGray),
+        )));
+    } else {
+        for entry in app.recorder.journal_entries.iter().rev().take(4) {
+            let pnl_color = if entry.total_net_pnl_usd >= 0.0 {
+                Color::LightGreen
+            } else {
+                Color::LightRed
+            };
+            lines.push(Line::from(vec![
+                Span::styled(
+                    format!(
+                        "   • [Gün {:>2}] {} {:<9} {:<4} │ {} │ ",
+                        entry.day,
+                        entry.timestamp,
+                        entry.symbol,
+                        entry.direction.as_str(),
+                        entry.close_reason.label_tr(),
+                    ),
+                    Style::default().fg(Color::Gray),
+                ),
+                Span::styled(
+                    format!(
+                        "TP1: {:+.2}$ │ Toplam Net: {:+.2}$ │ Kasa: ${:.2} (%{:.0} 2x)",
+                        entry.tp1_locked_net_usd,
+                        entry.total_net_pnl_usd,
+                        entry.equity_after_usd,
+                        entry.progress_2x_pct.round(),
+                    ),
+                    Style::default().fg(pnl_color).add_modifier(Modifier::BOLD),
+                ),
+            ]));
+        }
+    }
+
+    let paragraph = Paragraph::new(lines).alignment(Alignment::Left);
+    frame.render_widget(paragraph, inner);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3651,5 +4047,97 @@ mod tests {
         assert!(!app.show_pre_pump_modal);
         assert_eq!(switched.as_deref(), Some("SOLUSDT"));
         assert_eq!(app.config.symbol, "SOLUSDT");
+    }
+
+    #[test]
+    fn test_guided_sniper_ticket_modal_scale_out_tp1_breakeven_and_2x_curve_ui() {
+        use ratatui::{backend::TestBackend, Terminal};
+
+        let mut app = AppState::new(AppConfig::default());
+        app.recorder.active_compounding_day = 18;
+        app.detector.kelly_vault.current_equity_usd = 128.40;
+        assert!(!app.show_sniper_ticket_modal);
+
+        // 1. [g] ile Parçalı Kâr Kilitleyen İşlem Bileti ve 60 Günlük 2x Eğrisi modalını aç
+        app.handle_key_event(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE));
+        assert!(app.show_sniper_ticket_modal);
+
+        // 2. [Enter] ile yeni A+ işlem bileti başlat
+        app.detector.active_sniper_plan = Some(crate::detector::SniperTradePlan {
+            direction: crate::detector::Side::Bid,
+            score: 90,
+            breakdown: crate::detector::ConfluenceBreakdown::default(),
+            status: SniperPlanStatus::ActiveAPlus,
+            entry_price: 68_000.0,
+            stop_loss_price: 67_800.0,
+            stop_distance_bps: 29.4,
+            sigma_micro_bps: 8.0,
+            tp1_price: 68_400.0,
+            tp2_price: 68_800.0,
+            net_rr: 2.5,
+            armor_wall_price: Some(67_950.0),
+            armor_wall_age_ms: 15_000,
+            opposing_wall_price: Some(68_900.0),
+            updated_at_ms: 1_000,
+        });
+        app.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.recorder.active_ticket.is_some());
+
+        // 3. Canlı Trade olayıyla TP1 kuyruk korumalı tetiğini geç -> %50 TP1 kilitlensin ve Stop = Breakeven olsun
+        app.handle_market_event(
+            MarketEvent::Trade {
+                symbol: "BTCUSDT".to_string(),
+                price: 68_430.0,
+                quantity: 1.5,
+                is_buyer_maker: false,
+                timestamp_ms: 2_000,
+            },
+            2_000,
+            "12:00:02.000",
+        );
+        let active = app.recorder.active_ticket.as_ref().unwrap();
+        assert_eq!(active.stage, SniperTicketStage::Stage2ScaleOutBreakeven);
+        assert!(active.tp1_realized_net_usd > 0.0);
+
+        // 4. [g] modalını çiz ve 2x kasa eğrisi ile 2. Kademe Breakeven durumunu doğrula
+        let backend = TestBackend::new(160, 30);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| render_ui(frame, &app))
+            .expect("Parçalı Kâr Kilitleyen İşlem Bileti modalı hatasız çizilmeli");
+
+        let buffer = terminal.backend().buffer();
+        let mut rendered_text = String::new();
+        for y in 0..buffer.area.height {
+            for x in 0..buffer.area.width {
+                rendered_text.push_str(buffer[(x, y)].symbol());
+            }
+            rendered_text.push('\n');
+        }
+        assert!(rendered_text.contains(
+            "Kasa: $100.00 ──► $128.40 (+%28.4) │ 2x Hedef: %36 Tamamlandı (Gün 18/60)"
+        ));
+        assert!(rendered_text.contains("2. KADEME (%50 TP1 KİLİTLENDİ)"));
+
+        // 5. Fiyat geri dönüp Breakeven stopuna değdiğinde kalan %50 $0 zararla kapansın ve kasa büyüsün
+        let be_price = active.breakeven_stop_price;
+        app.handle_market_event(
+            MarketEvent::Trade {
+                symbol: "BTCUSDT".to_string(),
+                price: be_price - 1.0,
+                quantity: 1.0,
+                is_buyer_maker: true,
+                timestamp_ms: 3_000,
+            },
+            3_000,
+            "12:00:03.000",
+        );
+        assert!(app.recorder.active_ticket.is_none());
+        assert_eq!(app.recorder.journal_entries.len(), 1);
+        assert!(app.detector.kelly_vault.current_equity_usd > 128.40);
+
+        // 6. [g] ile modalı kapat
+        app.handle_key_event(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE));
+        assert!(!app.show_sniper_ticket_modal);
     }
 }
