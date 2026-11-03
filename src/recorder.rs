@@ -242,7 +242,7 @@ impl PersistedAnomalyEntry {
     }
 
     /// Tek bir CSV satırı üretir.
-        pub fn to_csv_row(&self, headline: &str) -> String {
+    pub fn to_csv_row(&self, headline: &str) -> String {
         let safe_headline = headline
             .replace(',', ";")
             .replace(['\r', '\n'], " ")
@@ -250,8 +250,7 @@ impl PersistedAnomalyEntry {
         let sig_str = self.fingerprint.as_ref().map(|f| f.signature.as_str()).unwrap_or("-");
         let conf_str = self.fingerprint.as_ref().map(|f| f.confidence_pct.to_string()).unwrap_or_else(|| "-".to_string());
         format!(
-            "{},{},{},{},{},{:.4},{:.4},{:.4},{:.2},{},{:.2},\"{}\",{},{}
-",
+            "{},{},{},{},{},{:.4},{:.4},{:.4},{:.2},{},{:.2},\"{}\",{},{}\n",
             self.timestamp,
             self.exchange,
             self.symbol,
@@ -265,7 +264,7 @@ impl PersistedAnomalyEntry {
             self.fill_rate_pct,
             safe_headline,
             sig_str,
-            conf_str
+            conf_str,
         )
     }
 }
