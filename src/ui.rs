@@ -26,6 +26,163 @@ pub const VOLUME_BAR_WIDTH: usize = 10;
 /// Arama penceresinde (`[/]`) aynı anda listelenecek maksimum sembol sayısı.
 const MAX_SEARCH_VISIBLE_ITEMS: usize = 8;
 
+/// Taktik Görsel Flaş (Visual Flash) kenarlık parlama süresi (milisaniye).
+pub const VISUAL_FLASH_DURATION_MS: u64 = 1_500;
+
+/// Akıllı Üstel Soğuma (Exponential Cooldown) Korumalı Taktik Sesli Zil ve Görsel Flaş Motoru (Faz 19).
+///
+/// Aynı yöndeki anomalilerde peş peşe çalarak "Alarm Yorgunluğu (Alert Fatigue)" yaratmasını
+/// engellemek için 15 saniyelik taban soğuma periyodu ve ardışık aynı yön sinyallerinde
+/// üstel artan (`15s -> 30s -> 60s -> 120s`) akıllı frekans filtresi uygular.
+#[derive(Debug, Clone)]
+pub struct TacticalAlarmEngine {
+    /// `[b]` kısayolu ile açılıp kapatılabilen alarm durumu
+    pub enabled: bool,
+    /// Temel soğuma süresi (milisaniye, varsayılan: 15_000 ms = 15s)
+    pub base_cooldown_ms: u64,
+    /// Görsel flaşın ekranda kalma süresi (milisaniye)
+    pub visual_flash_duration_ms: u64,
+    /// Son alarmın tetiklendiği zaman damgası (ms)
+    pub last_trigger_ms: Option<u64>,
+    /// Son alarmın yön işareti (`1`: Alış/Yükseliş, `-1`: Satış/Düşüş, `0`: Yok)
+    pub last_direction_sign: i8,
+    /// Aynı yönde üst üste tetiklenen alarm sayacı (üstel soğuma çarpanı için)
+    pub consecutive_same_dir: u32,
+    /// Görsel flaşın sona ereceği zaman damgası (ms)
+    pub flash_until_ms: u64,
+    /// Son işlenen olay saati (test ve canlı ortam senkronizasyonu için)
+    pub last_clock_ms: u64,
+    /// Aktif görsel flaş rengi
+    pub flash_color: Color,
+    /// Oturum boyunca tetiklenen toplam alarm sayısı
+    pub total_triggered: u64,
+    /// Soğuma filtresi tarafından bastırılan (engellenen) gürültü alarm sayısı
+    pub suppressed_count: u64,
+    /// Çapraz platform terminal zili (`\x07`) gönderilmek üzere bekliyor mu?
+    pub pending_bell: bool,
+}
+
+impl Default for TacticalAlarmEngine {
+    fn default() -> Self {
+        Self::new(true, 15_000)
+    }
+}
+
+impl TacticalAlarmEngine {
+    pub fn new(enabled: bool, base_cooldown_ms: u64) -> Self {
+        Self {
+            enabled,
+            base_cooldown_ms: base_cooldown_ms.max(1_000),
+            visual_flash_duration_ms: VISUAL_FLASH_DURATION_MS,
+            last_trigger_ms: None,
+            last_direction_sign: 0,
+            consecutive_same_dir: 0,
+            flash_until_ms: 0,
+            last_clock_ms: 0,
+            flash_color: Color::LightRed,
+            total_triggered: 0,
+            suppressed_count: 0,
+            pending_bell: false,
+        }
+    }
+
+    /// Anomali türünün yön işaretini (`1`: Boğa/Bid, `-1`: Ayı/Ask) ve görsel flaş rengini belirler.
+    pub fn classify_anomaly(kind: &AnomalyKind) -> (i8, Color) {
+        match kind {
+            AnomalyKind::Spoof { side, .. } => {
+                let dir = match side {
+                    crate::detector::Side::Ask => -1,
+                    crate::detector::Side::Bid => 1,
+                };
+                (dir, Color::LightRed)
+            }
+            AnomalyKind::Iceberg { side, .. } => {
+                let dir = match side {
+                    crate::detector::Side::Bid => 1,
+                    crate::detector::Side::Ask => -1,
+                };
+                (dir, Color::LightCyan)
+            }
+            AnomalyKind::MarketSweep { side, .. } => {
+                let dir = match side {
+                    crate::detector::Side::Bid => 1,
+                    crate::detector::Side::Ask => -1,
+                };
+                (dir, Color::LightMagenta)
+            }
+            AnomalyKind::ObiShift { current_obi, .. } => {
+                let dir = if *current_obi >= 0.0 { 1 } else { -1 };
+                (dir, Color::Yellow)
+            }
+        }
+    }
+
+    /// Geçerli üstel soğuma süresini (milisaniye) hesaplar (`15s -> 30s -> 60s -> 120s`).
+    pub fn effective_cooldown_ms(&self) -> u64 {
+        let shift = self.consecutive_same_dir.saturating_sub(1).min(3);
+        self.base_cooldown_ms.saturating_mul(1u64 << shift)
+    }
+
+    /// Yeni bir anomali yakalandığında soğuma filtresini kontrol eder;
+    /// soğuma süresi dolmuşsa veya ters yönde yeni bir kırılım varsa sesli/görsel alarmı tetikler.
+    pub fn on_anomaly(&mut self, kind: &AnomalyKind, now_ms: u64) -> bool {
+        self.last_clock_ms = now_ms;
+        if !self.enabled {
+            return false;
+        }
+
+        let (dir, color) = Self::classify_anomaly(kind);
+
+        if let Some(last_ms) = self.last_trigger_ms {
+            if self.last_direction_sign == dir {
+                let cooldown = self.effective_cooldown_ms();
+                if now_ms.saturating_sub(last_ms) < cooldown {
+                    self.suppressed_count = self.suppressed_count.saturating_add(1);
+                    return false;
+                }
+                self.consecutive_same_dir = (self.consecutive_same_dir + 1).min(4);
+            } else {
+                // Yön değişti: üstel sayacı sıfırla ve anında uyar
+                self.consecutive_same_dir = 1;
+            }
+        } else {
+            self.consecutive_same_dir = 1;
+        }
+
+        self.last_trigger_ms = Some(now_ms);
+        self.last_direction_sign = dir;
+        self.flash_until_ms = now_ms.saturating_add(self.visual_flash_duration_ms);
+        self.flash_color = color;
+        self.total_triggered = self.total_triggered.saturating_add(1);
+        self.pending_bell = true;
+        true
+    }
+
+    /// Belirtilen zaman damgasında görsel flaşın (Visual Flash) aktif olup olmadığını döndürür.
+    pub fn is_flashing(&self, now_ms: u64) -> bool {
+        if !self.enabled || self.flash_until_ms == 0 {
+            return false;
+        }
+        now_ms < self.flash_until_ms
+    }
+
+    /// Bekleyen terminal zil sinyalini (`\x07`) tüketir.
+    pub fn take_bell(&mut self) -> bool {
+        std::mem::take(&mut self.pending_bell)
+    }
+
+    /// Durum çubuğu ve üst bar için formatlanmış alarm rozetini üretir:
+    /// Örn: `🔔 Ses/Flaş: AÇIK (≥$500k - 15s Cooldown)` veya `🔕 KAPALI`
+    pub fn formatted_badge(&self, threshold_usd: f64) -> String {
+        if !self.enabled {
+            return "🔕 Ses/Flaş: KAPALI".to_string();
+        }
+        let usd_str = crate::detector::format_usd_compact(threshold_usd);
+        let cd_secs = (self.effective_cooldown_ms() / 1_000).max(15);
+        format!("🔔 Ses/Flaş: AÇIK (≥{} - {}s Cooldown)", usd_str, cd_secs)
+    }
+}
+
 /// Terminal kullanıcı arayüzü (TUI) uygulama durumu ve orkestrasyon motoru.
 pub struct AppState {
     pub config: AppConfig,
@@ -35,6 +192,8 @@ pub struct AppState {
     pub telemetry: LatencyTracker,
     /// Saat kayması kalibreli 4-borsa çapraz fiyat keşfi (Lead-Lag) ve arbitraj radarı
     pub lead_lag: LeadLagRadar,
+    /// Faz 19: Akıllı soğuma korumalı taktik sesli zil ve görsel flaş motoru (`[b]`)
+    pub alarm: TacticalAlarmEngine,
     pub status_message: String,
     pub should_quit: bool,
     pub resync_requested: bool,
@@ -61,6 +220,7 @@ impl AppState {
             config.exchange.as_str(),
             config.symbol
         );
+        let alarm = TacticalAlarmEngine::new(config.alarm_enabled, config.alarm_base_cooldown_ms);
         Self {
             config,
             orderbook: OrderBook::new(),
@@ -68,6 +228,7 @@ impl AppState {
             recorder: AnomalyRecorder::new(),
             telemetry: LatencyTracker::new(),
             lead_lag: LeadLagRadar::new(),
+            alarm,
             status_message: initial_status,
             should_quit: false,
             resync_requested: false,
@@ -251,6 +412,7 @@ impl AppState {
                             );
                             for alert in &spoof_alerts {
                                 let _ = self.recorder.record(ex_str, &sym_str, alert);
+                                self.alarm.on_anomaly(&alert.kind, now_ms);
                             }
 
                             let current_obi =
@@ -260,6 +422,7 @@ impl AppState {
                                 .on_obi_update(current_obi, now_ms, timestamp_label)
                             {
                                 let _ = self.recorder.record(ex_str, &sym_str, &obi_alert);
+                                self.alarm.on_anomaly(&obi_alert.kind, now_ms);
                             }
                             self.detector.evaluate_spot_regime(&self.orderbook, now_ms);
                         }
@@ -306,6 +469,7 @@ impl AppState {
                     timestamp_label,
                 ) {
                     let _ = self.recorder.record(ex_str, &sym_str, &trade_alert);
+                    self.alarm.on_anomaly(&trade_alert.kind, effective_ms);
                 }
                 self.detector
                     .evaluate_spot_regime(&self.orderbook, effective_ms);
@@ -484,6 +648,18 @@ impl AppState {
             }
             KeyCode::Char('x') | KeyCode::Char('X') => {
                 self.show_lead_lag_modal = !self.show_lead_lag_modal;
+                None
+            }
+            KeyCode::Char('b') | KeyCode::Char('B') => {
+                let enabled = self.config.toggle_alarm();
+                self.alarm.enabled = enabled;
+                if !enabled {
+                    self.alarm.flash_until_ms = 0;
+                    self.alarm.pending_bell = false;
+                }
+                self.status_message = self
+                    .alarm
+                    .formatted_badge(self.effective_whale_threshold_usd());
                 None
             }
             KeyCode::Char(' ') => {
@@ -726,6 +902,21 @@ pub fn render_ui(frame: &mut Frame, app: &AppState) {
         ),
         Span::raw(" ── "),
         Span::styled(
+            format!(
+                "[ {} ]",
+                app.alarm
+                    .formatted_badge(app.effective_whale_threshold_usd())
+            ),
+            Style::default()
+                .fg(if app.alarm.enabled {
+                    Color::LightYellow
+                } else {
+                    Color::DarkGray
+                })
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::raw(" ── "),
+        Span::styled(
             format!("[ {} ] ", latency_badge),
             Style::default().fg(badge_color).add_modifier(Modifier::BOLD),
         ),
@@ -755,6 +946,12 @@ pub fn render_ui(frame: &mut Frame, app: &AppState) {
         Span::raw(" Telemetri ─ "),
         Span::styled("[x]", Style::default().fg(Color::LightMagenta).add_modifier(Modifier::BOLD)),
         Span::raw(" Lead-Lag ─ "),
+        Span::styled("[b]", Style::default().fg(Color::LightYellow).add_modifier(Modifier::BOLD)),
+        Span::raw(if app.alarm.enabled {
+            " Alarm (AÇIK) ─ "
+        } else {
+            " Alarm (KAPALI) ─ "
+        }),
         Span::styled("[Space]", Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
         Span::raw(if app.is_frozen { " Devam ─ " } else { " Dondur ─ " }),
         Span::styled("[?]", Style::default().fg(Color::LightCyan).add_modifier(Modifier::BOLD)),
@@ -767,9 +964,17 @@ pub fn render_ui(frame: &mut Frame, app: &AppState) {
         Span::raw(" Temizle ─"),
     ]);
 
+    let outer_border_style = if app.alarm.is_flashing(now_ms) {
+        Style::default()
+            .fg(app.alarm.flash_color)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(Color::DarkGray)
+    };
+
     let outer_block = Block::default()
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(Color::DarkGray))
+        .border_style(outer_border_style)
         .title_top(header_title)
         .title_bottom(footer_title);
 
@@ -1232,6 +1437,10 @@ fn render_help_modal(frame: &mut Frame, area: Rect, app: &AppState) {
     lines.push(Line::from(vec![
         Span::styled("   • [x]      : ", Style::default().fg(Color::LightMagenta).add_modifier(Modifier::BOLD)),
         Span::styled("Saat Kayması Kalibreli 4-Borsa Lead-Lag & Arbitraj Radarı", Style::default().fg(Color::White)),
+    ]));
+    lines.push(Line::from(vec![
+        Span::styled("   • [b]      : ", Style::default().fg(Color::LightYellow).add_modifier(Modifier::BOLD)),
+        Span::styled("Akıllı Soğuma (15s Cooldown) Korumalı Sesli Zil & Görsel Flaş Alarmı", Style::default().fg(Color::White)),
     ]));
     lines.push(Line::from(vec![
         Span::styled("   • [w] / [r]: ", Style::default().fg(Color::LightRed).add_modifier(Modifier::BOLD)),
@@ -2215,5 +2424,69 @@ mod tests {
 
         assert!(rendered_text.contains("REJİM:"));
         assert!(rendered_text.contains("GİZLİ EMİLİM (Dirençte Satış)"));
+    }
+
+    #[test]
+    fn test_tactical_alarm_exponential_cooldown_toggle_and_visual_flash() {
+        let mut app = AppState::new(AppConfig::default());
+        assert!(app.alarm.enabled);
+        assert_eq!(app.alarm.base_cooldown_ms, 15_000);
+
+        let spoof_ask = AnomalyKind::Spoof {
+            side: crate::detector::Side::Ask,
+            price: 68_450.0,
+            pulled_qty: 50.0,
+            notional_usd: 3_422_500.0,
+            duration_ms: 350,
+            fill_rate_pct: 0.0,
+        };
+
+        // 1. İlk anomali (t = 10_000 ms) alarmı ve görsel flaşı tetiklemeli
+        assert!(app.alarm.on_anomaly(&spoof_ask, 10_000));
+        assert!(app.alarm.is_flashing(10_500));
+        assert!(app.alarm.take_bell());
+        assert_eq!(app.alarm.total_triggered, 1);
+
+        // 2. Aynı yönde 5 saniye sonra (t = 15_000 ms < 10_000 + 15_000) gelen anomali
+        //    15s soğuma periyodu tarafından bastırılmalı (Alert Fatigue koruması)
+        assert!(!app.alarm.on_anomaly(&spoof_ask, 15_000));
+        assert_eq!(app.alarm.suppressed_count, 1);
+        assert_eq!(app.alarm.total_triggered, 1);
+
+        // 3. 15 saniye soğuma dolduktan sonra (t = 25_500 ms) aynı yönde gelen anomali
+        //    tetiklenmeli ve üstel soğuma süresini 30 saniyeye çıkarmalı
+        assert!(app.alarm.on_anomaly(&spoof_ask, 25_500));
+        assert_eq!(app.alarm.total_triggered, 2);
+        assert_eq!(app.alarm.effective_cooldown_ms(), 30_000);
+        assert!(app
+            .alarm
+            .formatted_badge(1_000_000.0)
+            .contains("🔔 Ses/Flaş: AÇIK (≥$1.0M - 30s Cooldown)"));
+
+        // 4. Zıt yönde (Bid / Alış) kırılım geldiğinde soğuma beklemeden anında tetiklenmeli
+        let sweep_bid = AnomalyKind::MarketSweep {
+            side: crate::detector::Side::Bid,
+            price_start: 68_450.0,
+            price_end: 68_500.0,
+            total_qty: 25.0,
+            total_usd: 1_712_000.0,
+            duration_ms: 200,
+            level_count: 4,
+        };
+        assert!(app.alarm.on_anomaly(&sweep_bid, 28_000));
+        assert_eq!(app.alarm.total_triggered, 3);
+        assert_eq!(app.alarm.effective_cooldown_ms(), 15_000);
+
+        // 5. [b] kısayolu ile alarmı kapatma ve yeniden açma
+        app.handle_key_event(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::NONE));
+        assert!(!app.alarm.enabled);
+        assert!(!app.config.alarm_enabled);
+        assert_eq!(app.status_message, "🔕 Ses/Flaş: KAPALI");
+        assert!(!app.alarm.on_anomaly(&spoof_ask, 50_000));
+
+        app.handle_key_event(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::NONE));
+        assert!(app.alarm.enabled);
+        assert!(app.config.alarm_enabled);
+        assert!(app.status_message.contains("🔔 Ses/Flaş: AÇIK"));
     }
 }
