@@ -14,7 +14,9 @@ use ratatui::{
 
 use crate::{
     config::{AppConfig, Exchange},
-    detector::{AnomalyDetector, AnomalyKind, ShadowSignalCategory, SpotRegimeKind},
+    detector::{
+        AnomalyDetector, AnomalyKind, ShadowSignalCategory, SniperPlanStatus, SpotRegimeKind,
+    },
     network::{LatencyTracker, MarketEvent},
     orderbook::{BookSide, LeadLagRadar, MarketBias, OrderBook},
     recorder::AnomalyRecorder,
@@ -458,6 +460,7 @@ impl AppState {
                                 );
                             }
                             self.detector.evaluate_spot_regime(&self.orderbook, now_ms);
+                            self.refresh_sniper_plan(now_ms);
                         }
                     }
                     Err(err) => {
@@ -514,6 +517,7 @@ impl AppState {
                 }
                 self.detector
                     .evaluate_spot_regime(&self.orderbook, effective_ms);
+                self.refresh_sniper_plan(effective_ms);
             }
             MarketEvent::CrossExchangeQuote {
                 exchange,
@@ -527,11 +531,21 @@ impl AppState {
                 }
                 self.lead_lag
                     .on_quote(exchange, best_bid, best_ask, exchange_ts_ms, now_ms);
+                self.refresh_sniper_plan(now_ms);
             }
             MarketEvent::Status(status) => {
                 self.status_message = status;
             }
         }
+    }
+
+    /// Faz 21: 5-faktörlü kurumsal konfluens ve Anti-Stop-Hunt `A+` Sniper İşlem Planını günceller.
+    pub fn refresh_sniper_plan(&mut self, now_ms: u64) {
+        let ex = self.config.exchange;
+        let lead_long = self.lead_lag.confirms_direction(ex, true);
+        let lead_short = self.lead_lag.confirms_direction(ex, false);
+        self.detector
+            .evaluate_sniper_confluence(&self.orderbook, lead_long, lead_short, now_ms);
     }
 
     /// Klavye kısayollarını (`[q]`, `[e]`, `[s]`, `[p]`, `[/]`, `[f]`, `[w]`, `[r]`, `[c]`) işler.
@@ -1263,6 +1277,70 @@ fn render_ids_radar_panel(frame: &mut Frame, area: Rect, app: &AppState) {
         Style::default().fg(Color::DarkGray),
     )));
 
+    let mut header_used_rows: u16 = 3;
+    if let Some(plan) = &app.detector.active_sniper_plan {
+        match plan.status {
+            SniperPlanStatus::ActiveAPlus => {
+                let dir_color = if plan.direction == crate::detector::Side::Bid {
+                    Color::LightGreen
+                } else {
+                    Color::LightRed
+                };
+                lines.push(Line::from(vec![
+                    Span::styled(
+                        format!(
+                            " 🔥 A+ SNIPER SETUP ({} {}/100) ",
+                            plan.direction_label(),
+                            plan.score
+                        ),
+                        Style::default()
+                            .fg(Color::Black)
+                            .bg(dir_color)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        format!(
+                            " R:R 1:{:.1} │ SL: ${} (2.5σ) │ TP1: ${} │ TP2: ${}",
+                            plan.net_rr,
+                            format_price_with_commas(plan.stop_loss_price),
+                            format_price_with_commas(plan.tp1_price),
+                            format_price_with_commas(plan.tp2_price),
+                        ),
+                        Style::default()
+                            .fg(Color::LightCyan)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                ]));
+                header_used_rows += 1;
+            }
+            SniperPlanStatus::VetoedLowRr => {
+                lines.push(Line::from(vec![
+                    Span::styled(
+                        " ⛔ ÖNÜ KAPALI (Düşük R:R) — GİRME ",
+                        Style::default()
+                            .fg(Color::White)
+                            .bg(Color::Red)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        format!(
+                            " {} ({}/100) │ R:R 1:{:.2} < 1.80 (Karşı Kale: ${})",
+                            plan.direction_label(),
+                            plan.score,
+                            plan.net_rr,
+                            format_price_with_commas(plan.opposing_wall_price.unwrap_or(0.0)),
+                        ),
+                        Style::default()
+                            .fg(Color::LightRed)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                ]));
+                header_used_rows += 1;
+            }
+            SniperPlanStatus::Monitoring => {}
+        }
+    }
+
     if app.detector.logs.is_empty() {
         lines.push(Line::from(Span::styled(
             format!(" 📡 Durum: {}", app.status_message),
@@ -1277,7 +1355,7 @@ fn render_ids_radar_panel(frame: &mut Frame, area: Rect, app: &AppState) {
         )));
     } else {
         let base_asset = app.base_asset();
-        let max_entries = ((area.height.saturating_sub(3)) / 4).max(1) as usize;
+        let max_entries = ((area.height.saturating_sub(header_used_rows)) / 4).max(1) as usize;
         for record in app.detector.logs.iter().take(max_entries) {
             let headline_color = match record.kind {
                 AnomalyKind::Spoof { .. } => Color::LightRed,
@@ -2809,5 +2887,73 @@ mod tests {
         // 5. [t] ile modalı kapat
         app.handle_key_event(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::NONE));
         assert!(!app.show_shadow_alpha_modal);
+    }
+
+    #[test]
+    fn test_sniper_trade_plan_and_low_rr_veto_rendered_in_ids_panel() {
+        use ratatui::{backend::TestBackend, Terminal};
+
+        let mut app = AppState::new(AppConfig::default());
+        app.detector.active_sniper_plan = Some(crate::detector::SniperTradePlan {
+            direction: crate::detector::Side::Bid,
+            score: 90,
+            breakdown: crate::detector::ConfluenceBreakdown {
+                manipulation_pts: 30,
+                flow_pts: 25,
+                fortress_pts: 20,
+                lead_lag_pts: 15,
+                regime_pts: 0,
+            },
+            status: SniperPlanStatus::ActiveAPlus,
+            entry_price: 68_010.0,
+            stop_loss_price: 67_860.0,
+            stop_distance_bps: 22.0,
+            sigma_micro_bps: 8.8,
+            tp1_price: 68_280.0,
+            tp2_price: 68_450.0,
+            net_rr: 2.93,
+            armor_wall_price: Some(68_000.0),
+            armor_wall_age_ms: 14_000,
+            opposing_wall_price: Some(68_452.0),
+            updated_at_ms: 15_000,
+        });
+
+        let backend = TestBackend::new(160, 26);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| render_ui(frame, &app))
+            .expect("A+ Sniper planı hatasız çizilmeli");
+
+        let buffer = terminal.backend().buffer();
+        let mut rendered_text = String::new();
+        for y in 0..buffer.area.height {
+            for x in 0..buffer.area.width {
+                rendered_text.push_str(buffer[(x, y)].symbol());
+            }
+            rendered_text.push('\n');
+        }
+        assert!(rendered_text.contains("A+ SNIPER SETUP (LONG 90/100)"));
+        assert!(rendered_text.contains("R:R 1:2.9"));
+
+        // Şimdi Düşük R:R Veto durumunu test et
+        if let Some(plan) = &mut app.detector.active_sniper_plan {
+            plan.status = SniperPlanStatus::VetoedLowRr;
+            plan.net_rr = 1.15;
+            plan.opposing_wall_price = Some(68_180.0);
+        }
+        terminal
+            .draw(|frame| render_ui(frame, &app))
+            .expect("Düşük R:R Veto uyarısı hatasız çizilmeli");
+
+        let buffer_veto = terminal.backend().buffer();
+        let mut veto_text = String::new();
+        for y in 0..buffer_veto.area.height {
+            for x in 0..buffer_veto.area.width {
+                veto_text.push_str(buffer_veto[(x, y)].symbol());
+            }
+            veto_text.push('\n');
+        }
+        assert!(veto_text.contains("ÖNÜ KAPALI (Düşük R:R) — GİRME"));
+        assert!(veto_text.contains("R:R 1:1.15 < 1.80"));
     }
 }

@@ -635,6 +635,67 @@ impl OrderBook {
             }
         }
     }
+
+    /// Faz 21: Anlık emir defteri kademe dağılımı ve spread'den mikro-volatiliteyi ($\sigma_{\text{micro}}$, bps) hesaplar.
+    /// Dinamik Stop-Hunt korumalı SL tamponu (`2.5 * sigma_micro_bps`) için kullanılır.
+    pub fn realized_micro_volatility_bps(&self) -> f64 {
+        let Some(mid) = self.mid_price() else {
+            return 8.0;
+        };
+        if mid <= 0.0 {
+            return 8.0;
+        }
+        let spread_bps = self
+            .spread()
+            .map(|s| (s / mid) * 10_000.0)
+            .unwrap_or(2.0)
+            .max(0.5);
+
+        let mut weighted_sq_sum = 0.0;
+        let mut total_weight = 0.0;
+
+        for (p, &q) in self.bids.iter().rev().take(5) {
+            let dist_bps = ((mid - p.0).abs() / mid) * 10_000.0;
+            if dist_bps <= 30.0 {
+                weighted_sq_sum += dist_bps * dist_bps * q;
+                total_weight += q;
+            }
+        }
+        for (p, &q) in self.asks.iter().take(5) {
+            let dist_bps = ((p.0 - mid).abs() / mid) * 10_000.0;
+            if dist_bps <= 30.0 {
+                weighted_sq_sum += dist_bps * dist_bps * q;
+                total_weight += q;
+            }
+        }
+
+        let book_dispersion_bps = if total_weight > 0.0 {
+            (weighted_sq_sum / total_weight).sqrt()
+        } else {
+            5.0
+        };
+
+        (book_dispersion_bps * 0.65 + spread_bps * 1.5).clamp(4.0, 18.0)
+    }
+
+    /// Faz 21: Karşı likidite kalesinin hemen önünü (`Kale - 2 tick`) hedeflemek için
+    /// fiyata duyarlı tahmini tick adımını döndürür.
+    pub fn estimated_tick_size(&self) -> f64 {
+        let Some(mid) = self.mid_price() else {
+            return 0.01;
+        };
+        if mid >= 10_000.0 {
+            1.0
+        } else if mid >= 100.0 {
+            0.10
+        } else if mid >= 1.0 {
+            0.01
+        } else if mid >= 0.01 {
+            0.0001
+        } else {
+            0.000001
+        }
+    }
 }
 
 /// 4 borsadan gelen En İyi Alış/Satış (Best Bid/Ask) güncellemelerini ana UI iş parçacığını
@@ -1014,6 +1075,35 @@ impl LeadLagRadar {
             }
             None => "⚡ Arb Makası: Kalibre Ediliyor...".to_string(),
         }
+    }
+
+    /// Faz 21: Öncü borsanın (`👑 Leader`) kırılım yönünün veya çapraz borsa prim/iskonto makasının
+    /// hedeflenen işlem yönünü (`is_long == true` -> LONG, `false` -> SHORT) onaylayıp onaylamadığını döndürür.
+    pub fn confirms_direction(
+        &self,
+        active_exchange: crate::config::Exchange,
+        is_long: bool,
+    ) -> bool {
+        let Some(sum) = self.summary() else {
+            return false;
+        };
+        if let Some(leader_q) = self.quote_for(sum.leader_exchange) {
+            if is_long && leader_q.last_impulse_dir > 0 {
+                return true;
+            }
+            if !is_long && leader_q.last_impulse_dir < 0 {
+                return true;
+            }
+        }
+        if sum.active_exchange_count >= 2 && sum.spread_bps >= 0.4 {
+            if is_long && sum.high_exchange != active_exchange {
+                return true;
+            }
+            if !is_long && sum.low_exchange != active_exchange {
+                return true;
+            }
+        }
+        false
     }
 }
 

@@ -462,7 +462,99 @@ impl SpotRegimeState {
     }
 }
 
-    /// Emir yönü (Alış veya Satış kademesi).
+/// Faz 21: 5-Faktörlü Kurumsal Konfluens Puan Dağılımı (`0..=100`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ConfluenceBreakdown {
+    /// 1. Manipülasyon Kanıtı (`+30p`): Karşı tarafta `👻 Spoof` duvarı çekilmesi veya aynı yönde `🧊 Iceberg` emilimi.
+    pub manipulation_pts: u8,
+    /// 2. Agresif Akış Onayı (`+25p`): `💥 Market Sweep` veya 60s `CVD` alıcı/satıcı oranının >= %65 olması.
+    pub flow_pts: u8,
+    /// 3. Doğrulanmış Kale Zırhı (`+20p`): En az `10+ saniye` hayatta kalmış ve kısmi işlem görmüş kurumsal kale.
+    pub fortress_pts: u8,
+    /// 4. Çapraz Borsa Öncülüğü (`+15p`): Faz 17 `Lead-Lag` öncü borsasının yönü onaylaması.
+    pub lead_lag_pts: u8,
+    /// 5. Mikro Yapı Rejimi Uyumu (`+10p`): Faz 18 rejiminin `💥 Likidite Vakumu` veya `🛡️ Gizli Emilim` olması.
+    pub regime_pts: u8,
+}
+
+impl ConfluenceBreakdown {
+    pub fn total_score(&self) -> u8 {
+        self.manipulation_pts
+            .saturating_add(self.flow_pts)
+            .saturating_add(self.fortress_pts)
+            .saturating_add(self.lead_lag_pts)
+            .saturating_add(self.regime_pts)
+            .min(100)
+    }
+}
+
+/// Faz 21: Sniper İşlem Planı Durumu (`🔥 A+ SNIPER SETUP`, `⛔ ÖNÜ KAPALI VETO`, `⏳ İZLENİYOR`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SniperPlanStatus {
+    /// Skor >= 80/100 ve karşı kaleye kadar Net R:R >= 1.8 (`🔥 A+ SNIPER SETUP`)
+    ActiveAPlus,
+    /// Karşı likidite kalesi çok yakın olduğu için Net R:R < 1.8 (`⛔ ÖNÜ KAPALI (Düşük R:R) — GİRME`)
+    VetoedLowRr,
+    /// Skor henüz < 80/100 (konfluens bekleniyor)
+    Monitoring,
+}
+
+/// Faz 21: Çoklu Faktör Konfluens ve Anti-Stop-Hunt `A+` Sniper İşlem Planı.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SniperTradePlan {
+    /// İşlem yönü (`Side::Bid` = `LONG`, `Side::Ask` = `SHORT`)
+    pub direction: Side,
+    /// 5 faktörlü toplam konviksiyon skoru (`0..=100`)
+    pub score: u8,
+    /// Faktör bazlı puan kırılımı
+    pub breakdown: ConfluenceBreakdown,
+    /// Plan durumu (`ActiveAPlus`, `VetoedLowRr`, `Monitoring`)
+    pub status: SniperPlanStatus,
+    /// Önerilen giriş fiyatı (En iyi Ask/Bid veya orta fiyat)
+    pub entry_price: f64,
+    /// Mikro-volatilite (`2.5 * sigma_micro`) tamponlu kale arkası Stop-Loss fiyatı
+    pub stop_loss_price: f64,
+    /// Giriş ile Stop-Loss arasındaki baz puan mesafesi
+    pub stop_distance_bps: f64,
+    /// Hesaplanan anlık mikro-volatilite ($\sigma_{\text{micro}}$, bps)
+    pub sigma_micro_bps: f64,
+    /// 1. Kâr Al hedefi (`TP1` — ara likidite boşluğu)
+    pub tp1_price: f64,
+    /// 2. Kâr Al hedefi (`TP2` — karşı kalenin `2 tick` önü / Liquidity Void)
+    pub tp2_price: f64,
+    /// Karşı kalenin `2 tick` önüne kadar olan gerçekçi Risk:Ödül oranı (`R:R`)
+    pub net_rr: f64,
+    /// Stop-Loss zırhı olarak kullanılan doğrulanmış kalenin fiyatı
+    pub armor_wall_price: Option<f64>,
+    /// Zırh kalesinin tahtada hayatta kalma süresi (ms)
+    pub armor_wall_age_ms: u64,
+    /// Karşı taraftaki engelleyici direnç/destek kalesinin fiyatı
+    pub opposing_wall_price: Option<f64>,
+    /// Planın güncellendiği zaman damgası (ms)
+    pub updated_at_ms: u64,
+}
+
+impl SniperTradePlan {
+    /// Kurulumun hem `Skor >= 80/100` hem de `Net R:R >= 1.8` şartını sağlayıp sağlamadığını döndürür.
+    pub fn is_a_plus(&self) -> bool {
+        self.score >= 80 && self.status == SniperPlanStatus::ActiveAPlus
+    }
+
+    /// Karşı kale çok yakın olduğu için (`Net R:R < 1.8`) işlemin veto edilip edilmediğini döndürür.
+    pub fn is_vetoed(&self) -> bool {
+        self.status == SniperPlanStatus::VetoedLowRr
+    }
+
+    /// İşlem yönü etiketini (`LONG` veya `SHORT`) döndürür.
+    pub fn direction_label(&self) -> &'static str {
+        match self.direction {
+            Side::Bid => "LONG",
+            Side::Ask => "SHORT",
+        }
+    }
+}
+
+/// Emir yönü (Alış veya Satış kademesi).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum Side {
     Bid,
@@ -806,6 +898,8 @@ pub struct AnomalyDetector {
     pub current_regime: SpotRegimeState,
     /// Faz 20: Gerçekçi Komisyon ve Kayma Cezalı Gölge PnL ve Alfa Motoru (`[t]`)
     pub shadow_alpha: ShadowAlphaEngine,
+    /// Faz 21: Aktif 5-Faktörlü Konfluens & Anti-Stop-Hunt `A+` Sniper İşlem Planı
+    pub active_sniper_plan: Option<SniperTradePlan>,
 }
 
 impl Default for AnomalyDetector {
@@ -836,6 +930,7 @@ impl AnomalyDetector {
             last_sweep_event: None,
             current_regime: SpotRegimeState::default(),
             shadow_alpha: ShadowAlphaEngine::new(),
+            active_sniper_plan: None,
         }
     }
 
@@ -1002,6 +1097,7 @@ impl AnomalyDetector {
     /// Yalnızca IDS günlük kayıtlarını temizler (`[c]` kısayolu için).
     pub fn clear_logs(&mut self) {
         self.logs.clear();
+        self.active_sniper_plan = None;
     }
 
     /// Parite değiştiğinde tüm izleme durumunu ve kayıtları sıfırlar.
@@ -1019,6 +1115,7 @@ impl AnomalyDetector {
         self.last_sweep_event = None;
         self.current_regime = SpotRegimeState::default();
         self.shadow_alpha.reset();
+        self.active_sniper_plan = None;
     }
 
     /// Mevcut sistem saatinden milisaniye hassasiyetli (`HH:MM:SS.mmm`) zaman damgası üretir.
@@ -1587,6 +1684,271 @@ impl AnomalyDetector {
         self.current_regime = state;
         state
     }
+
+    /// Faz 21: Belirli bir fiyat kademesindeki duvarın "Sahte Kale" (Spoof yemi) olmadığını,
+    /// en az `10+ saniye` (`>= 10_000 ms`) tahtada hayatta kaldığını VE kısmi işlem gördüğünü
+    /// (`executed_qty > 0.0`) doğrular. Doğrulanmışsa kalenin yaşını (`age_ms`) döndürür.
+    pub fn is_verified_armor_wall(&self, side: Side, price: f64, now_ms: u64) -> Option<u64> {
+        let key = (side, OrderedPrice::new(price));
+        let wall = self.tracked_walls.get(&key)?;
+        let age_ms = now_ms.saturating_sub(wall.created_at_ms);
+        if age_ms >= 10_000 && wall.executed_qty > 0.0 {
+            Some(age_ms)
+        } else {
+            None
+        }
+    }
+
+    /// İlgili yönde (`Side::Bid` = Destek, `Side::Ask` = Direnç) doğrulanmış (`>= 10s` + kısmi işlem görmüş)
+    /// en güçlü kurumsal kale zırhını `(price, age_ms)` olarak bulur.
+    fn find_verified_armor_on_side(&self, side: Side, now_ms: u64) -> Option<(f64, u64)> {
+        self.tracked_walls
+            .values()
+            .filter(|w| {
+                w.side == side
+                    && now_ms.saturating_sub(w.created_at_ms) >= 10_000
+                    && w.executed_qty > 0.0
+                    && w.current_qty > 0.0
+            })
+            .max_by(|a, b| {
+                (a.price * a.current_qty)
+                    .partial_cmp(&(b.price * b.current_qty))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .map(|w| (w.price, now_ms.saturating_sub(w.created_at_ms)))
+    }
+
+    /// Faz 21: Tek bir yön (`Side::Bid` = LONG veya `Side::Ask` = SHORT) için
+    /// 5-Faktörlü Kurumsal Konfluens puanını, `2.5 * sigma_micro` Stop-Hunt korumalı SL'yi
+    /// ve karşı kale (`Kale - 2 tick`) Likidite Boşluğu R:R planını hesaplar.
+    fn build_candidate_plan(
+        &self,
+        direction: Side,
+        book: &OrderBook,
+        lead_lag_confirms: bool,
+        now_ms: u64,
+    ) -> Option<SniperTradePlan> {
+        let (best_bid, _) = book.best_bid()?;
+        let (best_ask, _) = book.best_ask()?;
+        if best_bid <= 0.0 || best_ask < best_bid {
+            return None;
+        }
+        let is_long = direction == Side::Bid;
+        let entry_price = if is_long { best_ask } else { best_bid };
+
+        // 1. Faktör: Manipülasyon Kanıtı (+30p)
+        // Karşı tarafta `👻 Spoof` duvarının çekilmesi veya aynı yönde `🧊 Iceberg` emilimi (son 30s içinde)
+        const SIGNAL_TTL_MS: u64 = 30_000;
+        let counter_side = if is_long { Side::Ask } else { Side::Bid };
+        let has_counter_spoof = self
+            .last_spoof_event
+            .map(|(s, ts)| s == counter_side && now_ms.saturating_sub(ts) <= SIGNAL_TTL_MS)
+            .unwrap_or(false);
+        let has_same_iceberg = self
+            .last_iceberg_event
+            .map(|(s, ts)| s == direction && now_ms.saturating_sub(ts) <= SIGNAL_TTL_MS)
+            .unwrap_or(false);
+        let manipulation_pts = if has_counter_spoof || has_same_iceberg {
+            30
+        } else {
+            0
+        };
+
+        // 2. Faktör: Agresif Akış Onayı (+25p)
+        // `💥 Market Sweep` veya 60s `CVD` alıcı/satıcı oranının >= %65 ile yönü desteklemesi
+        let (buy_pct, sell_pct) = book.cvd.rolling_60s_ratio(now_ms);
+        let has_sweep = self
+            .last_sweep_event
+            .map(|(s, ts)| s == direction && now_ms.saturating_sub(ts) <= SIGNAL_TTL_MS)
+            .unwrap_or(false);
+        let cvd_supports = if is_long {
+            buy_pct >= 65.0
+        } else {
+            sell_pct >= 65.0
+        };
+        let flow_pts = if has_sweep || cvd_supports { 25 } else { 0 };
+
+        // 3. Faktör: Doğrulanmış Kale Zırhı (+20p)
+        // Sadece tahtada en az `10+ saniye` hayatta kalmış ve kısmi işlem görmüş kurumsal kale!
+        let clusters = book.find_liquidity_fortresses(50);
+        let own_cluster_fortress = if is_long {
+            clusters.support
+        } else {
+            clusters.resistance
+        };
+        let opposing_cluster_fortress = if is_long {
+            clusters.resistance
+        } else {
+            clusters.support
+        };
+
+        let verified_armor = own_cluster_fortress
+            .and_then(|f| {
+                self.is_verified_armor_wall(direction, f.price, now_ms)
+                    .map(|age| (f.price, age))
+            })
+            .or_else(|| self.find_verified_armor_on_side(direction, now_ms));
+
+        let (fortress_pts, armor_wall_price, armor_wall_age_ms) = match verified_armor {
+            Some((price, age_ms)) => (20, Some(price), age_ms),
+            None => (
+                0,
+                own_cluster_fortress.map(|f| f.price),
+                own_cluster_fortress
+                    .and_then(|f| {
+                        self.tracked_walls
+                            .get(&(direction, OrderedPrice::new(f.price)))
+                            .map(|w| now_ms.saturating_sub(w.created_at_ms))
+                    })
+                    .unwrap_or(0),
+            ),
+        };
+
+        // 4. Faktör: Çapraz Borsa Öncülüğü (+15p)
+        let lead_lag_pts = if lead_lag_confirms { 15 } else { 0 };
+
+        // 5. Faktör: Mikro Yapı Rejimi Uyumu (+10p)
+        let regime_matches = matches!(
+            self.current_regime.kind,
+            SpotRegimeKind::VacuumCascade { side } | SpotRegimeKind::InstitutionalAbsorption { side }
+                if side == direction
+        );
+        let regime_pts = if regime_matches { 10 } else { 0 };
+
+        let breakdown = ConfluenceBreakdown {
+            manipulation_pts,
+            flow_pts,
+            fortress_pts,
+            lead_lag_pts,
+            regime_pts,
+        };
+        let score = breakdown.total_score();
+
+        // 21.2: Mikro-Volatilite (σ_micro) Uyarlamalı Stop-Hunt Korumalı Stop-Loss
+        // Kalenin arkasına son 60s mikro-volatilitenin 2.5x katı tampon bırakılır (minimum 12 bps).
+        let sigma_micro_bps = book.realized_micro_volatility_bps();
+        let buffer_bps = (2.5 * sigma_micro_bps).max(12.0);
+        let anchor_price = armor_wall_price.unwrap_or(if is_long { best_bid } else { best_ask });
+
+        let stop_loss_price = if is_long {
+            let candidate_sl = anchor_price * (1.0 - buffer_bps / 10_000.0);
+            candidate_sl.min(entry_price * (1.0 - 0.0010))
+        } else {
+            let candidate_sl = anchor_price * (1.0 + buffer_bps / 10_000.0);
+            candidate_sl.max(entry_price * (1.0 + 0.0010))
+        };
+
+        let risk_abs = (entry_price - stop_loss_price).abs().max(entry_price * 0.0005);
+        let stop_distance_bps = (risk_abs / entry_price) * 10_000.0;
+
+        // 21.2: Gerçekçi Likidite Boşluğu Hedefleri (TP1 & TP2) — `Karşı Kale - 2 tick`
+        let tick = book.estimated_tick_size();
+        let opposing_wall_price = opposing_cluster_fortress.map(|f| f.price);
+
+        let (tp1_price, tp2_price, net_rr) = if let Some(opp_price) = opposing_wall_price {
+            if is_long && opp_price > entry_price {
+                let void_tp2 = (opp_price - 2.0 * tick).max(entry_price + tick);
+                let reward_abs = (void_tp2 - entry_price).max(0.0);
+                let rr = reward_abs / risk_abs;
+                let tp1_offset = (risk_abs * 1.8).min(reward_abs * 0.65);
+                (entry_price + tp1_offset, void_tp2, rr)
+            } else if !is_long && opp_price < entry_price {
+                let void_tp2 = (opp_price + 2.0 * tick).min(entry_price - tick);
+                let reward_abs = (entry_price - void_tp2).max(0.0);
+                let rr = reward_abs / risk_abs;
+                let tp1_offset = (risk_abs * 1.8).min(reward_abs * 0.65);
+                (entry_price - tp1_offset, void_tp2, rr)
+            } else {
+                let rr = 2.6;
+                let tp1 = if is_long {
+                    entry_price + risk_abs * 1.8
+                } else {
+                    entry_price - risk_abs * 1.8
+                };
+                let tp2 = if is_long {
+                    entry_price + risk_abs * rr
+                } else {
+                    entry_price - risk_abs * rr
+                };
+                (tp1, tp2, rr)
+            }
+        } else {
+            let rr = 2.6;
+            let tp1 = if is_long {
+                entry_price + risk_abs * 1.8
+            } else {
+                entry_price - risk_abs * 1.8
+            };
+            let tp2 = if is_long {
+                entry_price + risk_abs * rr
+            } else {
+                entry_price - risk_abs * rr
+            };
+            (tp1, tp2, rr)
+        };
+
+        let status = if score >= 55 && net_rr < 1.8 {
+            SniperPlanStatus::VetoedLowRr
+        } else if score >= 80 {
+            SniperPlanStatus::ActiveAPlus
+        } else {
+            SniperPlanStatus::Monitoring
+        };
+
+        Some(SniperTradePlan {
+            direction,
+            score,
+            breakdown,
+            status,
+            entry_price,
+            stop_loss_price,
+            stop_distance_bps,
+            sigma_micro_bps,
+            tp1_price,
+            tp2_price,
+            net_rr,
+            armor_wall_price,
+            armor_wall_age_ms,
+            opposing_wall_price,
+            updated_at_ms: now_ms,
+        })
+    }
+
+    /// Faz 21: Canlı L2 tahtası, 5-faktörlü kurumsal konfluens, doğrulanmış kale zırhı (`>= 10s`)
+    /// ve karşı kale Likidite Boşluğu (`Liquidity Void`) R:R analizini çalıştırarak
+    /// en güçlü `SniperTradePlan` kurulumunu günceller.
+    pub fn evaluate_sniper_confluence(
+        &mut self,
+        book: &OrderBook,
+        lead_lag_long_ok: bool,
+        lead_lag_short_ok: bool,
+        now_ms: u64,
+    ) -> Option<SniperTradePlan> {
+        let long_plan = self.build_candidate_plan(Side::Bid, book, lead_lag_long_ok, now_ms);
+        let short_plan = self.build_candidate_plan(Side::Ask, book, lead_lag_short_ok, now_ms);
+
+        let chosen = match (long_plan, short_plan) {
+            (Some(l), Some(s)) => {
+                if l.score > s.score || (l.score == s.score && l.net_rr >= s.net_rr) {
+                    Some(l)
+                } else {
+                    Some(s)
+                }
+            }
+            (Some(l), None) => Some(l),
+            (None, Some(s)) => Some(s),
+            (None, None) => None,
+        };
+
+        if let Some(plan) = chosen {
+            if plan.score >= 55 {
+                self.active_sniper_plan = Some(plan.clone());
+                return Some(plan);
+            }
+        }
+        self.active_sniper_plan = None;
+        None
+    }
 }
 
 #[cfg(test)]
@@ -1941,5 +2303,91 @@ mod tests {
         assert!((engine.horizon_30s.avg_net_alpha_bps() - 17.5).abs() < 0.2);
         assert!(engine.horizon_30s.cumulative_net_usd > 17.0);
         assert!(engine.pending_trades.is_empty());
+    }
+
+    #[test]
+    fn test_confluence_sniper_5_factor_scoring_anti_stop_hunt_and_low_rr_veto() {
+        let mut detector = AnomalyDetector::new(50);
+        let mut book = OrderBook::new();
+        let threshold_usd = 500_000.0;
+
+        // 1. Başlangıç tahtası: 68,000.00 BID kademesinde 30 BTC (~$2.04M) kurumsal destek kalesi,
+        // karşı tarafta ise 68,850.00 ASK kademesinde uzak direnç kalesi (Geniş Liquidity Void!)
+        book.apply_snapshot(
+            1,
+            &[(68_005.0, 2.0), (68_000.0, 30.0), (67_990.0, 2.0)],
+            &[(68_010.0, 2.0), (68_020.0, 2.0), (68_850.0, 35.0)],
+        );
+        detector.seed_from_orderbook(&book, threshold_usd, 1_000);
+
+        // Henüz 2 saniye geçmişken ve işlem görmemişken (Sahte Kale / Spoof Yemi Riski):
+        // is_verified_armor_wall None dönmeli!
+        assert!(detector
+            .is_verified_armor_wall(Side::Bid, 68_000.0, 3_000)
+            .is_none());
+
+        // 68,000.00 BID kalesi kısmi işlem görüyor (gerçek kurumsal alıcı emilimi) ve 12 saniye hayatta kalıyor (t = 13_000ms)
+        detector.on_trade(68_000.0, 1.5, true, 28.5, threshold_usd, 5_000, "12:00:05.000");
+        assert_eq!(
+            detector.is_verified_armor_wall(Side::Bid, 68_000.0, 13_000),
+            Some(12_000)
+        );
+
+        // Faktör 1 (+30p): Karşı (ASK) tarafta sahte duvar çekilmesi (Spoof)
+        detector.on_depth_changes(
+            &[LevelChange {
+                side: BookSide::Ask,
+                price: 68_050.0,
+                previous_qty: 0.0,
+                new_qty: 20.0,
+            }],
+            threshold_usd,
+            12_000,
+            "12:00:12.000",
+        );
+        detector.on_depth_changes(
+            &[LevelChange {
+                side: BookSide::Ask,
+                price: 68_050.0,
+                previous_qty: 20.0,
+                new_qty: 0.0,
+            }],
+            threshold_usd,
+            12_400,
+            "12:00:12.400",
+        );
+
+        // Faktör 2 (+25p): 60s CVD alıcı oranı >= %65
+        book.cvd.on_trade(900_000.0, false, 12_500);
+        // Faktör 5 (+10p): Rejim -> Likidite Vakumu (Alım Baskını)
+        detector.evaluate_spot_regime(&book, 13_000);
+
+        // Faktör 4 (+15p): Lead-Lag öncü borsa onayı ile 5 faktörün tamamı aktif (30 + 25 + 20 + 15 + 10 = 100/100)
+        let plan = detector
+            .evaluate_sniper_confluence(&book, true, false, 13_000)
+            .expect("A+ Sniper planı üretilmeli");
+
+        assert_eq!(plan.direction, Side::Bid);
+        assert_eq!(plan.score, 100);
+        assert_eq!(plan.status, SniperPlanStatus::ActiveAPlus);
+        assert!(plan.is_a_plus());
+        assert!(plan.stop_loss_price < 68_000.0);
+        // TP2 karşı direnç kalesinin (68,850.0) 2 tick ($2.00) önünde olmalı (68,848.0)
+        assert!((plan.tp2_price - 68_848.0).abs() < 1e-6);
+        assert!(plan.net_rr >= 1.8);
+
+        // Şimdi karşı direnç kalesi çok yakına (68,080.00 ASK) konulursa -> Net R:R < 1.8 olacağı için
+        // 100/100 skora rağmen otomatik olarak `VetoedLowRr` (`⛔ ÖNÜ KAPALI — GİRME`) olmalı!
+        book.apply_snapshot(
+            2,
+            &[(68_005.0, 2.0), (68_000.0, 30.0), (67_990.0, 2.0)],
+            &[(68_010.0, 2.0), (68_080.0, 45.0)],
+        );
+        let vetoed_plan = detector
+            .evaluate_sniper_confluence(&book, true, false, 13_500)
+            .expect("Veto edilen plan dönmeli");
+        assert_eq!(vetoed_plan.status, SniperPlanStatus::VetoedLowRr);
+        assert!(vetoed_plan.is_vetoed());
+        assert!(vetoed_plan.net_rr < 1.8);
     }
 }
