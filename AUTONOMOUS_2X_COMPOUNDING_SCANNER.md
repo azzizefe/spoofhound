@@ -149,3 +149,4 @@ Terminalde yeni `[o]` (Opportunities) tuşuna basıldığında açılacak ekran 
 3. **Faz 31 (Yeni):** `Autonomous 2x Compounding Scanner`:
    - Arka planda 50 pariteyi asenkron tarayan `ScannerWorker`.
    - `[o]` kısayolu ile açılan sıralama tablosu ve otomatik tek-tık Sniper bilet entegrasyonu.
+
