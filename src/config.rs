@@ -1,5 +1,6 @@
-/// Varsayılan hızlı geçiş ve arama havuzundaki popüler yüksek hacimli işlem çiftleri (32 Parite).
+/// Varsayılan hızlı geçiş ve arama havuzundaki popüler yüksek hacimli işlem çiftleri (110+ Parite).
 pub const DEFAULT_POPULAR_SYMBOLS: &[&str] = &[
+    // --- Mega-Cap & Blue Chip L1 ---
     "BTCUSDT",
     "ETHUSDT",
     "SOLUSDT",
@@ -8,29 +9,117 @@ pub const DEFAULT_POPULAR_SYMBOLS: &[&str] = &[
     "DOGEUSDT",
     "ADAUSDT",
     "AVAXUSDT",
-    "SUIUSDT",
-    "LINKUSDT",
-    "PEPEUSDT",
     "TONUSDT",
     "DOTUSDT",
     "NEARUSDT",
-    "APTUSDT",
-    "ARBUSDT",
-    "OPUSDT",
-    "INJUSDT",
-    "FETUSDT",
-    "RENDERUSDT",
-    "WIFUSDT",
-    "BONKUSDT",
-    "SHIBUSDT",
     "TRXUSDT",
     "LTCUSDT",
     "BCHUSDT",
-    "UNIUSDT",
-    "AAVEUSDT",
+    "ATOMUSDT",
+    "ICPUSDT",
+    "HBARUSDT",
+    "KASUSDT",
+    // --- Yeni Nesil L1 / L2 & Modüler Altyapı ---
+    "SUIUSDT",
+    "APTUSDT",
+    "ARBUSDT",
+    "OPUSDT",
     "TIAUSDT",
     "SEIUSDT",
-    "ATOMUSDT",
+    "STRKUSDT",
+    "ZKUSDT",
+    "BLASTUSDT",
+    "MANTAUSDT",
+    "STXUSDT",
+    "RUNEUSDT",
+    "EIGENUSDT",
+    "ZROUSDT",
+    "DYMUSDT",
+    "ALTUSDT",
+    "SAGAUSDT",
+    "OMNIUSDT",
+    "TAIKOUSDT",
+    "SCRUSDT",
+    "AXLUSDT",
+    "SAFEUSDT",
+    "KAIAUSDT",
+    // --- Yapay Zeka (AI & DePIN & Compute) ---
+    "TAOUSDT",
+    "FETUSDT",
+    "RENDERUSDT",
+    "WLDUSDT",
+    "IOUSDT",
+    "ARKMUSDT",
+    "GRASSUSDT",
+    "AIOZUSDT",
+    "ATHUSDT",
+    "SPECUSDT",
+    "NOSUSDT",
+    "GLMUSDT",
+    // --- Yeni & Çılgın Hacimli Memecoinler (Balina Manipülasyon Cenneti) ---
+    "PEPEUSDT",
+    "WIFUSDT",
+    "BONKUSDT",
+    "SHIBUSDT",
+    "FLOKIUSDT",
+    "POPCATUSDT",
+    "NEIROUSDT",
+    "BOMEUSDT",
+    "MEWUSDT",
+    "TURBOUSDT",
+    "BRETTUSDT",
+    "GOATUSDT",
+    "MOODENGUSDT",
+    "SPXUSDT",
+    "DEGENUSDT",
+    "GIGAUSDT",
+    "PONKEUSDT",
+    "SLERFUSDT",
+    "MYROUSDT",
+    "1000SATSUSDT",
+    "ORDIUSDT",
+    // --- DeFi, Restaking, DEX & Kurumsal RWA ---
+    "LINKUSDT",
+    "UNIUSDT",
+    "AAVEUSDT",
+    "INJUSDT",
+    "ENAUSDT",
+    "ETHFIUSDT",
+    "PENDLEUSDT",
+    "ONDOUSDT",
+    "JUPUSDT",
+    "PYTHUSDT",
+    "RAYUSDT",
+    "WUSDT",
+    "JTOUSDT",
+    "CRVUSDT",
+    "MKRUSDT",
+    "SNXUSDT",
+    "DYDXUSDT",
+    "LDOUSDT",
+    "COMPUSDT",
+    "1INCHUSDT",
+    // --- Tarihi Balina Squeeze & Ani Pump/Dump Tokenları ---
+    "TRBUSDT",
+    "BLZUSDT",
+    "GASUSDT",
+    "LOOMUSDT",
+    "BIGTIMEUSDT",
+    // --- Web3 Gaming & Metaverse / NFT ---
+    "IMXUSDT",
+    "BLURUSDT",
+    "PORTALUSDT",
+    "BEAMUSDT",
+    "PIXELUSDT",
+    "XAIUSDT",
+    "GALAUSDT",
+    // --- Telegram / Mini-App Ekosistemi ---
+    "NOTUSDT",
+    "DOGSUSDT",
+    "CATIUSDT",
+    "HMSTRUSDT",
+    // --- Merkeziyetsiz Depolama & Diğer ---
+    "ARUSDT",
     "FILUSDT",
 ];
 
@@ -369,13 +458,20 @@ mod tests {
         let pepe_matches = cfg.filter_symbols("pepe");
         assert_eq!(pepe_matches.first().map(String::as_str), Some("PEPEUSDT"));
 
-        // Listede olmayan özel bir sembolü ("ena") filtreleme ve seçme
+        // Listede olan bir sembolü ("ena") filtreleme ve seçme
         let ena_matches = cfg.filter_symbols("ena");
         assert!(ena_matches.contains(&"ENAUSDT".to_string()));
 
         let selected = cfg.set_symbol("ena").expect("ENAUSDT seçilebilmeli");
         assert_eq!(selected, "ENAUSDT");
         assert_eq!(cfg.symbol, "ENAUSDT");
+
+        // Listede olmayan tamamen özel bir sembolü ("portal") filtreleme ve seçme
+        let portal_matches = cfg.filter_symbols("portal");
+        assert!(portal_matches.contains(&"PORTALUSDT".to_string()));
+        let custom_selected = cfg.set_symbol("portal").expect("PORTALUSDT seçilebilmeli");
+        assert_eq!(custom_selected, "PORTALUSDT");
+        assert_eq!(cfg.symbol, "PORTALUSDT");
     }
 
     #[test]
