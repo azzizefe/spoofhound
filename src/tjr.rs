@@ -844,7 +844,12 @@ impl TjrEngine {
                 continue;
             }
 
-            if fvg.is_replenished && !fvg.is_retested && fvg.contains_price(price) {
+            let reached_ce = match fvg.side {
+                Side::Bid => price <= fvg.consequent_encroachment,
+                Side::Ask => price >= fvg.consequent_encroachment,
+            };
+
+            if fvg.is_replenished && !fvg.is_retested && fvg.contains_price(price) && reached_ce {
                 fvg.is_retested = true;
                 fvg.retested_at_ms = Some(now_ms);
                 retested_fvg = Some(fvg.clone());
@@ -1153,6 +1158,10 @@ mod tests {
         let active = engine.nearest_active_fvg(68_100.0);
         assert!(active.is_some());
         assert!(active.unwrap().is_replenished);
+
+        // Boşluğa girdi ancak CE (%50, 68_040.0) seviyesine henüz inmedi -> Retest tetiklenmemeli
+        let pre_retest = engine.on_price_tick_fvgs(68_060.0, 1_800);
+        assert!(pre_retest.is_none());
 
         // Fiyat CE mıknatısına (68_040.0) doğru geri çekiliyor (Retest)
         let retest = engine.on_price_tick_fvgs(68_040.0, 2_000);
