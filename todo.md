@@ -508,9 +508,9 @@ Sübjektif ve 1m/5m mum kapanışını bekleyen gecikmeli grafik çizimleri yeri
 ## 🕳️ Faz 28: Yenilenme Korumalı (Replenishment Gated) Mikro-FVG & Retest Motoru
 > **⚠️ Acımasız Kuant Eleştirisi (Dolmayan Hayali Boşluk Kusuru):**
 > *Perakende SMC trader'larının "fiyat her FVG'yi doldurmak zorundadır" inancı tam bir yanılgıdır! Güçlü piyasalarda fiyat o boşluğa asla geri dönmez; dönerse de çoğu zaman retest yapıp dönmek yerine stopu patlatıp geçer.*
-- [ ] **28.1. L2 Derinlik Boşluğu (Order Book Fair Value Gap) Tespiti (`tjr.rs`):**
+- [x] **28.1. L2 Derinlik Boşluğu (Order Book Fair Value Gap) Tespiti (`tjr.rs`):**
   - Agresif piyasa baskınında (`Whale Market Sweep`) aniden sıfırlanan ve arkasında likidite boşluğu bırakan fiyat aralığını (`Vacuum Gap`) milisaniyelik hassasiyetle kaydetme.
-- [ ] **28.2. Yenilenme Hızı Filtresi (Replenishment Rate) & Zaman Aşımı:**
+- [x] **28.2. Yenilenme Hızı Filtresi (Replenishment Rate) & Zaman Aşımı:**
   - Boşluğun geçerli sayılması için piyasa yapıcı botların fiyatın önüne yeni destek duvarları ördüğünün (Replenishment) kanıtlanması; 30 saniye içinde test edilmeyen boşlukların geçersiz (abandoned gap) sayılarak iptal edilmesi.
   - Likidite vakumunun orta noktası ($CE - Consequent Encroachment / \%50$) ve sınırlarını mıknatıs retest hedefi olarak izleme.
 

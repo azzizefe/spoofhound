@@ -426,6 +426,9 @@ impl AppState {
                     now_ms,
                 );
                 self.detector.evaluate_spot_regime(&self.orderbook, now_ms);
+                let clusters = self.orderbook.find_liquidity_fortresses(50);
+                self.tjr.sync_orderbook_fortresses(&clusters);
+                self.tjr.check_fvg_replenishment(&self.orderbook, now_ms);
                 self.status_message = format!("[{ex_str}] Canlı L2 akışı aktif ({symbol})");
             }
             MarketEvent::DepthDelta {
@@ -490,6 +493,7 @@ impl AppState {
                             self.detector.evaluate_spot_regime(&self.orderbook, now_ms);
                             let clusters = self.orderbook.find_liquidity_fortresses(50);
                             self.tjr.sync_orderbook_fortresses(&clusters);
+                            self.tjr.check_fvg_replenishment(&self.orderbook, now_ms);
                             self.refresh_sniper_plan(now_ms);
                         }
                     }
@@ -547,6 +551,17 @@ impl AppState {
                         spread_bps,
                         effective_ms,
                     );
+                    // Faz 28: Balina piyasa baskınında L2 FVG vakum boşluğunu kaydet
+                    if let AnomalyKind::MarketSweep { side, price_start, price_end, total_usd, .. } = trade_alert.kind {
+                        if let Some(fvg) = self.tjr.on_market_sweep(side, price_start, price_end, total_usd, effective_ms) {
+                            self.status_message = format!(
+                                "🕳️ TJR MİKRO-FVG: {} açıldı | CE: ${:.2} ({}bps)",
+                                fvg.label_tr(),
+                                fvg.consequent_encroachment,
+                                fvg.gap_size_bps().round()
+                            );
+                        }
+                    }
                 }
                 self.detector
                     .evaluate_spot_regime(&self.orderbook, effective_ms);
@@ -556,6 +571,15 @@ impl AppState {
                     is_buyer_maker,
                     effective_ms,
                 );
+                // Faz 28: FVG yenilenme ve retest mıknatısı takibi
+                self.tjr.check_fvg_replenishment(&self.orderbook, effective_ms);
+                if let Some(retested_fvg) = self.tjr.on_price_tick_fvgs(price, effective_ms) {
+                    self.status_message = format!(
+                        "🧲 TJR FVG RETEST: {} CE (%50) mıknatısına (${:.2}) ulaşıldı!",
+                        retested_fvg.label_tr(),
+                        retested_fvg.consequent_encroachment
+                    );
+                }
                 // Faz 26 & 27: TJR Likidite havuzları seans tepe/dip ve sweep takibi + Rejim korumalı CVD/OBI Kırılım Ayrıştırıcı
                 let trade_notional_usd = price * quantity;
                 if let Some(swept_pool) = self.tjr.on_trade_tick(price, trade_notional_usd, effective_ms) {

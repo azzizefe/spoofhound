@@ -1,6 +1,6 @@
 use crate::{
     detector::{Side, SpotRegimeKind},
-    orderbook::LiquidityClusters,
+    orderbook::{LiquidityClusters, OrderBook},
 };
 
 /// Faz 27: Kırılım vs Likidite Tuzağı Sınıflandırması.
@@ -228,6 +228,93 @@ impl LiquidityClusterBand {
     }
 }
 
+pub const FVG_ABANDONED_TIMEOUT_MS: u64 = 30_000;
+pub const MIN_REPLENISHMENT_USD: f64 = 15_000.0;
+
+/// Faz 28: L2 Derinlik Boşluğu (Order Book Fair Value Gap / Vacuum Gap).
+#[derive(Debug, Clone, PartialEq)]
+pub struct OrderBookFvg {
+    pub id: u64,
+    /// Boşluğun yönü (`Side::Bid` = Boğa FVG / Alıcı baskını arkası, `Side::Ask` = Ayı FVG / Satıcı baskını arkası)
+    pub side: Side,
+    /// Boşluğun alt sınır fiyatı
+    pub low_price: f64,
+    /// Boşluğun üst sınır fiyatı
+    pub high_price: f64,
+    /// Consequent Encroachment (CE - %50 Denge / Mıknatıs Seviyesi)
+    pub consequent_encroachment: f64,
+    /// Boşluğu oluşturan piyasa baskını (Sweep) tutarı ($USD$)
+    pub sweep_usd: f64,
+    /// Oluşturulma zaman damgası (ms)
+    pub created_at_ms: u64,
+    /// Yenilenme onayı: Piyasa yapıcı botlar arkadan yeni likidite duvarları ördü mü?
+    pub is_replenished: bool,
+    /// Yenilenme anındaki toplam derinlik ($USD$)
+    pub replenished_depth_usd: f64,
+    /// Fiyat boşluğu / CE seviyesini test etti mi?
+    pub is_retested: bool,
+    pub retested_at_ms: Option<u64>,
+    /// Boşluk tamamen dolduruldu mu?
+    pub is_filled: bool,
+    /// 30 saniye içinde test edilmeyip zaman aşımına uğradı mı (Abandoned Gap)?
+    pub is_abandoned: bool,
+}
+
+impl OrderBookFvg {
+    pub fn new(
+        id: u64,
+        side: Side,
+        price_start: f64,
+        price_end: f64,
+        sweep_usd: f64,
+        now_ms: u64,
+    ) -> Self {
+        let low = price_start.min(price_end);
+        let high = price_start.max(price_end);
+        let ce = (low + high) * 0.5;
+        Self {
+            id,
+            side,
+            low_price: low,
+            high_price: high,
+            consequent_encroachment: ce,
+            sweep_usd,
+            created_at_ms: now_ms,
+            is_replenished: false,
+            replenished_depth_usd: 0.0,
+            is_retested: false,
+            retested_at_ms: None,
+            is_filled: false,
+            is_abandoned: false,
+        }
+    }
+
+    /// Boşluğun genişliğini baz puan (`bps`) cinsinden hesaplar.
+    pub fn gap_size_bps(&self) -> f64 {
+        if self.consequent_encroachment <= 0.0 {
+            return 0.0;
+        }
+        ((self.high_price - self.low_price) / self.consequent_encroachment) * 10_000.0
+    }
+
+    /// Verilen fiyatın boşluk aralığı içinde olup olmadığını kontrol eder.
+    pub fn contains_price(&self, price: f64) -> bool {
+        price >= self.low_price && price <= self.high_price
+    }
+
+    /// FVG'nin aktif (doldurulmamış ve terk edilmemiş) olup olmadığını bildirir.
+    pub fn is_active(&self) -> bool {
+        !self.is_filled && !self.is_abandoned
+    }
+
+    pub fn label_tr(&self) -> &'static str {
+        match self.side {
+            Side::Bid => "🟢 Boğa FVG (Alıcı Vakumu)",
+            Side::Ask => "🔴 Ayı FVG (Satıcı Vakumu)",
+        }
+    }
+}
+
 /// Faz 26: İzole Gözlemci (Observer) Mimarili TJR & Smart Money Concepts Motoru (`TjrEngine`).
 ///
 /// Mevcut `network.rs` veya `orderbook.rs` sıcak yoluna (hot-path) sıfır tahsisli maliyet getirir;
@@ -253,6 +340,10 @@ pub struct TjrEngine {
     pub last_signal: Option<TjrSetupSignal>,
     /// Faz 27: Son sinyal geçmişi (maksimum 32 adet)
     pub signal_history: Vec<TjrSetupSignal>,
+    /// Faz 28: Aktif takip edilen L2 Derinlik Boşlukları (FVG)
+    pub active_fvgs: Vec<OrderBookFvg>,
+    /// Artımlı FVG ID sayacı
+    pub next_fvg_id: u64,
 }
 
 impl Default for TjrEngine {
@@ -274,6 +365,8 @@ impl TjrEngine {
             max_pools: max_pools.max(8),
             last_signal: None,
             signal_history: Vec::with_capacity(32),
+            active_fvgs: Vec::with_capacity(16),
+            next_fvg_id: 0,
         }
     }
 
@@ -643,10 +736,153 @@ impl TjrEngine {
             String::new()
         };
 
+        let fvg_str = if let Some(fvg) = self.nearest_active_fvg(current_price) {
+            format!(" │ 🕳️ FVG: CE ${:.2} ({}bps)", fvg.consequent_encroachment, fvg.gap_size_bps().round())
+        } else {
+            String::new()
+        };
+
         format!(
-            "🏛️ TJR Likidite: {} Havuz │ {} │ {}{}",
-            unswept_count, above_str, below_str, signal_str
+            "🏛️ TJR Likidite: {} Havuz │ {} │ {}{}{}",
+            unswept_count, above_str, below_str, signal_str, fvg_str
         )
+    }
+
+    /// Faz 28.1: Balina piyasa baskınında (`Whale Market Sweep`) aniden sıfırlanan kademelerden
+    /// L2 Derinlik Boşluğu (`OrderBookFvg`) üretir ve kaydeder.
+    pub fn on_market_sweep(
+        &mut self,
+        side: Side,
+        price_start: f64,
+        price_end: f64,
+        total_usd: f64,
+        now_ms: u64,
+    ) -> Option<OrderBookFvg> {
+        let diff_bps = ((price_end - price_start).abs() / price_start.max(1.0)) * 10_000.0;
+        if diff_bps < 2.0 || total_usd < 10_000.0 {
+            return None;
+        }
+
+        self.next_fvg_id += 1;
+        let fvg = OrderBookFvg::new(
+            self.next_fvg_id,
+            side,
+            price_start,
+            price_end,
+            total_usd,
+            now_ms,
+        );
+
+        if self.active_fvgs.len() >= 16 {
+            if let Some(pos) = self.active_fvgs.iter().position(|f| !f.is_active()) {
+                self.active_fvgs.swap_remove(pos);
+            } else {
+                self.active_fvgs.remove(0);
+            }
+        }
+
+        self.active_fvgs.push(fvg.clone());
+        Some(fvg)
+    }
+
+    /// Faz 28.2: Yenilenme Hızı Filtresi (Replenishment Rate) & 30 Saniye Zaman Aşımı.
+    ///
+    /// - Boşluğun arkasına yeni destek/direnç duvarları örüldüğünü (`is_replenished`) doğrular.
+    /// - 30 saniye içinde test edilmeyen boşlukları `is_abandoned = true` yaparak iptal eder.
+    pub fn check_fvg_replenishment(&mut self, book: &OrderBook, now_ms: u64) {
+        for fvg in &mut self.active_fvgs {
+            if !fvg.is_active() {
+                continue;
+            }
+
+            // 1. Zaman Aşımı Kontrolü (30 saniye)
+            if now_ms.saturating_sub(fvg.created_at_ms) >= FVG_ABANDONED_TIMEOUT_MS && !fvg.is_retested {
+                fvg.is_abandoned = true;
+                continue;
+            }
+
+            // 2. Yenilenme Kontrolü (Replenishment Check)
+            if !fvg.is_replenished {
+                let mut depth_usd = 0.0;
+                match fvg.side {
+                    Side::Bid => {
+                        // Boğa FVG: Alıcı tarafına (bids) yeni destek dizildi mi?
+                        for (p, &q) in book.bids.iter().rev().take(10) {
+                            if p.0 >= fvg.low_price * 0.999 && p.0 <= fvg.high_price * 1.001 {
+                                depth_usd += p.0 * q;
+                            }
+                        }
+                    }
+                    Side::Ask => {
+                        // Ayı FVG: Satıcı tarafına (asks) yeni direnç dizildi mi?
+                        for (p, &q) in book.asks.iter().take(10) {
+                            if p.0 >= fvg.low_price * 0.999 && p.0 <= fvg.high_price * 1.001 {
+                                depth_usd += p.0 * q;
+                            }
+                        }
+                    }
+                }
+
+                if depth_usd >= MIN_REPLENISHMENT_USD || depth_usd >= fvg.sweep_usd * 0.05 {
+                    fvg.is_replenished = true;
+                    fvg.replenished_depth_usd = depth_usd;
+                }
+            }
+        }
+    }
+
+    /// Fiyat hareket ettikçe FVG retest ve fill durumunu günceller.
+    pub fn on_price_tick_fvgs(&mut self, price: f64, now_ms: u64) -> Option<OrderBookFvg> {
+        let mut retested_fvg = None;
+        for fvg in &mut self.active_fvgs {
+            if !fvg.is_active() {
+                continue;
+            }
+
+            if now_ms.saturating_sub(fvg.created_at_ms) >= FVG_ABANDONED_TIMEOUT_MS && !fvg.is_retested {
+                fvg.is_abandoned = true;
+                continue;
+            }
+
+            let reached_ce = match fvg.side {
+                Side::Bid => price <= fvg.consequent_encroachment,
+                Side::Ask => price >= fvg.consequent_encroachment,
+            };
+
+            if fvg.is_replenished && !fvg.is_retested && fvg.contains_price(price) && reached_ce {
+                fvg.is_retested = true;
+                fvg.retested_at_ms = Some(now_ms);
+                retested_fvg = Some(fvg.clone());
+            }
+
+            let is_filled = match fvg.side {
+                Side::Bid => price <= fvg.low_price,
+                Side::Ask => price >= fvg.high_price,
+            };
+            if is_filled {
+                fvg.is_filled = true;
+            }
+        }
+
+        retested_fvg
+    }
+
+    /// Mevcut fiyata en yakın aktif ve yenilenmiş FVG'yi döndürür.
+    pub fn nearest_active_fvg(&self, current_price: f64) -> Option<&OrderBookFvg> {
+        let mut best: Option<&OrderBookFvg> = None;
+        let mut min_dist = f64::MAX;
+
+        for fvg in &self.active_fvgs {
+            if fvg.is_active() && fvg.is_replenished {
+                let dist = (fvg.consequent_encroachment - current_price).abs();
+                if dist < min_dist {
+                    min_dist = dist;
+                    best = Some(fvg);
+                }
+            }
+        }
+
+        best
     }
 
     /// Tüm havuzları ve seans seviyelerini sıfırlar (Parite veya borsa değişiminde çağrılır).
@@ -660,6 +896,8 @@ impl TjrEngine {
         self.last_sweep_ms = None;
         self.last_signal = None;
         self.signal_history.clear();
+        self.active_fvgs.clear();
+        self.next_fvg_id = 0;
     }
 }
 
@@ -888,5 +1126,61 @@ mod tests {
         );
         assert_eq!(signal_cascade.classification, TjrBreakoutClassification::VetoedByRegime);
         assert!(signal_cascade.reason.contains("Vakum kaskadı"));
+    }
+
+    #[test]
+    fn test_fvg_creation_from_market_sweep() {
+        let mut engine = TjrEngine::new(16);
+        let fvg = engine.on_market_sweep(Side::Bid, 68_000.0, 68_080.0, 150_000.0, 1_000);
+        assert!(fvg.is_some());
+        let fvg = fvg.unwrap();
+        assert_eq!(fvg.low_price, 68_000.0);
+        assert_eq!(fvg.high_price, 68_080.0);
+        assert_eq!(fvg.consequent_encroachment, 68_040.0);
+        assert!(fvg.gap_size_bps() > 10.0);
+        assert!(!fvg.is_replenished);
+    }
+
+    #[test]
+    fn test_fvg_replenishment_and_retest() {
+        let mut engine = TjrEngine::new(16);
+        engine.on_market_sweep(Side::Bid, 68_000.0, 68_080.0, 100_000.0, 1_000);
+
+        let mut book = OrderBook::new();
+        // Piyasa yapıcılar FVG bölgesine yeni alım duvarları örüyor (~$54k)
+        book.apply_snapshot(
+            1,
+            &[(68_020.0, 0.8)],
+            &[(68_200.0, 1.0)],
+        );
+
+        engine.check_fvg_replenishment(&book, 1_500);
+        let active = engine.nearest_active_fvg(68_100.0);
+        assert!(active.is_some());
+        assert!(active.unwrap().is_replenished);
+
+        // Boşluğa girdi ancak CE (%50, 68_040.0) seviyesine henüz inmedi -> Retest tetiklenmemeli
+        let pre_retest = engine.on_price_tick_fvgs(68_060.0, 1_800);
+        assert!(pre_retest.is_none());
+
+        // Fiyat CE mıknatısına (68_040.0) doğru geri çekiliyor (Retest)
+        let retest = engine.on_price_tick_fvgs(68_040.0, 2_000);
+        assert!(retest.is_some());
+        assert!(retest.unwrap().is_retested);
+    }
+
+    #[test]
+    fn test_fvg_abandoned_timeout_after_30s() {
+        let mut engine = TjrEngine::new(16);
+        engine.on_market_sweep(Side::Bid, 68_000.0, 68_080.0, 100_000.0, 1_000);
+
+        let book = OrderBook::new();
+        // 35 saniye sonra (36_000 ms) kontrol edildiğinde ve retest olmadığında abandoned sayılmalı
+        engine.check_fvg_replenishment(&book, 36_000);
+        assert!(engine.active_fvgs[0].is_abandoned);
+
+        // Terk edilen boşluk retest tetiklememeli
+        let retest = engine.on_price_tick_fvgs(68_040.0, 37_000);
+        assert!(retest.is_none());
     }
 }
