@@ -210,9 +210,14 @@ impl TjrEngine {
             // Süpürülmüş veya dokunma sayısı en az olanı çıkar
             if let Some(pos) = self.active_pools.iter().position(|p| p.is_swept) {
                 self.active_pools.swap_remove(pos);
-            } else {
-                self.active_pools.sort_by(|a, b| a.touch_count.cmp(&b.touch_count));
-                self.active_pools.remove(0);
+            } else if let Some(min_idx) = self
+                .active_pools
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, p)| p.touch_count)
+                .map(|(idx, _)| idx)
+            {
+                self.active_pools.swap_remove(min_idx);
             }
         }
 
@@ -484,5 +489,24 @@ mod tests {
             .unwrap();
         assert_eq!(pool.total_notional_usd, 650_000.0);
         assert_eq!(pool.touch_count, 2);
+    }
+
+    #[test]
+    fn test_active_pools_eviction_when_full() {
+        let mut engine = TjrEngine::new(8);
+        engine.max_pools = 2;
+        engine.add_or_update_pool(60_000.0, 10.0, 10_000.0, LiquidityLevelKind::SessionHigh);
+        engine.add_or_update_pool(70_000.0, 10.0, 10_000.0, LiquidityLevelKind::SessionLow);
+
+        // 70_000 havuzuna 2. dokunuş ekle (touch_count = 2)
+        engine.add_or_update_pool(70_000.0, 10.0, 10_000.0, LiquidityLevelKind::SessionLow);
+
+        // Kapasite 2 doluyken yeni havuz ekle: touch_count'u 1 olan 60_000 çıkarılmalı, 70_000 ve 80_000 kalmalı
+        engine.add_or_update_pool(80_000.0, 10.0, 10_000.0, LiquidityLevelKind::EqualHighs);
+
+        assert_eq!(engine.active_pools.len(), 2);
+        assert!(engine.active_pools.iter().any(|p| p.center_price == 70_000.0));
+        assert!(engine.active_pools.iter().any(|p| p.center_price == 80_000.0));
+        assert!(!engine.active_pools.iter().any(|p| p.center_price == 60_000.0));
     }
 }
