@@ -264,6 +264,22 @@ pub struct AppConfig {
     pub alarm_enabled: bool,
     /// Faz 19: Aynı yöndeki anomaliler için temel soğuma süresi (milisaniye, varsayılan 15000ms = 15s)
     pub alarm_base_cooldown_ms: u64,
+    /// Faz 22: Başlangıç sermayesi seçenekleri (`$100`, `$300`, `$1,000`)
+    pub vault_presets_usd: Vec<f64>,
+    /// Faz 22: Aktif başlangıç sermayesi indeksi
+    pub vault_preset_index: usize,
+    /// Faz 22: Aktif başlangıç kasa sermayesi (`$100.0` varsayılan)
+    pub initial_vault_usd: f64,
+    /// Faz 22: 2x bileşik büyüme hedef süresi (`60` gün)
+    pub target_days_2x: u32,
+    /// Faz 22: Sert efektif kaldıraç tavanı (`3.0` -> `Max 3x`)
+    pub max_effective_leverage: f64,
+    /// Faz 22: Maksimum komisyon/kayma erozyonu eşiği (`20.0` -> `%20` üzeriyse Maker Post-Only zorunlu)
+    pub max_fee_erosion_pct: f64,
+    /// Faz 22: Günlük zarar kesici şalter sınırı (`3.0` -> `-%3.0`)
+    pub daily_loss_circuit_breaker_pct: f64,
+    /// Faz 22: Günlük `2x` bileşik büyüme hedef yüzdesi (`1.16` -> `+1.16%/gün`)
+    pub daily_compound_target_pct: f64,
 }
 
 impl Default for AppConfig {
@@ -273,6 +289,7 @@ impl Default for AppConfig {
             .map(|&s| s.to_string())
             .collect();
         let available_thresholds = vec![100_000.0, 250_000.0, 500_000.0, 1_000_000.0, 5_000_000.0];
+        let vault_presets_usd = vec![100.0, 300.0, 1_000.0];
 
         Self {
             exchange: Exchange::Binance,
@@ -287,6 +304,14 @@ impl Default for AppConfig {
             obi_depth: 10,
             alarm_enabled: true,
             alarm_base_cooldown_ms: 15_000,
+            vault_presets_usd,
+            vault_preset_index: 0,
+            initial_vault_usd: 100.0,
+            target_days_2x: 60,
+            max_effective_leverage: 3.0,
+            max_fee_erosion_pct: 20.0,
+            daily_loss_circuit_breaker_pct: 3.0,
+            daily_compound_target_pct: 1.16,
         }
     }
 }
@@ -425,6 +450,16 @@ impl AppConfig {
         self.alarm_enabled
     }
 
+    /// Faz 22: `[k]` modalı içinde `[v]` tuşuyla başlangıç kasa sermayesini (`$100 -> $300 -> $1,000`) değiştirir.
+    pub fn next_vault_preset(&mut self) -> f64 {
+        if self.vault_presets_usd.is_empty() {
+            return self.initial_vault_usd;
+        }
+        self.vault_preset_index = (self.vault_preset_index + 1) % self.vault_presets_usd.len();
+        self.initial_vault_usd = self.vault_presets_usd[self.vault_preset_index];
+        self.initial_vault_usd
+    }
+
     /// Aktif filtre eşiğini okunabilir metin olarak döndürür (örn. "$100k [OTO]", "$250k [MAN]").
     pub fn formatted_threshold(&self) -> String {
         let val_str = if self.threshold_usd >= 1_000_000.0 {
@@ -513,5 +548,20 @@ mod tests {
         assert!(!cfg.alarm_enabled);
         assert!(cfg.toggle_alarm());
         assert!(cfg.alarm_enabled);
+    }
+
+    #[test]
+    fn test_vault_presets_and_2x_compounding_config() {
+        let mut cfg = AppConfig::default();
+        assert!((cfg.initial_vault_usd - 100.0).abs() < 1e-6);
+        assert_eq!(cfg.target_days_2x, 60);
+        assert!((cfg.max_effective_leverage - 3.0).abs() < 1e-6);
+        assert!((cfg.max_fee_erosion_pct - 20.0).abs() < 1e-6);
+        assert!((cfg.daily_loss_circuit_breaker_pct - 3.0).abs() < 1e-6);
+        assert!((cfg.daily_compound_target_pct - 1.16).abs() < 1e-6);
+
+        assert!((cfg.next_vault_preset() - 300.0).abs() < 1e-6);
+        assert!((cfg.next_vault_preset() - 1_000.0).abs() < 1e-6);
+        assert!((cfg.next_vault_preset() - 100.0).abs() < 1e-6);
     }
 }
