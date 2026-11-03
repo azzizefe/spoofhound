@@ -192,7 +192,11 @@ impl TjrEngine {
         for pool in &mut self.active_pools {
             if pool.kind == kind && pool.contains_price(price) {
                 pool.touch_count += 1;
-                pool.total_notional_usd += notional_usd;
+                if matches!(kind, LiquidityLevelKind::FortressSupport | LiquidityLevelKind::FortressResistance) {
+                    pool.total_notional_usd = notional_usd;
+                } else {
+                    pool.total_notional_usd += notional_usd;
+                }
                 pool.center_price = (pool.center_price + price) * 0.5;
                 let delta = pool.center_price * (pool.tolerance_bps / 10_000.0);
                 pool.min_price = (pool.center_price - delta).max(0.0);
@@ -447,5 +451,38 @@ mod tests {
         assert!(badge.contains("TJR Likidite"));
         assert!(badge.contains("Üst: $69000.00"));
         assert!(badge.contains("Alt: $67000.00"));
+    }
+
+    #[test]
+    fn test_fortress_pool_updates_notional_without_accumulation() {
+        let mut engine = TjrEngine::new(16);
+        engine.add_or_update_pool(
+            67_500.0,
+            10.0,
+            500_000.0,
+            LiquidityLevelKind::FortressSupport,
+        );
+
+        let pool = engine
+            .active_pools
+            .iter()
+            .find(|p| p.kind == LiquidityLevelKind::FortressSupport)
+            .unwrap();
+        assert_eq!(pool.total_notional_usd, 500_000.0);
+
+        // İkinci güncelleme derinlik boyutu değiştiğinde kümülatif toplamak yerine doğrudan yeni değere eşitlenmeli
+        engine.add_or_update_pool(
+            67_500.0,
+            10.0,
+            650_000.0,
+            LiquidityLevelKind::FortressSupport,
+        );
+        let pool = engine
+            .active_pools
+            .iter()
+            .find(|p| p.kind == LiquidityLevelKind::FortressSupport)
+            .unwrap();
+        assert_eq!(pool.total_notional_usd, 650_000.0);
+        assert_eq!(pool.touch_count, 2);
     }
 }
