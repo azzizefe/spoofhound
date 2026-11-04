@@ -522,10 +522,10 @@ Sübjektif ve 1m/5m mum kapanışını bekleyen gecikmeli grafik çizimleri yeri
 ## 🔄 Faz 29: Milisaniyelik Karşı İtme (Delta Reversal) & Düşük Stoplu MSS
 > **⚠️ Acımasız Kuant Eleştirisi (Gecikmeli MSS & Ezilen R:R Oranı Kusuru):**
 > *Sweep sonrası 1 dakikalık swing desteğinin kırılmasını beklemek (klasik MSS), fiyatın tepeden/dipten 30-50 bps uzaklaşmasına yol açar. Stop tepenin arkasına konduğunda stop mesafesi çok uzar, R:R oranı 1:3'ten 1:1.2'ye düşer ve komisyona yem olunur!*
-- [ ] **29.1. Mikro-Kademe Karşı İtme (Sub-Second Delta Reversal) Teyidi:**
+- [x] **29.1. Mikro-Kademe Karşı İtme (Sub-Second Delta Reversal) Teyidi:**
   - Fiyatın uzak swing desteğini kırmasını beklemek yerine, L2 tahtasında ilk 3 kademede karşıt agresif emirlerin best bid/ask'e vurduğu anda erken giriş tamponu üretme.
   - Stop mesafesini sweep fitilinin hemen arkasına ($\sigma$ volatilite payıyla) daraltarak net **$R:R \ge 1:2.5$** oranını koruma.
-- [ ] **29.2. TJR Kurulum Modelleri (`TjrSetupKind`):**
+- [x] **29.2. TJR Kurulum Modelleri (`TjrSetupKind`):**
   - `BullishSweepAndLong`: Seans dibi/EQL süpürüldü + alıcı absorpsiyonu + yukarı Delta Reversal + FVG hedefi.
   - `BearishSweepAndShort`: Seans tepesi/EQH süpürüldü + satıcı absorpsiyonu + aşağı Delta Reversal + FVG hedefi.
 
