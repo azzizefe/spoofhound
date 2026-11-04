@@ -611,7 +611,7 @@ impl AppState {
                         effective_ms.saturating_sub(ts) <= 10_000 && side == swept_pool.kind.side()
                     });
 
-                    let signal = self.tjr.classify_breakout_vs_sweep(
+                    let signal = self.tjr.classify_breakout_vs_sweep_cross_venue(
                         &swept_pool,
                         price,
                         trade_notional_usd,
@@ -621,6 +621,8 @@ impl AppState {
                         realized_vol,
                         8.0,
                         has_iceberg,
+                        self.config.exchange,
+                        Some(&self.lead_lag),
                         effective_ms,
                     );
                     self.tjr.record_signal(signal.clone());
@@ -657,6 +659,20 @@ impl AppState {
                         crate::tjr::TjrBreakoutClassification::VetoedByRegime => {
                             self.status_message = format!(
                                 "⚠️ TJR REJİM VETOSU: {} süpürüldü ancak ters işlem veto edildi ({})",
+                                swept_pool.kind.label_tr(),
+                                signal.reason
+                            );
+                        }
+                        crate::tjr::TjrBreakoutClassification::LocalVenueNoiseVeto => {
+                            self.status_message = format!(
+                                "🔇 TJR LOKAL GÜRÜLTÜ VETOSU: {} süpürüldü ancak diğer borsalar teyit etmedi ({})",
+                                swept_pool.kind.label_tr(),
+                                signal.reason
+                            );
+                        }
+                        crate::tjr::TjrBreakoutClassification::LeaderImpulseVeto => {
+                            self.status_message = format!(
+                                "👑 TJR LİDER BORSA VETOSU: {} süpürüldü ancak lider borsa trendi devam ediyor ({})",
                                 swept_pool.kind.label_tr(),
                                 signal.reason
                             );

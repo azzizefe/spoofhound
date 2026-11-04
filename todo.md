@@ -576,10 +576,10 @@ Sübjektif ve 1m/5m mum kapanışını bekleyen gecikmeli grafik çizimleri yeri
 
 ## 🌐 Faz 32: Çapraz Borsa Konsolide Likidite & Arbitraj Doğrulaması
 > **⚠️ Kuant Kusuru:** *Tek bir borsanın fitiline inanıp ters yönde işlem açmak; diğer borsalarda devam eden kurumsal trendin önüne atılmaya neden olur.*
-- [ ] **32.1. 3-Borsalı Sweep Doğrulama Motoru (`CrossVenueSweepValidator`):**
+- [x] **32.1. 3-Borsalı Sweep Doğrulama Motoru (`CrossVenueSweepValidator`):**
   - Binance'teki likidite sweep olayını Bybit ve OKX L2 verileriyle eşzamanlı ($\pm 300\text{ ms}$) karşılaştırma.
   - Eğer en az 2 büyük borsada aynı seviye delinmemişse hareketi "Lokal Borsa Gürültüsü / Arbitraj Tuzağı" olarak işaretleyip işlemi veto etme (`LocalVenueNoiseVeto`).
-- [ ] **32.2. Lider Borsa Lead-Lag Zıplatma Filtresi:**
+- [x] **32.2. Lider Borsa Lead-Lag Zıplatma Filtresi:**
   - Lider borsada (OKX/Coinbase) agresif piyasa alış/satış akışı devam ederken takipçi borsada sweep tuzağı arama hatasını engelleme.
 
 ---

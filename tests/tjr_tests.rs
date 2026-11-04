@@ -1,5 +1,7 @@
 use spoofhound::{
+    config::Exchange,
     detector::{Side, SpotRegimeKind},
+    orderbook::LeadLagRadar,
     tjr::{
         format_price_num, LiquidityLevelKind, TjrBreakoutClassification, TjrEngine,
         TjrSetupKind, TjrTrafficLightState,
@@ -318,4 +320,100 @@ fn test_simulation_traffic_light_badge_formatting_and_hud_state_transitions() {
         "[ ⚪ TJR BEKLEMEDE: Likidite havuzu veya sweep aranıyor ]"
     );
     assert_eq!(state_neutral.color_name(), "gray");
+}
+
+/// 7. Faz 32.1 Simülasyonu: Yalnızca Tek Borsada (Binance) Oluşan Fitilin Çapraz Borsa Teyitsizliği (LocalVenueNoiseVeto)
+#[test]
+fn test_simulation_cross_venue_local_noise_veto_blocks_counter_trade() {
+    let mut engine = TjrEngine::new(32);
+    let mut lead_lag = LeadLagRadar::new();
+
+    engine.add_or_update_pool(68_000.0, 10.0, 300_000.0, LiquidityLevelKind::EqualHighs);
+    let pool = engine.active_pools[0].clone();
+
+    // Binance tek başına 68,075'e iğne atar
+    lead_lag.on_quote(Exchange::Binance, 68_074.0, 68_076.0, 5_000, 5_000);
+    // Ancak Bybit ve OKX 67,900'de sakin beklemektedir (seviye delinmedi!)
+    lead_lag.on_quote(Exchange::Bybit, 67_898.0, 67_902.0, 5_020, 5_020);
+    lead_lag.on_quote(Exchange::Okx, 67_899.0, 67_901.0, 5_030, 5_030);
+
+    let signal = engine.classify_breakout_vs_sweep_cross_venue(
+        &pool,
+        68_075.0,
+        150_000.0,
+        -0.40,
+        (45.0, 55.0),
+        SpotRegimeKind::TwoSidedConsolidation,
+        10.0,
+        8.0,
+        false,
+        Exchange::Binance,
+        Some(&lead_lag),
+        5_050,
+    );
+
+    assert_eq!(
+        signal.classification,
+        TjrBreakoutClassification::LocalVenueNoiseVeto
+    );
+    assert!(signal.reason.contains("Lokal Borsa Gürültüsü"));
+    engine.record_signal(signal);
+
+    // Trafik ışığı derhal kırmızı vetoya geçmeli
+    let tl_state = engine.traffic_light_state(5_100);
+    match tl_state {
+        TjrTrafficLightState::TrapVeto { classification, .. } => {
+            assert_eq!(classification, TjrBreakoutClassification::LocalVenueNoiseVeto);
+        }
+        _ => panic!("Lokal gürültü durumunda kırmızı TrapVeto beklenir!"),
+    }
+}
+
+/// 8. Faz 32.2 Simülasyonu: Lider Borsada (OKX/Coinbase) Kurumsal Alım Akarken Takipçi Borsada Short Tuzağı Açmanın Engellenmesi
+#[test]
+fn test_simulation_cross_venue_leader_momentum_impulse_veto() {
+    let mut engine = TjrEngine::new(32);
+    let mut lead_lag = LeadLagRadar::new();
+
+    engine.add_or_update_pool(68_000.0, 10.0, 400_000.0, LiquidityLevelKind::SessionHigh);
+    let pool = engine.active_pools[0].clone();
+
+    // Binance ve Bybit seviyeyi deldi
+    lead_lag.on_quote(Exchange::Binance, 68_069.0, 68_071.0, 8_000, 8_000);
+    lead_lag.on_quote(Exchange::Bybit, 68_068.0, 68_070.0, 8_010, 8_010);
+
+    // Lider borsa OKX, agresif kurumsal alım dalgası sürüyor (last_impulse_dir = 1)
+    lead_lag.on_quote(Exchange::Okx, 68_070.0, 68_074.0, 7_900, 7_900);
+    lead_lag.on_quote(Exchange::Okx, 68_085.0, 68_089.0, 8_000, 8_000);
+
+    let signal = engine.classify_breakout_vs_sweep_cross_venue(
+        &pool,
+        68_070.0,
+        200_000.0,
+        -0.35,
+        (45.0, 55.0),
+        SpotRegimeKind::TwoSidedConsolidation,
+        10.0,
+        8.0,
+        false,
+        Exchange::Binance,
+        Some(&lead_lag),
+        8_050,
+    );
+
+    assert_eq!(
+        signal.classification,
+        TjrBreakoutClassification::LeaderImpulseVeto
+    );
+    assert!(signal.reason.contains("Lider borsa"));
+    engine.record_signal(signal);
+
+    // Trafik ışığı derhal kırmızı vetoya geçmeli
+    let tl_state = engine.traffic_light_state(8_100);
+    match tl_state {
+        TjrTrafficLightState::TrapVeto { classification, .. } => {
+            assert_eq!(classification, TjrBreakoutClassification::LeaderImpulseVeto);
+        }
+        _ => panic!("Lider momentumu sürerken kırmızı TrapVeto beklenir!"),
+    }
 }
