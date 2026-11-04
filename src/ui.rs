@@ -15,8 +15,9 @@ use ratatui::{
 use crate::{
     config::{AppConfig, Exchange},
     detector::{
-        AnomalyDetector, AnomalyKind, OrderExecutionMode, ShadowSignalCategory, SniperPlanStatus,
-        SpotRegimeKind, SweepReclaimStage, VaultDailyState,
+        AnomalyDetector, AnomalyKind, CascadeSlippageMultiplier, OrderExecutionMode,
+        ShadowSignalCategory, SniperPlanStatus, SpotRegimeKind, SweepReclaimStage,
+        VaultDailyState, CASCADE_DEPTH_LEVELS,
     },
     network::{LatencyTracker, MarketEvent, PrePumpRadarCandidate, PrePumpRadarStatus},
     orderbook::{BookSide, LeadLagRadar, MarketBias, OrderBook},
@@ -387,6 +388,7 @@ impl AppState {
             MarketEvent::DepthDelta { .. }
             | MarketEvent::DepthSnapshot { .. }
             | MarketEvent::PrePumpRadarUpdate(_)
+            | MarketEvent::FundingRate { .. }
             | MarketEvent::Status(_) => {
                 self.telemetry.record_packet();
             }
@@ -742,11 +744,21 @@ impl AppState {
                         .sum::<f64>(),
                     None => 0.0,
                 };
+                // Faz 37.1: Stop şelalesi için 10 kademe (TP çıkışları yine ilk 3 kademeyi kullanır)
                 let exit_levels = match ticket_direction {
-                    Some(crate::detector::Side::Bid) => self.orderbook.top_bids(3, f64::MAX),
-                    Some(crate::detector::Side::Ask) => self.orderbook.top_asks(3, f64::MAX),
+                    Some(crate::detector::Side::Bid) => {
+                        self.orderbook.top_bids(CASCADE_DEPTH_LEVELS, f64::MAX)
+                    }
+                    Some(crate::detector::Side::Ask) => {
+                        self.orderbook.top_asks(CASCADE_DEPTH_LEVELS, f64::MAX)
+                    }
                     None => Vec::new(),
                 };
+                let regime_kind = self.detector.current_regime.kind;
+                if let Some(ticket) = self.recorder.active_ticket.as_mut() {
+                    ticket.cascade_model.intensity =
+                        CascadeSlippageMultiplier::intensity_for_regime(regime_kind, ticket.direction);
+                }
                 if let Some(entry) = self.recorder.on_trade_tick_ticket_with_depth(
                     &sym_str,
                     price,
@@ -788,6 +800,19 @@ impl AppState {
                 {
                     self.pre_pump_selected_idx = self.pre_pump_candidates.len() - 1;
                 }
+            }
+            MarketEvent::FundingRate {
+                symbol,
+                funding_rate,
+                next_funding_time_ms,
+            } => {
+                if !symbol.eq_ignore_ascii_case(&sym_str) {
+                    return;
+                }
+                self.detector
+                    .funding_drag
+                    .update(funding_rate, next_funding_time_ms, now_ms);
+                self.refresh_sniper_plan(now_ms);
             }
             MarketEvent::Status(status) => {
                 self.status_message = status;
@@ -834,10 +859,20 @@ impl AppState {
         let spread_bps = self.current_spread_bps();
 
         let ticket = if let Some(plan) = &self.detector.active_sniper_plan {
+            if plan.status == SniperPlanStatus::VetoedFundingDrag {
+                self.status_message = format!(
+                    "⛔ İşlem Veto Edildi [Fonlama Maliyeti]: ~{:.1} saatlik tutmada {:.1} bps fonlama net kârın %20'sinden fazlasını yiyor",
+                    plan.expected_hold_ms as f64 / 3_600_000.0,
+                    plan.funding_drag_bps
+                );
+                return;
+            }
             if plan.is_vetoed() || plan.net_rr < 2.0 {
                 self.status_message = format!(
-                    "⛔ İşlem Veto Edildi [Pre-Trade Net R:R Gate]: Net R:R {:.2} < 2.00 (Taker Komisyon + σ Kayma Koruması)",
-                    plan.net_rr
+                    "⛔ İşlem Veto Edildi [Pre-Trade Net R:R Gate]: Net R:R {:.2} < 2.00 (Komisyon + {:.1} bps Stop Şelalesi + {:.1} bps Fonlama)",
+                    plan.net_rr,
+                    plan.expected_stop_slippage_bps,
+                    plan.funding_drag_bps
                 );
                 return;
             }
@@ -1935,6 +1970,31 @@ fn render_ids_radar_panel(frame: &mut Frame, area: Rect, app: &AppState) {
                             plan.score,
                             plan.net_rr,
                             format_price_with_commas(plan.opposing_wall_price.unwrap_or(0.0)),
+                        ),
+                        Style::default()
+                            .fg(Color::LightRed)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                ]));
+                header_used_rows += 1;
+            }
+            SniperPlanStatus::VetoedFundingDrag => {
+                lines.push(Line::from(vec![
+                    Span::styled(
+                        " ⛔ FONLAMA MALİYETİ — GİRME ",
+                        Style::default()
+                            .fg(Color::White)
+                            .bg(Color::Red)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        format!(
+                            " {} ({}/100) │ ~{:.1} sa tutma → {:.1} bps fonlama (Net R:R 1:{:.2})",
+                            plan.direction_label(),
+                            plan.score,
+                            plan.expected_hold_ms as f64 / 3_600_000.0,
+                            plan.funding_drag_bps,
+                            plan.net_rr,
                         ),
                         Style::default()
                             .fg(Color::LightRed)
@@ -4398,6 +4458,9 @@ mod tests {
             tp1_price: 68_280.0,
             tp2_price: 68_450.0,
             net_rr: 2.93,
+            expected_stop_slippage_bps: 6.0,
+            funding_drag_bps: 0.0,
+            expected_hold_ms: 0,
             armor_wall_price: Some(68_000.0),
             armor_wall_age_ms: 14_000,
             opposing_wall_price: Some(68_452.0),
@@ -4478,6 +4541,9 @@ mod tests {
             tp1_price: 68_180.0,
             tp2_price: 68_204.0,
             net_rr: 2.0,
+            expected_stop_slippage_bps: 6.0,
+            funding_drag_bps: 0.0,
+            expected_hold_ms: 0,
             armor_wall_price: Some(67_950.0),
             armor_wall_age_ms: 15_000,
             opposing_wall_price: Some(68_206.0),
@@ -4665,6 +4731,9 @@ mod tests {
             tp1_price: 68_400.0,
             tp2_price: 68_800.0,
             net_rr: 2.5,
+            expected_stop_slippage_bps: 6.0,
+            funding_drag_bps: 0.0,
+            expected_hold_ms: 0,
             armor_wall_price: Some(67_950.0),
             armor_wall_age_ms: 15_000,
             opposing_wall_price: Some(68_900.0),

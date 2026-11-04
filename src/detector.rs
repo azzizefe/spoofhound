@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use chrono::Local;
 
-use crate::orderbook::{BookSide, LevelChange, OrderedPrice, OrderBook};
+use crate::orderbook::{BookSide, LevelChange, OrderedPrice, OrderBook, PriceLevel};
 
 /// Spoofing tespiti için maksimum duvar ömrü (milisaniye).
 /// Bu süreden daha kısa sürede iptal edilen balina duvarları Spoof adayıdır.
@@ -539,6 +539,8 @@ pub enum SniperPlanStatus {
     ActiveAPlus,
     /// Karşı likidite kalesi çok yakın veya komisyon-kayma erozyonu yüksek olduğu için Net R:R < 2.0 (`⛔ ÖNÜ KAPALI (Düşük R:R) — GİRME`)
     VetoedLowRr,
+    /// Faz 37.2: Beklenen tutma süresindeki fonlama maliyeti net kârın `%20`'sinden fazlasını yiyor (`⛔ FONLAMA MALİYETİ — GİRME`)
+    VetoedFundingDrag,
     /// Skor henüz < 80/100 (konfluens bekleniyor)
     Monitoring,
 }
@@ -568,6 +570,12 @@ pub struct SniperTradePlan {
     pub tp2_price: f64,
     /// Karşı kalenin `2 tick` önüne kadar olan gerçekçi Risk:Ödül oranı (`R:R`)
     pub net_rr: f64,
+    /// Faz 37.1: Stop anında beklenen kayma (bps): `max(1.5σ, 10 kademe şelale tahmini)`
+    pub expected_stop_slippage_bps: f64,
+    /// Faz 37.2: Beklenen tutma süresi boyunca ödenecek fonlama maliyeti (bps)
+    pub funding_drag_bps: f64,
+    /// Faz 37.2: Hedefe ulaşmak için tahmin edilen pozisyon tutma süresi (ms)
+    pub expected_hold_ms: u64,
     /// Stop-Loss zırhı olarak kullanılan doğrulanmış kalenin fiyatı
     pub armor_wall_price: Option<f64>,
     /// Zırh kalesinin tahtada hayatta kalma süresi (ms)
@@ -584,9 +592,12 @@ impl SniperTradePlan {
         self.score >= 80 && self.net_rr >= 2.0 && self.status == SniperPlanStatus::ActiveAPlus
     }
 
-    /// Karşı kale çok yakın veya komisyon-kayma erozyonu yüksek olduğu için (`Net R:R < 2.0`) işlemin veto edilip edilmediğini döndürür.
+    /// Düşük net R:R (`< 2.0`) veya fonlama maliyeti nedeniyle işlemin veto edilip edilmediğini döndürür.
     pub fn is_vetoed(&self) -> bool {
-        self.status == SniperPlanStatus::VetoedLowRr
+        matches!(
+            self.status,
+            SniperPlanStatus::VetoedLowRr | SniperPlanStatus::VetoedFundingDrag
+        )
     }
 
     /// İşlem yönü etiketini (`LONG` veya `SHORT`) döndürür.
@@ -594,6 +605,346 @@ impl SniperTradePlan {
         match self.direction {
             Side::Bid => "LONG",
             Side::Ask => "SHORT",
+        }
+    }
+}
+
+/// Faz 37.1: Stop şelalesi simülasyonunun kaç kademe derine bakacağı.
+pub const CASCADE_DEPTH_LEVELS: usize = 10;
+
+/// Faz 37.1: Kaskad Likidasyon Kayma Çarpanı (`CascadeSlippageMultiplier`).
+///
+/// Stop seviyesine gelindiğinde yalnız bizim emrimiz tetiklenmez: aynı bölgeye yığılmış
+/// diğer stoplar ve tasfiyeler de piyasa emriyle aynı yöne vurur. Bu model, bizim emrimizden
+/// önce tahtayı yiyen bir "şelale hacmi" (`cascade_ahead_usd`) varsayar ve emrimizi bu hacmin
+/// arkasından ilk 10 kademede doldurur. Şelale hacmi = ilk 3 kademe derinliği × `base_cascade_ratio`
+/// × `intensity`; `intensity` canlı rejime göre artar (aleyhte vakum/baskın, ani derinlik çökmesi).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct CascadeSlippageMultiplier {
+    /// Simüle edilecek maksimum kademe sayısı (varsayılan: `10`)
+    pub max_depth_levels: usize,
+    /// Normal rejimde şelalenin ilk 3 kademe derinliğine oranı (varsayılan: `1.0`)
+    pub base_cascade_ratio: f64,
+    /// Canlı rejim çarpanı (`1.0` normal, `1.5` ani derinlik çökmesi, `2.0` aleyhte baskın)
+    pub intensity: f64,
+    /// 10 kademe de tükenirse kalan hacme uygulanan ek kayma cezası (bps, varsayılan: `15.0`)
+    pub thin_book_penalty_bps: f64,
+}
+
+impl Default for CascadeSlippageMultiplier {
+    fn default() -> Self {
+        Self {
+            max_depth_levels: CASCADE_DEPTH_LEVELS,
+            base_cascade_ratio: 1.0,
+            intensity: 1.0,
+            thin_book_penalty_bps: 15.0,
+        }
+    }
+}
+
+/// Faz 37.1: Şelale altında gerçekleşen stop çıkışı sonucu.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CascadeExecutionResult {
+    /// Emrimizin gerçekleşen ağırlıklı ortalama çıkış fiyatı
+    pub vwap_price: f64,
+    /// Stop tetik fiyatına göre kayma (bps, `>= 0`)
+    pub slippage_bps: f64,
+    /// Emrimizden önce tahtayı yiyen tahmini stop/tasfiye hacmi (USD)
+    pub cascade_ahead_usd: f64,
+    /// Şelale + emrimiz tarafından tüketilen kademe sayısı
+    pub levels_consumed: usize,
+    /// Emrimiz 10 kademe içinde tamamen dolduysa `true`
+    pub fully_absorbed: bool,
+}
+
+impl CascadeSlippageMultiplier {
+    pub fn new(max_depth_levels: usize, base_cascade_ratio: f64, thin_book_penalty_bps: f64) -> Self {
+        Self {
+            max_depth_levels: max_depth_levels.max(1),
+            base_cascade_ratio: base_cascade_ratio.max(0.0),
+            intensity: 1.0,
+            thin_book_penalty_bps: thin_book_penalty_bps.max(0.0),
+        }
+    }
+
+    /// Canlı rejim çarpanını ayarlar (`0.0..=5.0`).
+    pub fn with_intensity(mut self, intensity: f64) -> Self {
+        self.intensity = if intensity.is_finite() {
+            intensity.clamp(0.0, 5.0)
+        } else {
+            1.0
+        };
+        self
+    }
+
+    /// Mevcut mikro yapı rejimine göre şelale şiddetini döndürür:
+    /// pozisyonun aleyhine süren vakum/baskın `2.0`, ani derinlik çökmesi `1.5`, diğerleri `1.0`.
+    pub fn intensity_for_regime(regime: SpotRegimeKind, position_direction: Side) -> f64 {
+        match regime {
+            SpotRegimeKind::VacuumCascade { side } if side != position_direction => 2.0,
+            SpotRegimeKind::FlashThinning { .. } => 1.5,
+            _ => 1.0,
+        }
+    }
+
+    /// Emrimizden önce tahtayı yiyecek tahmini stop/tasfiye hacmi (USD).
+    pub fn estimated_cascade_ahead_usd(&self, levels: &[PriceLevel]) -> f64 {
+        let top3: f64 = levels
+            .iter()
+            .filter(|l| l.price > 0.0 && l.notional_usd > 0.0)
+            .take(3)
+            .map(|l| l.notional_usd)
+            .sum();
+        top3 * self.base_cascade_ratio * self.intensity
+    }
+
+    /// Stop tetiklendiğinde emrimizin şelalenin arkasından ilk 10 kademede dolumunu simüle eder.
+    /// `levels`: çıkış tarafı, en iyi fiyattan başlayarak (Long için Bid, Short için Ask).
+    pub fn simulate_stop_exit(
+        &self,
+        position_direction: Side,
+        trigger_price: f64,
+        our_notional_usd: f64,
+        levels: &[PriceLevel],
+    ) -> CascadeExecutionResult {
+        let passthrough = CascadeExecutionResult {
+            vwap_price: trigger_price,
+            slippage_bps: 0.0,
+            cascade_ahead_usd: 0.0,
+            levels_consumed: 0,
+            fully_absorbed: true,
+        };
+        if !trigger_price.is_finite() || trigger_price <= 0.0 || our_notional_usd <= 0.0 {
+            return passthrough;
+        }
+
+        let book: Vec<&PriceLevel> = levels
+            .iter()
+            .filter(|l| l.price > 0.0 && l.notional_usd > 0.0)
+            .take(self.max_depth_levels)
+            .collect();
+        if book.is_empty() {
+            return passthrough;
+        }
+
+        let cascade_ahead_usd = self.estimated_cascade_ahead_usd(levels);
+        let mut cascade_left = cascade_ahead_usd;
+        let mut remaining = our_notional_usd;
+        let mut weighted_sum = 0.0;
+        let mut filled = 0.0;
+        let mut levels_consumed = 0usize;
+        let mut last_price = trigger_price;
+
+        for level in book {
+            last_price = level.price;
+            levels_consumed += 1;
+            let mut available = level.notional_usd;
+            if cascade_left > 0.0 {
+                let eaten = cascade_left.min(available);
+                cascade_left -= eaten;
+                available -= eaten;
+            }
+            if available <= 1e-9 {
+                continue;
+            }
+            let slice = remaining.min(available);
+            weighted_sum += level.price * slice;
+            filled += slice;
+            remaining -= slice;
+            if remaining <= 1e-6 {
+                break;
+            }
+        }
+
+        let fully_absorbed = remaining <= 1e-6;
+        if !fully_absorbed {
+            let penalty = self.thin_book_penalty_bps / 10_000.0;
+            let penalized_price = match position_direction {
+                Side::Bid => last_price * (1.0 - penalty),
+                Side::Ask => last_price * (1.0 + penalty),
+            };
+            weighted_sum += penalized_price * remaining;
+            filled += remaining;
+        }
+
+        let vwap_price = if filled > 1e-9 {
+            weighted_sum / filled
+        } else {
+            trigger_price
+        };
+        let slippage_bps = match position_direction {
+            Side::Bid => (trigger_price - vwap_price) / trigger_price * 10_000.0,
+            Side::Ask => (vwap_price - trigger_price) / trigger_price * 10_000.0,
+        };
+
+        CascadeExecutionResult {
+            vwap_price,
+            slippage_bps: slippage_bps.max(0.0),
+            cascade_ahead_usd,
+            levels_consumed,
+            fully_absorbed,
+        }
+    }
+}
+
+/// Faz 37.2: Vadeli işlem fonlama ödeme aralığı (8 saat).
+pub const FUNDING_INTERVAL_MS: u64 = 8 * 60 * 60 * 1_000;
+
+/// Faz 37.2: Fonlama maliyeti değerlendirmesi.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct FundingDragAssessment {
+    /// Güncel fonlama oranı (8 saatlik, işaretli, bps). Pozitif: Long öder, Short alır.
+    pub rate_bps: f64,
+    /// Hedefe ulaşmak için tahmin edilen tutma süresi (ms)
+    pub expected_hold_ms: u64,
+    /// Bu sürede beklenen fonlama ödemesi sayısı (amortize)
+    pub expected_settlements: f64,
+    /// Pozisyonun ödeyeceği toplam fonlama maliyeti (bps, `>= 0`; alınan fonlama kâr sayılmaz)
+    pub drag_bps: f64,
+    /// Fonlamanın komisyon sonrası net kârdan yediği pay (`%`)
+    pub profit_erosion_pct: f64,
+    /// Fonlama, net kârın `max_profit_erosion_pct` oranından fazlasını yiyorsa `true`
+    pub crushes_profit: bool,
+    /// Güncel (bayat olmayan) fonlama verisi varsa `true`
+    pub data_available: bool,
+}
+
+/// Faz 37.2: Saatlik Fonlama Maliyeti Amortismanı (`FundingDragDeduction`).
+///
+/// 8 saatlik fonlama oranını beklenen tutma süresine yayarak (amortisman) net R:R hesabından
+/// peşinen düşer. Tutma süresi bir sonraki ödeme anını kesiyorsa en az bir tam ödeme sayılır.
+/// Pozisyonun alacağı fonlama ise kâra eklenmez (oran ters dönebilir; temkinli varsayım).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FundingDragDeduction {
+    /// Son okunan 8 saatlik fonlama oranı (oran olarak; `0.0001` = `%0.01`)
+    pub funding_rate: Option<f64>,
+    /// Borsanın bildirdiği bir sonraki fonlama ödeme zamanı (epoch ms)
+    pub next_funding_time_ms: Option<u64>,
+    /// Son güncelleme zamanı (ms)
+    pub updated_at_ms: u64,
+    /// Fonlama ödeme aralığı (varsayılan: `8 saat`)
+    pub funding_interval_ms: u64,
+    /// Bu süreden eski veri bayat sayılır (varsayılan: `15 dk`)
+    pub stale_after_ms: u64,
+    /// Tutma süresi tahmini için saatlik fiyat oynaklığı varsayımı (bps/√saat, varsayılan: `50`)
+    pub hourly_volatility_bps: f64,
+    /// Fonlamanın net kârdan yiyebileceği en yüksek pay (`%`, varsayılan: `20`)
+    pub max_profit_erosion_pct: f64,
+}
+
+impl Default for FundingDragDeduction {
+    fn default() -> Self {
+        Self {
+            funding_rate: None,
+            next_funding_time_ms: None,
+            updated_at_ms: 0,
+            funding_interval_ms: FUNDING_INTERVAL_MS,
+            stale_after_ms: 15 * 60 * 1_000,
+            hourly_volatility_bps: 50.0,
+            max_profit_erosion_pct: 20.0,
+        }
+    }
+}
+
+impl FundingDragDeduction {
+    /// Ağdan gelen güncel fonlama oranını kaydeder.
+    pub fn update(&mut self, funding_rate: f64, next_funding_time_ms: Option<u64>, now_ms: u64) {
+        if !funding_rate.is_finite() {
+            return;
+        }
+        self.funding_rate = Some(funding_rate);
+        self.next_funding_time_ms = next_funding_time_ms.filter(|&t| t > 0);
+        self.updated_at_ms = now_ms;
+    }
+
+    /// Parite değişiminde eski fonlama verisini siler.
+    pub fn clear(&mut self) {
+        self.funding_rate = None;
+        self.next_funding_time_ms = None;
+        self.updated_at_ms = 0;
+    }
+
+    /// Bayat değilse güncel fonlama oranını döndürür.
+    pub fn fresh_rate(&self, now_ms: u64) -> Option<f64> {
+        self.funding_rate
+            .filter(|_| now_ms.saturating_sub(self.updated_at_ms) <= self.stale_after_ms)
+    }
+
+    /// Hedef mesafesinden (`raw_reward_bps`) beklenen tutma süresini tahmin eder (rastgele yürüyüş):
+    /// `saat ≈ (hedef_bps / saatlik_oynaklık_bps)²`, 15 dk ile 24 saat arasına sıkıştırılır.
+    pub fn estimate_hold_ms(&self, raw_reward_bps: f64) -> u64 {
+        let vol = self.hourly_volatility_bps.max(1.0);
+        let hours = (raw_reward_bps.max(0.0) / vol).powi(2).clamp(0.25, 24.0);
+        (hours * 3_600_000.0) as u64
+    }
+
+    /// Tutma süresi boyunca beklenen fonlama ödemesi sayısı:
+    /// `max(tutma / 8 saat, tutma süresinin kestiği ödeme anı sayısı)`.
+    pub fn expected_settlements(&self, now_ms: u64, hold_ms: u64) -> f64 {
+        let interval = self.funding_interval_ms.max(1);
+        let amortized = hold_ms as f64 / interval as f64;
+        let crossed = match self.next_funding_time_ms {
+            Some(mut next) => {
+                if next <= now_ms {
+                    let behind = now_ms - next;
+                    next += (behind / interval + 1) * interval;
+                }
+                let exit_ms = now_ms.saturating_add(hold_ms);
+                if exit_ms >= next {
+                    1 + (exit_ms - next) / interval
+                } else {
+                    0
+                }
+            }
+            None => 0,
+        };
+        amortized.max(crossed as f64)
+    }
+
+    /// Bir işlem için fonlama maliyetini değerlendirir.
+    /// `net_reward_before_funding_bps`: komisyonlar düşülmüş, fonlama düşülmemiş hedef kârı.
+    pub fn assess(
+        &self,
+        direction: Side,
+        raw_reward_bps: f64,
+        net_reward_before_funding_bps: f64,
+        now_ms: u64,
+    ) -> FundingDragAssessment {
+        let expected_hold_ms = self.estimate_hold_ms(raw_reward_bps);
+        let Some(rate) = self.fresh_rate(now_ms) else {
+            return FundingDragAssessment {
+                expected_hold_ms,
+                ..FundingDragAssessment::default()
+            };
+        };
+
+        let rate_bps = rate * 10_000.0;
+        let pays = match direction {
+            Side::Bid => rate_bps > 0.0,
+            Side::Ask => rate_bps < 0.0,
+        };
+        let expected_settlements = self.expected_settlements(now_ms, expected_hold_ms);
+        let drag_bps = if pays {
+            rate_bps.abs() * expected_settlements
+        } else {
+            0.0
+        };
+        let profit_erosion_pct = if net_reward_before_funding_bps > 1e-9 {
+            drag_bps / net_reward_before_funding_bps * 100.0
+        } else if drag_bps > 0.0 {
+            100.0
+        } else {
+            0.0
+        };
+
+        FundingDragAssessment {
+            rate_bps,
+            expected_hold_ms,
+            expected_settlements,
+            drag_bps,
+            profit_erosion_pct,
+            crushes_profit: drag_bps > 0.0 && profit_erosion_pct >= self.max_profit_erosion_pct,
+            data_available: true,
         }
     }
 }
@@ -1449,6 +1800,8 @@ pub struct AnomalyDetector {
     pub kelly_vault: KellyCompoundingVault,
     /// Faz 23: 3-Aşamalı Seans Likidite Avı (`Sweep -> Emilim -> Mikro-BOS`) ve `🧲 VWAP Mıknatıs Dönüşü` durumu
     pub sweep_reclaim: SweepReclaimStage,
+    /// Faz 37.2: Vadeli fonlama oranı ve tutma süresine yayılmış fonlama maliyeti motoru
+    pub funding_drag: FundingDragDeduction,
 }
 
 impl Default for AnomalyDetector {
@@ -1482,6 +1835,7 @@ impl AnomalyDetector {
             active_sniper_plan: None,
             kelly_vault: KellyCompoundingVault::default(),
             sweep_reclaim: SweepReclaimStage::Idle,
+            funding_drag: FundingDragDeduction::default(),
         }
     }
 
@@ -1669,6 +2023,7 @@ impl AnomalyDetector {
         self.shadow_alpha.reset();
         self.active_sniper_plan = None;
         self.sweep_reclaim = SweepReclaimStage::Idle;
+        self.funding_drag.clear();
     }
 
     /// Mevcut sistem saatinden milisaniye hassasiyetli (`HH:MM:SS.mmm`) zaman damgası üretir.
@@ -2290,15 +2645,86 @@ impl AnomalyDetector {
         entry_taker_fee_bps: f64,
         stop_taker_fee_bps: f64,
     ) -> f64 {
-        let expected_slippage_bps = (sigma_micro_bps * 1.5).max(0.0);
+        Self::calculate_realized_net_rr_with_costs(
+            raw_reward_bps,
+            raw_risk_bps,
+            sigma_micro_bps * 1.5,
+            entry_taker_fee_bps,
+            stop_taker_fee_bps,
+            0.0,
+        )
+    }
+
+    /// Faz 37: Kaskad kayması ve fonlama maliyeti dahil net R:R.
+    ///
+    /// Net Ödül = Ham Ödül − Giriş Komisyonu − Çıkış Komisyonu − Fonlama
+    /// Net Risk = Ham Risk + Stop Komisyonu + Beklenen Stop Kayması + Fonlama
+    /// (Fonlama, pozisyon hangi yönden kapanırsa kapansın tutma süresince ödenir; iki tarafa da eklenir.)
+    pub fn calculate_realized_net_rr_with_costs(
+        raw_reward_bps: f64,
+        raw_risk_bps: f64,
+        expected_stop_slippage_bps: f64,
+        entry_taker_fee_bps: f64,
+        stop_taker_fee_bps: f64,
+        funding_drag_bps: f64,
+    ) -> f64 {
+        let slippage = expected_stop_slippage_bps.max(0.0);
+        let funding = funding_drag_bps.max(0.0);
         let total_taker_fee_bps = entry_taker_fee_bps.max(0.0) + stop_taker_fee_bps.max(0.0);
-        let net_reward_bps = (raw_reward_bps - total_taker_fee_bps).max(0.0);
-        let realized_risk_bps = raw_risk_bps.max(1e-6) + stop_taker_fee_bps.max(0.0) + expected_slippage_bps;
+        let net_reward_bps = (raw_reward_bps - total_taker_fee_bps - funding).max(0.0);
+        let realized_risk_bps =
+            raw_risk_bps.max(1e-6) + stop_taker_fee_bps.max(0.0) + slippage + funding;
         if realized_risk_bps <= 1e-6 {
             0.0
         } else {
             net_reward_bps / realized_risk_bps
         }
+    }
+
+    /// Faz 37.1: Stop seviyesinin ötesindeki görünür derinlikten 10 kademelik şelale kaymasını (bps) tahmin eder.
+    /// Stop seviyesi görünür tahtanın dışında kalıyorsa `None` döner.
+    pub fn estimate_stop_cascade_slippage_bps(
+        book: &OrderBook,
+        direction: Side,
+        stop_price: f64,
+        our_notional_usd: f64,
+        intensity: f64,
+    ) -> Option<f64> {
+        if !stop_price.is_finite() || stop_price <= 0.0 {
+            return None;
+        }
+        // Long stopu Bid tahtasına satar (stop ve altı), Short stopu Ask tahtasından alır (stop ve üstü)
+        let to_level = |(k, &quantity): (&OrderedPrice, &f64)| PriceLevel {
+            price: k.0,
+            quantity,
+            notional_usd: k.0 * quantity,
+            is_whale_wall: false,
+        };
+        let pivot = OrderedPrice::new(stop_price);
+        let levels: Vec<PriceLevel> = match direction {
+            Side::Bid => book
+                .bids
+                .range(..=pivot)
+                .rev()
+                .take(CASCADE_DEPTH_LEVELS)
+                .map(to_level)
+                .collect(),
+            Side::Ask => book
+                .asks
+                .range(pivot..)
+                .take(CASCADE_DEPTH_LEVELS)
+                .map(to_level)
+                .collect(),
+        };
+        if levels.is_empty() {
+            return None;
+        }
+        let model = CascadeSlippageMultiplier::default().with_intensity(intensity);
+        Some(
+            model
+                .simulate_stop_exit(direction, stop_price, our_notional_usd.max(1.0), &levels)
+                .slippage_bps,
+        )
     }
 
     /// Faz 21: Tek bir yön (`Side::Bid` = LONG veya `Side::Ask` = SHORT) için
@@ -2436,62 +2862,74 @@ impl AnomalyDetector {
         let tick = book.estimated_tick_size();
         let opposing_wall_price = opposing_cluster_fortress.map(|f| f.price);
 
-        let (tp1_price, tp2_price, net_rr) = if let Some(opp_price) = opposing_wall_price {
-            if is_long && opp_price > entry_price {
-                let void_tp2 = (opp_price - 2.0 * tick).max(entry_price + tick);
-                let reward_abs = (void_tp2 - entry_price).max(0.0);
-                let raw_reward_bps = (reward_abs / entry_price) * 10_000.0;
-                let net_rr = Self::calculate_realized_net_rr(raw_reward_bps, stop_distance_bps, sigma_micro_bps, 5.0, 5.0);
-                let tp1_offset = (risk_abs * 1.8).min(reward_abs * 0.65);
-                (entry_price + tp1_offset, void_tp2, net_rr)
-            } else if !is_long && opp_price < entry_price {
-                let void_tp2 = (opp_price + 2.0 * tick).min(entry_price - tick);
-                let reward_abs = (entry_price - void_tp2).max(0.0);
-                let raw_reward_bps = (reward_abs / entry_price) * 10_000.0;
-                let net_rr = Self::calculate_realized_net_rr(raw_reward_bps, stop_distance_bps, sigma_micro_bps, 5.0, 5.0);
-                let tp1_offset = (risk_abs * 1.8).min(reward_abs * 0.65);
-                (entry_price - tp1_offset, void_tp2, net_rr)
-            } else {
-                let target_net_rr = 2.5;
-                let expected_slippage = (sigma_micro_bps * 1.5).max(0.0);
-                let realized_risk = stop_distance_bps + 5.0 + expected_slippage;
-                let raw_reward_bps = (realized_risk * target_net_rr) + 10.0;
-                let net_rr = Self::calculate_realized_net_rr(raw_reward_bps, stop_distance_bps, sigma_micro_bps, 5.0, 5.0);
-                let reward_abs = (raw_reward_bps / 10_000.0) * entry_price;
-                let tp1 = if is_long {
-                    entry_price + risk_abs * 1.8
-                } else {
-                    entry_price - risk_abs * 1.8
-                };
-                let tp2 = if is_long {
-                    entry_price + reward_abs
-                } else {
-                    entry_price - reward_abs
-                };
-                (tp1, tp2, net_rr)
-            }
-        } else {
-            let target_net_rr = 2.5;
-            let expected_slippage = (sigma_micro_bps * 1.5).max(0.0);
-            let realized_risk = stop_distance_bps + 5.0 + expected_slippage;
-            let raw_reward_bps = (realized_risk * target_net_rr) + 10.0;
-            let net_rr = Self::calculate_realized_net_rr(raw_reward_bps, stop_distance_bps, sigma_micro_bps, 5.0, 5.0);
+        // Faz 37.1: Stop anındaki beklenen kayma = max(1.5σ, stop ötesindeki 10 kademelik şelale tahmini)
+        let cascade_intensity =
+            CascadeSlippageMultiplier::intensity_for_regime(self.current_regime.kind, direction);
+        let reference_notional_usd =
+            self.kelly_vault.current_equity_usd * self.kelly_vault.max_effective_leverage;
+        let cascade_slippage_bps = Self::estimate_stop_cascade_slippage_bps(
+            book,
+            direction,
+            stop_loss_price,
+            reference_notional_usd,
+            cascade_intensity,
+        )
+        .unwrap_or(0.0);
+        let expected_stop_slippage_bps = (sigma_micro_bps * 1.5).max(cascade_slippage_bps);
+
+        // Karşı kale yoksa veya ters taraftaysa: kaskad dahil 2.5 net R:R hedefleyen sentetik TP2
+        let synthetic_targets = || {
+            let realized_risk = stop_distance_bps + 5.0 + expected_stop_slippage_bps;
+            let raw_reward_bps = (realized_risk * 2.5) + 10.0;
             let reward_abs = (raw_reward_bps / 10_000.0) * entry_price;
-            let tp1 = if is_long {
-                entry_price + risk_abs * 1.8
+            let (tp1, tp2) = if is_long {
+                (entry_price + risk_abs * 1.8, entry_price + reward_abs)
             } else {
-                entry_price - risk_abs * 1.8
+                (entry_price - risk_abs * 1.8, entry_price - reward_abs)
             };
-            let tp2 = if is_long {
-                entry_price + reward_abs
-            } else {
-                entry_price - reward_abs
-            };
-            (tp1, tp2, net_rr)
+            (tp1, tp2, raw_reward_bps)
         };
 
-        // Faz 33.2: Net R:R < 2.0 ise işlemi veto et (`SniperPlanStatus::VetoedLowRr`)
-        let status = if score >= 55 && net_rr < 2.0 {
+        let (tp1_price, tp2_price, raw_reward_bps) = match opposing_wall_price {
+            Some(opp_price) if is_long && opp_price > entry_price => {
+                let void_tp2 = (opp_price - 2.0 * tick).max(entry_price + tick);
+                let reward_abs = (void_tp2 - entry_price).max(0.0);
+                let tp1_offset = (risk_abs * 1.8).min(reward_abs * 0.65);
+                (entry_price + tp1_offset, void_tp2, reward_abs / entry_price * 10_000.0)
+            }
+            Some(opp_price) if !is_long && opp_price < entry_price => {
+                let void_tp2 = (opp_price + 2.0 * tick).min(entry_price - tick);
+                let reward_abs = (entry_price - void_tp2).max(0.0);
+                let tp1_offset = (risk_abs * 1.8).min(reward_abs * 0.65);
+                (entry_price - tp1_offset, void_tp2, reward_abs / entry_price * 10_000.0)
+            }
+            _ => synthetic_targets(),
+        };
+
+        // Faz 37.2: Beklenen tutma süresi boyunca ödenecek fonlamayı peşinen düş
+        const ENTRY_TAKER_FEE_BPS: f64 = 5.0;
+        const STOP_TAKER_FEE_BPS: f64 = 5.0;
+        let net_reward_before_funding_bps =
+            (raw_reward_bps - ENTRY_TAKER_FEE_BPS - STOP_TAKER_FEE_BPS).max(0.0);
+        let funding = self.funding_drag.assess(
+            direction,
+            raw_reward_bps,
+            net_reward_before_funding_bps,
+            now_ms,
+        );
+        let net_rr = Self::calculate_realized_net_rr_with_costs(
+            raw_reward_bps,
+            stop_distance_bps,
+            expected_stop_slippage_bps,
+            ENTRY_TAKER_FEE_BPS,
+            STOP_TAKER_FEE_BPS,
+            funding.drag_bps,
+        );
+
+        // Faz 37.2: Fonlama net kârı eziyorsa, Faz 33.2: Net R:R < 2.0 ise işlemi veto et
+        let status = if score >= 55 && funding.crushes_profit {
+            SniperPlanStatus::VetoedFundingDrag
+        } else if score >= 55 && net_rr < 2.0 {
             SniperPlanStatus::VetoedLowRr
         } else if score >= 80 && net_rr >= 2.0 {
             SniperPlanStatus::ActiveAPlus
@@ -2511,6 +2949,9 @@ impl AnomalyDetector {
             tp1_price,
             tp2_price,
             net_rr,
+            expected_stop_slippage_bps,
+            funding_drag_bps: funding.drag_bps,
+            expected_hold_ms: funding.expected_hold_ms,
             armor_wall_price,
             armor_wall_age_ms,
             opposing_wall_price,
@@ -3194,6 +3635,239 @@ mod tests {
         let net_rr_pass = AnomalyDetector::calculate_realized_net_rr(100.0, 20.0, 2.0, 5.0, 5.0);
         assert!((net_rr_pass - (90.0 / 28.0)).abs() < 1e-4);
         assert!(net_rr_pass >= 2.0);
+    }
+
+    /// Fiyattan başlayarak `step` aralıklı, her biri `notional_usd` büyüklüğünde 10 kademe üretir.
+    fn ladder(start: f64, step: f64, notional_usd: f64) -> Vec<PriceLevel> {
+        (0..10)
+            .map(|i| {
+                let price = start + step * i as f64;
+                PriceLevel {
+                    price,
+                    quantity: notional_usd / price,
+                    notional_usd,
+                    is_whale_wall: false,
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn test_cascade_slippage_multiplier_10_level_waterfall() {
+        // Long stop @ 100.00: Bid tahtası 100.00, 99.99, ... 99.91 — her kademe $1,000
+        let bids = ladder(100.0, -0.01, 1_000.0);
+        let model = CascadeSlippageMultiplier::default();
+
+        // Normal rejim: şelale ilk 3 kademeyi ($3,000) yer, $500'lük emrimiz 4. kademede (99.97) dolar
+        let normal = model.simulate_stop_exit(Side::Bid, 100.0, 500.0, &bids);
+        assert!((normal.cascade_ahead_usd - 3_000.0).abs() < 1e-6);
+        assert!((normal.vwap_price - 99.97).abs() < 1e-9);
+        assert!((normal.slippage_bps - 3.0).abs() < 1e-6);
+        assert_eq!(normal.levels_consumed, 4);
+        assert!(normal.fully_absorbed);
+
+        // Faz 33 VWAP motoru aynı emri ilk kademede kaymasız doldururdu: şelale gerçek kaymayı gösterir
+        let naive = crate::recorder::RealizedSlippageEngine::default()
+            .calculate_vwap_execution(Side::Bid, 100.0, 500.0, &bids);
+        assert!(naive.slippage_bps < 1e-9);
+
+        // Aleyhte baskın (2x şiddet): şelale $6,000 yer, emrimiz 7. kademede (99.94) dolar
+        let hostile = model.with_intensity(2.0).simulate_stop_exit(Side::Bid, 100.0, 500.0, &bids);
+        assert!((hostile.vwap_price - 99.94).abs() < 1e-9);
+        assert!((hostile.slippage_bps - 6.0).abs() < 1e-6);
+
+        // Şelale 10 kademenin tamamını yerse kalan emir son kademenin 15 bps altından cezalı dolar
+        let wiped = model.with_intensity(5.0).simulate_stop_exit(Side::Bid, 100.0, 500.0, &bids);
+        assert!(!wiped.fully_absorbed);
+        assert!((wiped.vwap_price - 99.91 * (1.0 - 0.0015)).abs() < 1e-9);
+
+        // Short stop @ 100.00: Ask tahtası yukarı doğru, simetrik sonuç
+        let asks = ladder(100.0, 0.01, 1_000.0);
+        let short = model.simulate_stop_exit(Side::Ask, 100.0, 500.0, &asks);
+        assert!((short.vwap_price - 100.03).abs() < 1e-9);
+        assert!((short.slippage_bps - 3.0).abs() < 1e-6);
+
+        // Boş tahta veya geçersiz girdi: kayma yok
+        let empty = model.simulate_stop_exit(Side::Bid, 100.0, 500.0, &[]);
+        assert_eq!(empty.slippage_bps, 0.0);
+    }
+
+    #[test]
+    fn test_cascade_intensity_follows_regime_against_position() {
+        let against_long = SpotRegimeKind::VacuumCascade { side: Side::Ask };
+        let with_long = SpotRegimeKind::VacuumCascade { side: Side::Bid };
+        assert_eq!(CascadeSlippageMultiplier::intensity_for_regime(against_long, Side::Bid), 2.0);
+        assert_eq!(CascadeSlippageMultiplier::intensity_for_regime(with_long, Side::Bid), 1.0);
+        assert_eq!(
+            CascadeSlippageMultiplier::intensity_for_regime(
+                SpotRegimeKind::FlashThinning { depth_ratio_pct: 20 },
+                Side::Ask
+            ),
+            1.5
+        );
+        assert_eq!(
+            CascadeSlippageMultiplier::intensity_for_regime(
+                SpotRegimeKind::TwoSidedConsolidation,
+                Side::Bid
+            ),
+            1.0
+        );
+    }
+
+    #[test]
+    fn test_estimate_stop_cascade_uses_levels_beyond_stop() {
+        let mut book = OrderBook::new();
+        // Stop 99.95; stopun üstündeki bidler (100.00, 99.98) şelaleye dahil edilmemeli
+        book.apply_snapshot(
+            1,
+            &[
+                (100.00, 50.0),
+                (99.98, 50.0),
+                (99.95, 10.0),
+                (99.94, 10.0),
+                (99.93, 10.0),
+                (99.92, 10.0),
+                (99.91, 10.0),
+            ],
+            &[(100.02, 10.0)],
+        );
+        // Stop altı kademeler ~$1,000: şelale ilk 3'ünü yer, $300'lık emir 99.92'de dolar
+        let bps = AnomalyDetector::estimate_stop_cascade_slippage_bps(&book, Side::Bid, 99.95, 300.0, 1.0)
+            .expect("stop altı derinlik görünür");
+        assert!((bps - (99.95 - 99.92) / 99.95 * 10_000.0).abs() < 1e-6);
+
+        // Stop görünür tahtanın dışında: tahmin yok
+        assert!(AnomalyDetector::estimate_stop_cascade_slippage_bps(&book, Side::Bid, 90.0, 300.0, 1.0)
+            .is_none());
+    }
+
+    #[test]
+    fn test_funding_drag_amortization_settlement_crossing_and_direction() {
+        let now = 1_000_000_000_000u64;
+        let hour = 3_600_000u64;
+        let mut funding = FundingDragDeduction::default();
+
+        // Veri yokken maliyet sıfır ve veri yok olarak işaretlenir
+        let none = funding.assess(Side::Bid, 100.0, 90.0, now);
+        assert!(!none.data_available);
+        assert_eq!(none.drag_bps, 0.0);
+
+        // Hedef 100 bps, saatlik oynaklık 50 bps → (100/50)² = 4 saat tutma
+        assert_eq!(funding.estimate_hold_ms(100.0), 4 * hour);
+        // Kısa hedef 15 dk tabanına, çok uzak hedef 24 saat tavanına sıkışır
+        assert_eq!(funding.estimate_hold_ms(1.0), hour / 4);
+        assert_eq!(funding.estimate_hold_ms(10_000.0), 24 * hour);
+
+        // %0.03 (3 bps) pozitif fonlama, bir sonraki ödeme 1 saat sonra
+        funding.update(0.0003, Some(now + hour), now);
+        // 4 saat tutma ödeme anını keser → amortize 0.5 yerine en az 1 tam ödeme
+        assert!((funding.expected_settlements(now, 4 * hour) - 1.0).abs() < 1e-9);
+        // 30 dk tutma ödeme anına varmaz → amortize 1/16
+        assert!((funding.expected_settlements(now, hour / 2) - 1.0 / 16.0).abs() < 1e-9);
+        // 20 saat tutma: 1 saat sonra + 9 saat sonra + 17 saat sonra = 3 ödeme
+        assert!((funding.expected_settlements(now, 20 * hour) - 3.0).abs() < 1e-9);
+
+        // Pozitif fonlamada Long öder: 3 bps × 1 ödeme
+        let long = funding.assess(Side::Bid, 100.0, 90.0, now);
+        assert!(long.data_available);
+        assert!((long.drag_bps - 3.0).abs() < 1e-9);
+        assert!((long.profit_erosion_pct - 3.0 / 90.0 * 100.0).abs() < 1e-9);
+        assert!(!long.crushes_profit);
+
+        // Pozitif fonlamada Short alır: maliyet yok (alınan fonlama kâr sayılmaz)
+        let short = funding.assess(Side::Ask, 100.0, 90.0, now);
+        assert_eq!(short.drag_bps, 0.0);
+
+        // Net kâr yalnızca 10 bps iken 3 bps fonlama %30 erozyon → veto
+        let thin = funding.assess(Side::Bid, 100.0, 10.0, now);
+        assert!(thin.crushes_profit);
+
+        // Geçmişte kalmış ödeme zamanı 8 saatlik aralıkla ileri sarılır (now - 1 sa → now + 7 sa)
+        funding.update(0.0003, Some(now - hour), now);
+        assert!((funding.expected_settlements(now, 6 * hour) - 0.75).abs() < 1e-9);
+        assert!((funding.expected_settlements(now, 8 * hour) - 1.0).abs() < 1e-9);
+
+        // 15 dakikadan eski veri bayat sayılır
+        let stale = funding.assess(Side::Bid, 100.0, 90.0, now + 16 * 60 * 1_000);
+        assert!(!stale.data_available);
+
+        // Parite değişiminde temizlenir
+        funding.clear();
+        assert!(funding.fresh_rate(now).is_none());
+    }
+
+    #[test]
+    fn test_realized_net_rr_with_cascade_and_funding_costs() {
+        // Ödül 100, risk 20, stop kayması 6, komisyon 5+5, fonlama 4
+        // Net Ödül = 100 - 10 - 4 = 86; Net Risk = 20 + 5 + 6 + 4 = 35
+        let rr = AnomalyDetector::calculate_realized_net_rr_with_costs(100.0, 20.0, 6.0, 5.0, 5.0, 4.0);
+        assert!((rr - 86.0 / 35.0).abs() < 1e-9);
+        // Fonlamasız ve σ kaymalı eski hesapla birebir aynı
+        let legacy = AnomalyDetector::calculate_realized_net_rr(100.0, 20.0, 4.0, 5.0, 5.0);
+        let new = AnomalyDetector::calculate_realized_net_rr_with_costs(100.0, 20.0, 6.0, 5.0, 5.0, 0.0);
+        assert!((legacy - new).abs() < 1e-12);
+    }
+
+    #[test]
+    fn test_sniper_plan_funding_drag_veto_and_cascade_fields() {
+        let mut detector = AnomalyDetector::new(50);
+        let mut book = OrderBook::new();
+        let threshold_usd = 500_000.0;
+
+        // A+ kurulumu (5 faktörün tamamı aktif)
+        book.apply_snapshot(
+            1,
+            &[(68_005.0, 2.0), (68_000.0, 30.0), (67_990.0, 2.0)],
+            &[(68_010.0, 2.0), (68_020.0, 2.0), (68_850.0, 35.0)],
+        );
+        detector.seed_from_orderbook(&book, threshold_usd, 1_000);
+        detector.on_trade(68_000.0, 1.5, true, 28.5, threshold_usd, 5_000, "12:00:05.000");
+        for (prev, new, ts) in [(0.0, 20.0, 12_000), (20.0, 0.0, 12_400)] {
+            detector.on_depth_changes(
+                &[LevelChange {
+                    side: BookSide::Ask,
+                    price: 68_050.0,
+                    previous_qty: prev,
+                    new_qty: new,
+                }],
+                threshold_usd,
+                ts,
+                "12:00:12.000",
+            );
+        }
+        book.cvd.on_trade(900_000.0, false, 12_500);
+        detector.evaluate_spot_regime(&book, 13_000);
+
+        // Fonlama verisi yokken: A+ ve fonlama maliyeti sıfır
+        let base = detector
+            .evaluate_sniper_confluence(&book, true, false, 13_000)
+            .expect("A+ plan");
+        assert_eq!(base.status, SniperPlanStatus::ActiveAPlus);
+        assert_eq!(base.funding_drag_bps, 0.0);
+        assert!(base.expected_hold_ms > 0);
+        assert!(base.expected_stop_slippage_bps >= base.sigma_micro_bps * 1.5);
+
+        // Ilımlı fonlama (%0.01): plan A+ kalır ama net R:R düşer
+        detector.funding_drag.update(0.0001, Some(13_000 + 3_600_000), 13_000);
+        let mild = detector
+            .evaluate_sniper_confluence(&book, true, false, 13_000)
+            .expect("plan");
+        assert_eq!(mild.status, SniperPlanStatus::ActiveAPlus);
+        assert!(mild.funding_drag_bps > 0.0);
+        assert!(mild.net_rr < base.net_rr);
+
+        // Aşırı fonlama (%0.30 / 8 sa): net kârın %20'sinden fazlası → fonlama vetosu
+        detector.funding_drag.update(0.003, Some(13_000 + 3_600_000), 13_000);
+        let vetoed = detector
+            .evaluate_sniper_confluence(&book, true, false, 13_000)
+            .expect("veto edilen plan");
+        assert_eq!(vetoed.status, SniperPlanStatus::VetoedFundingDrag);
+        assert!(vetoed.is_vetoed());
+        assert!(!vetoed.is_a_plus());
+
+        // Parite değişimi fonlama verisini siler
+        detector.reset_all();
+        assert!(detector.funding_drag.fresh_rate(13_000).is_none());
     }
 
     #[test]

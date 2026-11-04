@@ -8,8 +8,9 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::detector::{
-    format_usd_compact, AnomalyKind, AnomalyRecord, KellyCompoundingVault, ShadowOutcome,
-    ShadowSignalCategory, Side, SniperTradePlan, WhaleFingerprint,
+    format_usd_compact, AnomalyKind, AnomalyRecord, CascadeSlippageMultiplier,
+    KellyCompoundingVault, ShadowOutcome, ShadowSignalCategory, Side, SniperTradePlan,
+    WhaleFingerprint,
 };
 use crate::orderbook::PriceLevel;
 
@@ -593,6 +594,10 @@ pub struct GuidedSniperTicket {
     pub queue_tracker: Option<QueuePositionTracker>,
     /// Faz 33.1: Çok Kademeli Defter Kayma Motoru (`RealizedSlippageEngine`)
     pub slippage_engine: RealizedSlippageEngine,
+    /// Faz 37.1: Stop çıkışlarında 10 kademelik stop/tasfiye şelalesi modeli
+    pub cascade_model: CascadeSlippageMultiplier,
+    /// Faz 37.1: Son stop çıkışında emrimizden önce tahtayı yiyen tahmini şelale hacmi (USD)
+    pub last_cascade_ahead_usd: f64,
     /// Stop ve TP kapanışlarında gerçekleşen son ağırlıklı kayma (bps)
     pub last_realized_slippage_bps: f64,
     /// 1. Kademede (`TP1`) realize edilip cebimize kilitlenen `%50` net kâr (`USD`)
@@ -643,6 +648,8 @@ impl GuidedSniperTicket {
             stage: SniperTicketStage::Stage1FullPosition,
             queue_tracker: None,
             slippage_engine: RealizedSlippageEngine::default(),
+            cascade_model: CascadeSlippageMultiplier::default(),
+            last_cascade_ahead_usd: 0.0,
             last_realized_slippage_bps: 0.0,
             tp1_realized_net_usd: 0.0,
             tp2_realized_net_usd: 0.0,
@@ -909,15 +916,17 @@ impl GuidedSniperTicket {
                 Side::Ask => mark_price >= self.active_stop_loss,
             };
             if hit_initial_sl {
+                // Faz 37.1: Stop piyasa emridir; diğer stoplarla birlikte 10 kademelik şelaleye girer
                 let (exit_price, slippage_bps) = if exit_levels.is_empty() {
                     (self.active_stop_loss, 0.0)
                 } else {
-                    let execution = self.slippage_engine.calculate_vwap_execution(
+                    let execution = self.cascade_model.simulate_stop_exit(
                         self.direction,
                         self.active_stop_loss,
                         self.position_size_usd,
                         exit_levels,
                     );
+                    self.last_cascade_ahead_usd = execution.cascade_ahead_usd;
                     (execution.vwap_price, execution.slippage_bps)
                 };
                 self.last_realized_slippage_bps = slippage_bps;
@@ -997,12 +1006,14 @@ impl GuidedSniperTicket {
                     self.last_realized_slippage_bps = 0.0;
                     self.tp2_realized_net_usd = 0.0;
                 } else {
-                    let execution = self.slippage_engine.calculate_vwap_execution(
+                    // Faz 37.1: Başabaş stopu da piyasa emridir; şelale modeliyle doldurulur
+                    let execution = self.cascade_model.simulate_stop_exit(
                         self.direction,
                         self.active_stop_loss,
                         half_notional,
                         exit_levels,
                     );
+                    self.last_cascade_ahead_usd = execution.cascade_ahead_usd;
                     self.last_realized_slippage_bps = execution.slippage_bps;
                     self.tp2_realized_net_usd =
                         self.calc_slice_net_pnl_usd(execution.vwap_price, half_notional);
@@ -2211,6 +2222,57 @@ mod tests {
         // Nominal $67,800'den çıkışa göre kayma nedeniyle reel zarar daha büyüktür
         let nominal_loss = ticket.calc_slice_net_pnl_usd(67_800.0, 300.0);
         assert!(ticket.tp2_realized_net_usd < nominal_loss);
+    }
+
+    /// `start` fiyatından `step` aralıklı, her biri `notional_usd` olan 10 kademe.
+    fn ladder_levels(start: f64, step: f64, notional_usd: f64) -> Vec<PriceLevel> {
+        (0..10)
+            .map(|i| {
+                let price = start + step * i as f64;
+                PriceLevel {
+                    price,
+                    quantity: notional_usd / price,
+                    notional_usd,
+                    is_whale_wall: false,
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn test_ticket_stop_exit_fills_behind_cascade_but_tp_exit_does_not() {
+        let new_ticket = || {
+            GuidedSniperTicket::new(
+                "BINANCE", "BTCUSDT", Side::Bid, 68_000.0, 67_800.0, 68_400.0, 68_800.0, 300.0,
+                7.0, 1_000,
+            )
+        };
+        // Stop @ 67,800: altında $5 aralıklı, her biri $1,000 olan 10 Bid kademesi
+        let stop_bids = ladder_levels(67_800.0, -5.0, 1_000.0);
+
+        // Normal rejim: şelale ilk 3 kademeyi yer, $300 emir 67,785'te dolar
+        let mut normal = new_ticket();
+        let reason = normal.on_trade_tick_with_depth(67_800.0, 50.0, 0.0, 1_100, &stop_bids);
+        assert_eq!(reason, Some(TicketCloseReason::InitialStopLossHit));
+        assert!((normal.last_cascade_ahead_usd - 3_000.0).abs() < 1e-6);
+        let expected_bps = 15.0 / 67_800.0 * 10_000.0;
+        assert!((normal.last_realized_slippage_bps - expected_bps).abs() < 1e-6);
+
+        // Aleyhte baskın (2x): şelale 6 kademe yer, kayıp daha büyük
+        let mut hostile = new_ticket();
+        hostile.cascade_model.intensity = 2.0;
+        hostile.on_trade_tick_with_depth(67_800.0, 50.0, 0.0, 1_100, &stop_bids);
+        assert!(hostile.last_realized_slippage_bps > normal.last_realized_slippage_bps);
+        assert!(hostile.tp2_realized_net_usd < normal.tp2_realized_net_usd);
+
+        // TP1 limit çıkışı şelaleye girmez: ilk 3 kademe VWAP'ı ile kaymasız dolar
+        let mut winner = new_ticket();
+        let tp_bids = ladder_levels(68_400.0, -5.0, 1_000.0);
+        let tp1_trigger = winner.tp1_fill_trigger_price();
+        winner.on_trade_tick_with_depth(tp1_trigger, 50.0, 0.0, 1_200, &tp_bids);
+        assert_eq!(winner.stage, SniperTicketStage::Stage2ScaleOutBreakeven);
+        assert!(winner.last_realized_slippage_bps < 1e-9);
+        assert_eq!(winner.last_cascade_ahead_usd, 0.0);
     }
 
     #[test]
