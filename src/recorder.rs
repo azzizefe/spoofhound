@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::detector::{
     format_usd_compact, AnomalyKind, AnomalyRecord, KellyCompoundingVault, Side, SniperTradePlan,
-    WhaleFingerprint, WhaleSignatureKind,
+    WhaleFingerprint,
 };
 
 /// Varsayılan CSV anomali kayıt dosyası yolu.
@@ -947,6 +947,7 @@ impl AnomalyRecorder {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::detector::WhaleSignatureKind;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]

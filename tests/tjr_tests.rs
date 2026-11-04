@@ -1,0 +1,321 @@
+use spoofhound::{
+    detector::{Side, SpotRegimeKind},
+    tjr::{
+        format_price_num, LiquidityLevelKind, TjrBreakoutClassification, TjrEngine,
+        TjrSetupKind, TjrTrafficLightState,
+    },
+};
+
+/// 1. Tam Boğa Döngüsü Simülasyonu: Seans Dibi Sweep -> L2 Tahta Absorpsiyonu ->
+///    Alt-saniyelik Delta Reversal -> Düşük Stoplu MSS Girişi -> FVG Retest Mıknatısı
+#[test]
+fn test_simulation_full_bullish_cycle_sweep_absorption_mss_fvg_retest() {
+    let mut engine = TjrEngine::new(32);
+
+    // Adım 1: Seans seviyeleri ve yukarıda direnç/hedef havuzu oluştur
+    engine.add_or_update_pool(67_500.0, 15.0, 300_000.0, LiquidityLevelKind::EqualHighs);
+    engine.add_or_update_pool(67_000.0, 10.0, 150_000.0, LiquidityLevelKind::SessionLow);
+
+    // Başlangıçta nötr trafik ışığı
+    assert_eq!(engine.traffic_light_state(1_000), TjrTrafficLightState::Neutral);
+
+    // Adım 2: Fiyat dibi deler (66_980.0, -20 bps sweep) ve alıcı absorpsiyonu gerçekleşir
+    engine.arm_pending_sweep(
+        LiquidityLevelKind::SessionLow,
+        67_000.0,
+        66_980.0,
+        Side::Bid,
+        280_000.0,
+        88,
+        2_000,
+    );
+
+    // Trafik ışığı SARI (🟡 EMİLİM BEKLENİYOR) durumuna geçmeli
+    let tl_state = engine.traffic_light_state(2_500);
+    match &tl_state {
+        TjrTrafficLightState::AwaitingAbsorption { level_label, .. } => {
+            assert!(level_label.contains("Seans"));
+        }
+        _ => panic!("Trafik ışığı AwaitingAbsorption olmalıydı!"),
+    }
+    assert_eq!(
+        tl_state.badge_text(),
+        "[ 🟡 EMİLİM BEKLENİYOR: Sadece sweep var, CVD teyitsiz (Erken girme!) ]"
+    );
+
+    // Adım 3: Agresif alıcı mikro-delta trade akışı basar (+70k net buy, %80 alış oranı)
+    engine.micro_delta.on_trade(true, 40_000.0, 2_800);
+    engine.micro_delta.on_trade(true, 30_000.0, 3_000);
+    assert!(engine.micro_delta.buy_ratio_pct(3_200) >= 60.0);
+
+    // Adım 4: Fiyat fitil ucundan yukarı seker (67_010.0, +4.4 bps bounce)
+    // Düşük stoplu MSS motoru çalıştırılır
+    let setup = engine.evaluate_delta_reversal_mss(67_010.0, 8.0, 3_200);
+    assert!(setup.is_some(), "Delta Reversal MSS kurulumu üretilmeli");
+    let setup = setup.unwrap();
+
+    assert_eq!(setup.direction(), Side::Bid);
+    assert_eq!(setup.entry_price(), 67_010.0);
+    assert!(setup.stop_loss() < 66_980.0, "Stop sweep ucunun arkasında olmalı");
+    assert_eq!(setup.target_price(), 67_500.0);
+    assert!(setup.r_multiple() >= 2.5, "Net R:R >= 2.5 garantilenmeli");
+
+    // Adım 5: Trafik ışığı YEŞİL (🟢 3/3 ONAYLI - GİRİŞE HAZIR) durumuna geçmeli
+    let tl_state = engine.traffic_light_state(3_500);
+    match &tl_state {
+        TjrTrafficLightState::ReadyToEnter { setup: confirmed, score } => {
+            assert_eq!(confirmed.direction(), Side::Bid);
+            assert!(*score >= 80);
+        }
+        _ => panic!("Trafik ışığı ReadyToEnter olmalıydı!"),
+    }
+    assert!(tl_state.badge_text().contains("🟢 TJR LONG"));
+    assert!(tl_state.badge_text().contains("Skor: %"));
+
+    // Adım 6: Balina sweep'i sonucu oluşan FVG vakum boşluğuna CE (%50) retesti
+    let fvg = engine.on_market_sweep(Side::Bid, 67_200.0, 67_280.0, 150_000.0, 3_600);
+    assert!(fvg.is_some());
+    let ce_level = fvg.unwrap().consequent_encroachment;
+    assert_eq!(ce_level, 67_240.0);
+
+    // Tahta arkasına pasif emirler dizilerek FVG yenilenir
+    engine.active_fvgs.last_mut().unwrap().is_replenished = true;
+
+    // Fiyat CE seviyesine ulaştığında retest tetiklenmeli
+    let retested = engine.on_price_tick_fvgs(67_240.0, 4_000);
+    assert!(retested.is_some());
+    assert!(retested.unwrap().is_retested);
+}
+
+/// 2. Tam Ayı Döngüsü Simülasyonu: Seans Tepesi Sweep -> Satıcı Absorpsiyonu ->
+///    Alt-saniyelik Delta Reversal -> Düşük Stoplu MSS SHORT Girişi
+#[test]
+fn test_simulation_full_bearish_cycle_sweep_absorption_mss_and_target() {
+    let mut engine = TjrEngine::new(32);
+
+    // Aşağıda destek havuzu ve yukarıda seans tepesi oluştur
+    engine.add_or_update_pool(68_000.0, 15.0, 350_000.0, LiquidityLevelKind::EqualLows);
+    engine.add_or_update_pool(68_500.0, 10.0, 200_000.0, LiquidityLevelKind::SessionHigh);
+
+    // Fiyat tepeyi delip süpürür (68_525.0, +25 bps sweep)
+    engine.arm_pending_sweep(
+        LiquidityLevelKind::SessionHigh,
+        68_500.0,
+        68_525.0,
+        Side::Ask,
+        320_000.0,
+        92,
+        1_000,
+    );
+
+    // Sarı trafik ışığı doğrulaması
+    let tl_state = engine.traffic_light_state(1_500);
+    match &tl_state {
+        TjrTrafficLightState::AwaitingAbsorption { side, sweep_extreme_price, swept_center_price, elapsed_ms, .. } => {
+            assert_eq!(*side, Side::Ask);
+            assert_eq!(*sweep_extreme_price, 68_525.0);
+            assert_eq!(*swept_center_price, 68_500.0);
+            assert_eq!(*elapsed_ms, 500);
+        }
+        _ => panic!("Trafik ışığı AwaitingAbsorption olmalı!"),
+    }
+
+    // Agresif satıcı mikro-delta trade akışı basar (-80k net sell, %85 satıcı oranı)
+    engine.micro_delta.on_trade(false, 50_000.0, 1_800);
+    engine.micro_delta.on_trade(false, 30_000.0, 2_000);
+    assert!(engine.micro_delta.buy_ratio_pct(2_200) <= 20.0);
+
+    // Fiyat tepeden aşağı döner (68_495.0, -4.3 bps drop)
+    let setup = engine.evaluate_delta_reversal_mss(68_495.0, 8.0, 2_200);
+    assert!(setup.is_some(), "Bearish MSS SHORT kurulmalı");
+    let setup = setup.unwrap();
+
+    assert_eq!(setup.direction(), Side::Ask);
+    assert_eq!(setup.entry_price(), 68_495.0);
+    assert!(setup.stop_loss() > 68_525.0, "Stop tepe fitilinin üzerinde olmalı");
+    assert_eq!(setup.target_price(), 68_000.0);
+    assert!(setup.r_multiple() >= 2.5);
+
+    // Trafik ışığı 3/3 YEŞİL SHORT kurulumuna geçmeli
+    let tl_state = engine.traffic_light_state(2_500);
+    assert!(tl_state.badge_text().contains("🟢 TJR SHORT"));
+    assert!(tl_state.badge_text().contains("R:R 1:"));
+}
+
+/// 3. Tuzak Vetosu: Gerçek Trend Kırılımında (RealBreakout) Ters İşlem Açılmasını Engelleme
+#[test]
+fn test_simulation_trap_veto_real_breakout_blocks_counter_trade() {
+    let mut engine = TjrEngine::new(32);
+    engine.add_or_update_pool(68_000.0, 10.0, 500_000.0, LiquidityLevelKind::EqualHighs);
+    let pool = engine.active_pools[0].clone();
+
+    // Gerçek kırılım şartları: Kırılım yönünde güçlü OBI (+0.75 >= 0.70), CVD alıcı üstünlüğü (%85 >= 65),
+    // ve kırılım yönünde agresif işlem fiyatı (68_100 >= 68_068 max_price)
+    let signal = engine.classify_breakout_vs_sweep(
+        &pool,
+        68_100.0,
+        150_000.0,
+        0.75,
+        (85.0, 15.0),
+        SpotRegimeKind::TwoSidedConsolidation,
+        6.0,
+        8.0,
+        false,
+        5_000,
+    );
+
+    assert_eq!(signal.classification, TjrBreakoutClassification::RealBreakout);
+    engine.record_signal(signal);
+
+    // Trafik ışığı KIRMIZI (🔴 TUZAK VETOSU) moduna geçmeli
+    let tl_state = engine.traffic_light_state(6_000);
+    match &tl_state {
+        TjrTrafficLightState::TrapVeto { classification, .. } => {
+            assert_eq!(*classification, TjrBreakoutClassification::RealBreakout);
+        }
+        _ => panic!("Trafik ışığı TrapVeto olmalıydı!"),
+    }
+    assert_eq!(
+        tl_state.badge_text(),
+        "[ 🔴 TUZAK VETOSU: Breakout veya VacuumCascade modu aktif (Ters işlem açma!) ]"
+    );
+    assert_eq!(tl_state.color_name(), "red");
+
+    // Pending sweep kurulmadığını ve sahte ters işlemin engellendiğini doğrula
+    assert!(engine.pending_sweep_setup.is_none());
+}
+
+/// 4. Tuzak Vetosu: Vakum Kaskadı (Şelale/Roket) Rejiminde veya Aşırı Volatiliteli Piyasada Koruma
+#[test]
+fn test_simulation_trap_veto_regime_mismatch_and_vacuum_cascade() {
+    let mut engine = TjrEngine::new(32);
+    engine.add_or_update_pool(65_000.0, 10.0, 400_000.0, LiquidityLevelKind::EqualLows);
+    let pool = engine.active_pools[0].clone();
+
+    // Fiyat düşerken VacuumCascade (satış şelalesi) rejimi aktif
+    let signal = engine.classify_breakout_vs_sweep(
+        &pool,
+        64_950.0,
+        200_000.0,
+        -0.80,
+        (10.0, 90.0),
+        SpotRegimeKind::VacuumCascade { side: Side::Bid },
+        35.0, // Aşırı volatilite (> 3x baz)
+        8.0,
+        false,
+        10_000,
+    );
+
+    assert_eq!(signal.classification, TjrBreakoutClassification::VetoedByRegime);
+    assert!(signal.reason.contains("Vakum kaskadı"));
+    engine.record_signal(signal);
+
+    // Trafik ışığı derhal KIRMIZI veto vermeli
+    let tl_state = engine.traffic_light_state(10_500);
+    match &tl_state {
+        TjrTrafficLightState::TrapVeto { classification, .. } => {
+            assert_eq!(*classification, TjrBreakoutClassification::VetoedByRegime);
+        }
+        _ => panic!("Veto durumunda TrapVeto olmalı!"),
+    }
+}
+
+/// 5. Zaman Aşımı Simülasyonu: Sweep Sonrası Reaksiyon Gelmezse 10s İçinde İptal & Nötre Dönüş
+#[test]
+fn test_simulation_pending_sweep_timeout_and_expiration() {
+    let mut engine = TjrEngine::new(32);
+
+    // t=1,000 ms'de sweep arm edildi
+    engine.arm_pending_sweep(
+        LiquidityLevelKind::EqualLows,
+        67_000.0,
+        66_980.0,
+        Side::Bid,
+        200_000.0,
+        80,
+        1_000,
+    );
+
+    // 5 saniye sonra hala sarı (emilim bekleniyor)
+    assert!(matches!(
+        engine.traffic_light_state(6_000),
+        TjrTrafficLightState::AwaitingAbsorption { .. }
+    ));
+
+    // 11.5 saniye sonra (t=12_500 ms) mikro reaksiyon gelmediğinde
+    let setup = engine.evaluate_delta_reversal_mss(66_970.0, 8.0, 12_500);
+    assert!(setup.is_none(), "10 saniyeyi geçen kurulum zaman aşımına uğramalı");
+    assert!(engine.pending_sweep_setup.is_none());
+
+    // Trafik ışığı otomatik olarak NÖTR durumuna dönmeli
+    assert_eq!(engine.traffic_light_state(13_000), TjrTrafficLightState::Neutral);
+    assert_eq!(
+        engine.traffic_light_state(13_000).badge_text(),
+        "[ ⚪ TJR BEKLEMEDE: Likidite havuzu veya sweep aranıyor ]"
+    );
+}
+
+/// 6. Trafik Işığı Durum Geçişleri, Virgüllü Sayı Formatı ve Rozet Metin Doğrulaması
+#[test]
+fn test_simulation_traffic_light_badge_formatting_and_hud_state_transitions() {
+    // 1. Virgüllü sayı formatlayıcı doğrulaması
+    assert_eq!(format_price_num(68_100.0), "68,100");
+    assert_eq!(format_price_num(67_980.0), "67,980");
+    assert_eq!(format_price_num(68_450.0), "68,450");
+    assert_eq!(format_price_num(1_250_750.0), "1,250,750");
+
+    // 2. 🟢 3/3 ONAYLI Rozet formatı (todo.md ile birebir eşleşme)
+    let ready_setup = TjrSetupKind::BullishSweepAndLong {
+        swept_level: 68_000.0,
+        swept_extreme: 67_970.0,
+        entry_price: 68_100.0,
+        stop_loss: 67_980.0,
+        target_price: 68_450.0,
+        r_multiple: 2.9,
+        absorption_usd: 150_000.0,
+        micro_delta_usd: 35_000.0,
+        timestamp_ms: 10_000,
+    };
+    let state_ready = TjrTrafficLightState::ReadyToEnter {
+        setup: ready_setup,
+        score: 84,
+    };
+    assert_eq!(
+        state_ready.badge_text(),
+        "[ 🟢 TJR LONG: $68,100 │ SL: $67,980 │ TP: $68,450 (R:R 1:2.9) │ Skor: %84 ]"
+    );
+    assert_eq!(state_ready.color_name(), "green");
+
+    // 3. 🟡 EMİLİM BEKLENİYOR Rozet formatı
+    let state_awaiting = TjrTrafficLightState::AwaitingAbsorption {
+        side: Side::Bid,
+        level_label: "Eşit Dipler (EQL)".to_string(),
+        sweep_extreme_price: 67_980.0,
+        swept_center_price: 68_000.0,
+        elapsed_ms: 2_500,
+    };
+    assert_eq!(
+        state_awaiting.badge_text(),
+        "[ 🟡 EMİLİM BEKLENİYOR: Sadece sweep var, CVD teyitsiz (Erken girme!) ]"
+    );
+    assert_eq!(state_awaiting.color_name(), "yellow");
+
+    // 4. 🔴 TUZAK VETOSU Rozet formatı
+    let state_veto = TjrTrafficLightState::TrapVeto {
+        reason: "Şelale kaskadı aktif".to_string(),
+        classification: TjrBreakoutClassification::VetoedByRegime,
+    };
+    assert_eq!(
+        state_veto.badge_text(),
+        "[ 🔴 TUZAK VETOSU: Breakout veya VacuumCascade modu aktif (Ters işlem açma!) ]"
+    );
+    assert_eq!(state_veto.color_name(), "red");
+
+    // 5. ⚪ NÖTR Rozet formatı
+    let state_neutral = TjrTrafficLightState::Neutral;
+    assert_eq!(
+        state_neutral.badge_text(),
+        "[ ⚪ TJR BEKLEMEDE: Likidite havuzu veya sweep aranıyor ]"
+    );
+    assert_eq!(state_neutral.color_name(), "gray");
+}

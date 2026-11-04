@@ -386,10 +386,143 @@ impl TjrSetupKind {
         self.r_multiple() >= 2.5
     }
 
+    pub fn absorption_usd(&self) -> f64 {
+        match self {
+            TjrSetupKind::BullishSweepAndLong { absorption_usd, .. }
+            | TjrSetupKind::BearishSweepAndShort { absorption_usd, .. } => *absorption_usd,
+        }
+    }
+
+    pub fn timestamp_ms(&self) -> u64 {
+        match self {
+            TjrSetupKind::BullishSweepAndLong { timestamp_ms, .. }
+            | TjrSetupKind::BearishSweepAndShort { timestamp_ms, .. } => *timestamp_ms,
+        }
+    }
+
+    pub fn micro_delta_usd(&self) -> f64 {
+        match self {
+            TjrSetupKind::BullishSweepAndLong { micro_delta_usd, .. }
+            | TjrSetupKind::BearishSweepAndShort { micro_delta_usd, .. } => *micro_delta_usd,
+        }
+    }
+
+    pub fn swept_level(&self) -> f64 {
+        match self {
+            TjrSetupKind::BullishSweepAndLong { swept_level, .. }
+            | TjrSetupKind::BearishSweepAndShort { swept_level, .. } => *swept_level,
+        }
+    }
+
+    pub fn swept_extreme(&self) -> f64 {
+        match self {
+            TjrSetupKind::BullishSweepAndLong { swept_extreme, .. }
+            | TjrSetupKind::BearishSweepAndShort { swept_extreme, .. } => *swept_extreme,
+        }
+    }
+
     pub fn label_tr(&self) -> &'static str {
         match self {
             TjrSetupKind::BullishSweepAndLong { .. } => "🟢 Bullish Sweep & Long (Dip Dönüşü)",
             TjrSetupKind::BearishSweepAndShort { .. } => "🔴 Bearish Sweep & Short (Tepe Dönüşü)",
+        }
+    }
+}
+
+/// Sayıları virgüllü formata dönüştürür (Örn: 68100.0 -> "68,100").
+pub fn format_price_num(price: f64) -> String {
+    let int_part = price.round() as i64;
+    let s = int_part.to_string();
+    let is_negative = s.starts_with('-');
+    let digits: Vec<char> = if is_negative {
+        s[1..].chars().collect()
+    } else {
+        s.chars().collect()
+    };
+    let mut result = String::new();
+    if is_negative {
+        result.push('-');
+    }
+    let count = digits.len();
+    for (idx, ch) in digits.iter().enumerate() {
+        if idx > 0 && (count - idx) % 3 == 0 {
+            result.push(',');
+        }
+        result.push(*ch);
+    }
+    result
+}
+
+/// Faz 30.1: Taktik Trafik Işığı (Traffic Light) Durum Modeli.
+///
+/// Canlı işlem anında trader'ın metin okuyarak zaman kaybetmesini ("Analysis Paralysis") engeller;
+/// 1 saniyede renge bakıp disiplinle karar vermesini sağlar.
+#[derive(Debug, Clone, PartialEq)]
+pub enum TjrTrafficLightState {
+    /// 🟢 3/3 ONAYLI (GİRİŞE HAZIR):
+    /// Sweep + L2 tahta absorpsiyonu + alt-saniyelik Delta Reversal teyit edildi.
+    ReadyToEnter {
+        setup: TjrSetupKind,
+        score: u8,
+    },
+    /// 🟡 EMİLİM BEKLENİYOR:
+    /// Sadece sweep var, CVD / Delta Reversal teyitsiz (Erken girme!).
+    AwaitingAbsorption {
+        side: Side,
+        level_label: String,
+        sweep_extreme_price: f64,
+        swept_center_price: f64,
+        elapsed_ms: u64,
+    },
+    /// 🔴 TUZAK VETOSU:
+    /// Breakout veya VacuumCascade modu aktif (Ters işlem açma!).
+    TrapVeto {
+        reason: String,
+        classification: TjrBreakoutClassification,
+    },
+    /// ⚪ BEKLEMEDE / NÖTR:
+    /// Aktif sweep veya veto yok; likidite havuzları izleniyor.
+    Neutral,
+}
+
+impl TjrTrafficLightState {
+    /// 1 saniyede karar verdiren renkli 3 aşamalı durum rozeti.
+    pub fn badge_text(&self) -> String {
+        match self {
+            TjrTrafficLightState::ReadyToEnter { setup, score } => {
+                let dir_str = match setup.direction() {
+                    Side::Bid => "LONG",
+                    Side::Ask => "SHORT",
+                };
+                format!(
+                    "[ 🟢 TJR {}: ${} │ SL: ${} │ TP: ${} (R:R 1:{:.1}) │ Skor: %{} ]",
+                    dir_str,
+                    format_price_num(setup.entry_price()),
+                    format_price_num(setup.stop_loss()),
+                    format_price_num(setup.target_price()),
+                    setup.r_multiple(),
+                    score
+                )
+            }
+            TjrTrafficLightState::AwaitingAbsorption { .. } => {
+                "[ 🟡 EMİLİM BEKLENİYOR: Sadece sweep var, CVD teyitsiz (Erken girme!) ]".to_string()
+            }
+            TjrTrafficLightState::TrapVeto { .. } => {
+                "[ 🔴 TUZAK VETOSU: Breakout veya VacuumCascade modu aktif (Ters işlem açma!) ]".to_string()
+            }
+            TjrTrafficLightState::Neutral => {
+                "[ ⚪ TJR BEKLEMEDE: Likidite havuzu veya sweep aranıyor ]".to_string()
+            }
+        }
+    }
+
+    /// Trafik ışığının renk adını döndürür ("green", "yellow", "red", "gray").
+    pub fn color_name(&self) -> &'static str {
+        match self {
+            TjrTrafficLightState::ReadyToEnter { .. } => "green",
+            TjrTrafficLightState::AwaitingAbsorption { .. } => "yellow",
+            TjrTrafficLightState::TrapVeto { .. } => "red",
+            TjrTrafficLightState::Neutral => "gray",
         }
     }
 }
@@ -960,6 +1093,7 @@ impl TjrEngine {
         confidence_score: u8,
         now_ms: u64,
     ) {
+        self.last_confirmed_setup = None;
         self.pending_sweep_setup = Some(PendingSweepContext {
             swept_kind,
             swept_center_price,
@@ -1118,6 +1252,62 @@ impl TjrEngine {
         }
 
         None
+    }
+
+    /// Faz 30.1: Canlı piyasa stresinde trader'ın metin okuyarak zaman kaybetmesini ("Analysis Paralysis")
+    /// engelleyen ve 1 saniyede renkli durum teyidi veren Taktik Trafik Işığı Durumu.
+    pub fn traffic_light_state(&self, now_ms: u64) -> TjrTrafficLightState {
+        // 1. 🔴 TUZAK VETOSU: Eğer son sinyalde gerçek kırılım (RealBreakout) veya rejim/volatilite vetosu varsa
+        // ve 30 saniye içindeyse öncelikli olarak TUZAK VETOSU verilir (Bıçak tutma!).
+        if let Some(sig) = &self.last_signal {
+            let elapsed = now_ms.saturating_sub(sig.timestamp_ms);
+            if elapsed <= 30_000 {
+                match sig.classification {
+                    TjrBreakoutClassification::RealBreakout
+                    | TjrBreakoutClassification::VetoedByRegime => {
+                        return TjrTrafficLightState::TrapVeto {
+                            reason: sig.reason.clone(),
+                            classification: sig.classification,
+                        };
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // 2. 🟢 3/3 ONAYLI (GİRİŞE HAZIR):
+        // Son teyit edilen MSS kurulumu geçerliyse (son 60 saniye içinde)
+        if let Some(setup) = &self.last_confirmed_setup {
+            let elapsed = now_ms.saturating_sub(setup.timestamp_ms());
+            if elapsed <= 60_000 {
+                let base_score: u8 = 75;
+                let rr_bonus = ((setup.r_multiple() - 2.0).max(0.0) * 10.0).min(15.0) as u8;
+                let abs_bonus = if setup.absorption_usd() >= 50_000.0 { 5 } else { 0 };
+                let score = (base_score + rr_bonus + abs_bonus).clamp(70, 99);
+                return TjrTrafficLightState::ReadyToEnter {
+                    setup: setup.clone(),
+                    score,
+                };
+            }
+        }
+
+        // 3. 🟡 EMİLİM BEKLENİYOR:
+        // Sweep gerçekleşti ancak CVD/delta teyidi bekleniyor (son 10 saniye içinde)
+        if let Some(pending) = &self.pending_sweep_setup {
+            let elapsed_ms = now_ms.saturating_sub(pending.swept_at_ms);
+            if elapsed_ms <= 10_000 {
+                return TjrTrafficLightState::AwaitingAbsorption {
+                    side: pending.side,
+                    level_label: pending.swept_kind.label_tr().to_string(),
+                    sweep_extreme_price: pending.sweep_extreme_price,
+                    swept_center_price: pending.swept_center_price,
+                    elapsed_ms,
+                };
+            }
+        }
+
+        // 4. ⚪ NÖTR / BEKLEMEDE
+        TjrTrafficLightState::Neutral
     }
 
     /// Faz 28.1: Balina piyasa baskınında (`Whale Market Sweep`) aniden sıfırlanan kademelerden

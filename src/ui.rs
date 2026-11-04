@@ -226,6 +226,8 @@ pub struct AppState {
     pub pre_pump_selected_idx: usize,
     /// `[g]` Faz 25: Parçalı Kâr Kilitleyen (`%50 TP1 + Breakeven`) İşlem Bileti ve 60 Günlük 2x Eğrisi penceresi açık mı?
     pub show_sniper_ticket_modal: bool,
+    /// `[y]` Faz 30: TJR Taktik Trafik Işığı (Traffic Light) HUD penceresi açık mı?
+    pub show_traffic_light_hud: bool,
     /// Faz 26: İzole TJR & Smart Money Concepts (SMC) Likidite ve Sweep Motoru
     pub tjr: TjrEngine,
     /// `[Space]` canlı akış donduruldu mu?
@@ -268,6 +270,7 @@ impl AppState {
             pre_pump_candidates: Vec::new(),
             pre_pump_selected_idx: 0,
             show_sniper_ticket_modal: false,
+            show_traffic_light_hud: false,
             tjr: TjrEngine::new(32),
             is_frozen: false,
             show_help_modal: false,
@@ -620,6 +623,7 @@ impl AppState {
                         has_iceberg,
                         effective_ms,
                     );
+                    self.tjr.record_signal(signal.clone());
 
                     match signal.classification {
                         crate::tjr::TjrBreakoutClassification::LiquiditySweepTrap => {
@@ -977,6 +981,36 @@ impl AppState {
             }
         }
 
+        // Faz 30.1: TJR Trafik Işığı HUD penceresi (`[y]`) açıksa girdi izolasyonu sağla
+        if self.show_traffic_light_hud {
+            match key.code {
+                KeyCode::Char('y')
+                | KeyCode::Char('Y')
+                | KeyCode::Esc
+                | KeyCode::Enter
+                | KeyCode::Char('q')
+                | KeyCode::Char('Q') => {
+                    self.show_traffic_light_hud = false;
+                    return None;
+                }
+                KeyCode::Char('g') | KeyCode::Char('G') => {
+                    self.show_traffic_light_hud = false;
+                    self.show_sniper_ticket_modal = true;
+                    return None;
+                }
+                KeyCode::Char('k') | KeyCode::Char('K') => {
+                    self.show_traffic_light_hud = false;
+                    self.show_kelly_vault_modal = true;
+                    return None;
+                }
+                KeyCode::Char(' ') => {
+                    self.is_frozen = !self.is_frozen;
+                    return None;
+                }
+                _ => return None,
+            }
+        }
+
         // Kuant rehber penceresi (`[?]`/`[h]`) açıksa girdi izolasyonu sağla
         if self.show_help_modal {
             if matches!(
@@ -1094,6 +1128,10 @@ impl AppState {
             }
             KeyCode::Char('g') | KeyCode::Char('G') => {
                 self.show_sniper_ticket_modal = !self.show_sniper_ticket_modal;
+                None
+            }
+            KeyCode::Char('y') | KeyCode::Char('Y') => {
+                self.show_traffic_light_hud = !self.show_traffic_light_hud;
                 None
             }
             KeyCode::Char('b') | KeyCode::Char('B') => {
@@ -1417,6 +1455,8 @@ pub fn render_ui(frame: &mut Frame, app: &AppState) {
         Span::raw(" Alfa Tarayıcı ─ "),
         Span::styled("[g]", Style::default().fg(Color::LightCyan).add_modifier(Modifier::BOLD)),
         Span::raw(" 2x Bilet ─ "),
+        Span::styled("[y]", Style::default().fg(Color::LightGreen).add_modifier(Modifier::BOLD)),
+        Span::raw(" TJR HUD ─ "),
         Span::styled("[b]", Style::default().fg(Color::LightYellow).add_modifier(Modifier::BOLD)),
         Span::raw(if app.alarm.enabled {
             " Alarm (AÇIK) ─ "
@@ -1467,6 +1507,8 @@ pub fn render_ui(frame: &mut Frame, app: &AppState) {
         render_help_modal(frame, area, app);
     } else if app.show_sniper_ticket_modal {
         render_sniper_ticket_modal(frame, area, app);
+    } else if app.show_traffic_light_hud {
+        render_traffic_light_hud_modal(frame, area, app);
     } else if app.show_pre_pump_modal {
         render_pre_pump_modal(frame, area, app);
     } else if app.show_kelly_vault_modal {
@@ -1788,6 +1830,23 @@ fn render_ids_radar_panel(frame: &mut Frame, area: Rect, app: &AppState) {
         header_used_rows += 1;
     }
 
+    // Faz 30.1: TJR Trafik Işığı Canlı Durum Rozeti (1 Saniyede Karar)
+    let tl_now_ms = current_epoch_ms();
+    let tl_state = app.tjr.traffic_light_state(tl_now_ms);
+    if tl_state != crate::tjr::TjrTrafficLightState::Neutral {
+        let (tl_fg, tl_bg) = match &tl_state {
+            crate::tjr::TjrTrafficLightState::ReadyToEnter { .. } => (Color::Black, Color::LightGreen),
+            crate::tjr::TjrTrafficLightState::AwaitingAbsorption { .. } => (Color::Black, Color::Yellow),
+            crate::tjr::TjrTrafficLightState::TrapVeto { .. } => (Color::White, Color::Red),
+            crate::tjr::TjrTrafficLightState::Neutral => (Color::Gray, Color::Reset),
+        };
+        lines.push(Line::from(Span::styled(
+            format!(" {}", tl_state.badge_text()),
+            Style::default().fg(tl_fg).bg(tl_bg).add_modifier(Modifier::BOLD),
+        )));
+        header_used_rows += 1;
+    }
+
     if app.detector.logs.is_empty() {
         lines.push(Line::from(Span::styled(
             format!(" 📡 Durum: {}", app.status_message),
@@ -2041,6 +2100,14 @@ fn render_help_modal(frame: &mut Frame, area: Rect, app: &AppState) {
     lines.push(Line::from(vec![
         Span::styled("   • [w] / [r]: ", Style::default().fg(Color::LightRed).add_modifier(Modifier::BOLD)),
         Span::styled("Diske canlı anomali kaydı (CSV/JSONL) / Geçmişi Replay ile oynat", Style::default().fg(Color::White)),
+    ]));
+    lines.push(Line::from(vec![
+        Span::styled("   • [g]      : ", Style::default().fg(Color::LightCyan).add_modifier(Modifier::BOLD)),
+        Span::styled("Parçalı Kâr Kilitleyen (%50 TP1 + Breakeven) İşlem Bileti & 2x Eğrisi", Style::default().fg(Color::White)),
+    ]));
+    lines.push(Line::from(vec![
+        Span::styled("   • [y]      : ", Style::default().fg(Color::LightGreen).add_modifier(Modifier::BOLD)),
+        Span::styled("TJR Taktik Trafik Işığı HUD (1 saniyede renkli durum teyidi)", Style::default().fg(Color::White)),
     ]));
     lines.push(Line::from(vec![
         Span::styled("   • [c]      : ", Style::default().fg(Color::Green).add_modifier(Modifier::BOLD)),
@@ -3121,6 +3188,228 @@ fn render_sniper_ticket_modal(frame: &mut Frame, area: Rect, app: &AppState) {
                     Style::default().fg(pnl_color).add_modifier(Modifier::BOLD),
                 ),
             ]));
+        }
+    }
+
+    let paragraph = Paragraph::new(lines).alignment(Alignment::Left);
+    frame.render_widget(paragraph, inner);
+}
+
+/// `[y]` tuşuna basıldığında açılan TJR Taktik Trafik Işığı HUD Paneli (Faz 30.1).
+///
+/// Canlı piyasa stresinde metin okuma kalabalığını ve "Analysis Paralysis"i engeller;
+/// 1 saniyede renge bakarak disiplinle karar verilmesini sağlar.
+fn render_traffic_light_hud_modal(frame: &mut Frame, area: Rect, app: &AppState) {
+    let popup_width = area.width.min(116).max(74);
+    let popup_height = area.height.min(28).max(20);
+    let popup_area = Rect {
+        x: area.x + area.width.saturating_sub(popup_width) / 2,
+        y: area.y + area.height.saturating_sub(popup_height) / 2,
+        width: popup_width,
+        height: popup_height,
+    };
+
+    frame.render_widget(Clear, popup_area);
+
+    let now_ms = current_epoch_ms();
+    let tl_state = app.tjr.traffic_light_state(now_ms);
+
+    let (border_color, header_color) = match &tl_state {
+        crate::tjr::TjrTrafficLightState::ReadyToEnter { .. } => (Color::LightGreen, Color::Green),
+        crate::tjr::TjrTrafficLightState::AwaitingAbsorption { .. } => (Color::Yellow, Color::LightYellow),
+        crate::tjr::TjrTrafficLightState::TrapVeto { .. } => (Color::LightRed, Color::Red),
+        crate::tjr::TjrTrafficLightState::Neutral => (Color::LightCyan, Color::Cyan),
+    };
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(
+            Style::default()
+                .fg(border_color)
+                .add_modifier(Modifier::BOLD),
+        )
+        .title_top(Line::from(Span::styled(
+            format!(
+                " 🚦 TJR TAKTİK TRAFİK IŞIĞI HUD (1 SANİYEDE KARAR PANELİ) ── {} ",
+                app.config.symbol
+            ),
+            Style::default()
+                .fg(header_color)
+                .add_modifier(Modifier::BOLD),
+        )))
+        .title_bottom(Line::from(Span::styled(
+            " [y/Esc] Kapat ── [g] A+ Bilet Başlat ── [k] Kasa Riski ── [Space] Dondur ",
+            Style::default().fg(Color::Gray),
+        )));
+
+    let inner = block.inner(popup_area);
+    frame.render_widget(block, popup_area);
+
+    let mut lines: Vec<Line> = Vec::new();
+
+    // 1. ÖNE ÇIKAN BÜYÜK TRAFİK IŞIĞI ROZETİ
+    let badge_line = tl_state.badge_text();
+    let (badge_fg, badge_bg) = match &tl_state {
+        crate::tjr::TjrTrafficLightState::ReadyToEnter { .. } => (Color::Black, Color::LightGreen),
+        crate::tjr::TjrTrafficLightState::AwaitingAbsorption { .. } => (Color::Black, Color::Yellow),
+        crate::tjr::TjrTrafficLightState::TrapVeto { .. } => (Color::White, Color::Red),
+        crate::tjr::TjrTrafficLightState::Neutral => (Color::White, Color::DarkGray),
+    };
+
+    lines.push(Line::from(Span::styled(
+        format!("  {badge_line} "),
+        Style::default()
+            .fg(badge_fg)
+            .bg(badge_bg)
+            .add_modifier(Modifier::BOLD),
+    )));
+    lines.push(Line::from(""));
+
+    // 2. 3 AŞAMALI KONTROL VE DETAYLAR
+    lines.push(Line::from(Span::styled(
+        " ── 1. ÜÇ AŞAMALI AKILLI PARA TEYİT KONTROLÜ ──────────────────────────────────────",
+        Style::default().fg(Color::DarkGray),
+    )));
+
+    // Aşama 1: Likidite Sweep
+    let sweep_status_str = match &app.tjr.last_swept_pool {
+        Some(pool) => format!(
+            "🟢 TAMAMLANDI: {} süpürüldü (Merkez: ${:.2})",
+            pool.kind.label_tr(),
+            pool.center_price
+        ),
+        None => "⚪ BEKLENİYOR: Seans tepe/dip veya havuz henüz süpürülmedi".to_string(),
+    };
+    lines.push(Line::from(vec![
+        Span::styled("   [1/3] Likidite Avı (Sweep): ", Style::default().fg(Color::Gray)),
+        Span::styled(
+            sweep_status_str,
+            Style::default().fg(Color::LightCyan).add_modifier(Modifier::BOLD),
+        ),
+    ]));
+
+    // Aşama 2: CVD ve Tahta Absorpsiyonu
+    let cvd_ratio = app.orderbook.cvd.rolling_60s_ratio(now_ms);
+    let micro_delta = app.tjr.micro_delta.net_delta_usd(now_ms);
+    let buy_pct = app.tjr.micro_delta.buy_ratio_pct(now_ms);
+    let abs_status_str = if let Some(pending) = &app.tjr.pending_sweep_setup {
+        format!(
+            "🟡 TEYİT BEKLENİYOR: Delta: {:+.0}$ │ Alıcı: %{:.1} │ Emilim: ${:.0}K",
+            micro_delta,
+            buy_pct,
+            pending.absorption_usd / 1000.0
+        )
+    } else if let Some(setup) = &app.tjr.last_confirmed_setup {
+        format!(
+            "🟢 ONAYLANDI: 3s Mikro Delta: {:+.0}$ │ Emilim: ${:.0}K",
+            setup.micro_delta_usd(),
+            setup.absorption_usd() / 1000.0
+        )
+    } else {
+        format!(
+            "⚪ İZLENİYOR: 60s CVD Alıcı: %{:.1} / Satıcı: %{:.1}",
+            cvd_ratio.0, cvd_ratio.1
+        )
+    };
+    lines.push(Line::from(vec![
+        Span::styled("   [2/3] Tahta Absorpsiyonu:   ", Style::default().fg(Color::Gray)),
+        Span::styled(
+            abs_status_str,
+            Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+        ),
+    ]));
+
+    // Aşama 3: Düşük Stoplu MSS & FVG Hedefi
+    let mss_status_str = if let Some(setup) = &app.tjr.last_confirmed_setup {
+        format!(
+            "🟢 NET R:R 1:{:.1} (Giriş: ${:.2} │ SL: ${:.2} │ TP: ${:.2})",
+            setup.r_multiple(),
+            setup.entry_price(),
+            setup.stop_loss(),
+            setup.target_price()
+        )
+    } else {
+        "⚪ BEKLENİYOR: Sweep fitilinden dönüş ve mikro-kademe karşı itme bekleniyor".to_string()
+    };
+    lines.push(Line::from(vec![
+        Span::styled("   [3/3] Düşük Stoplu MSS:     ", Style::default().fg(Color::Gray)),
+        Span::styled(
+            mss_status_str,
+            Style::default().fg(Color::LightGreen).add_modifier(Modifier::BOLD),
+        ),
+    ]));
+
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        " ── 2. DİSİPLİN KILAVUZU (ANALYSIS PARALYSIS KALKANI) ──────────────────────────────",
+        Style::default().fg(Color::DarkGray),
+    )));
+
+    match &tl_state {
+        crate::tjr::TjrTrafficLightState::ReadyToEnter { setup, score } => {
+            lines.push(Line::from(vec![
+                Span::styled("   ⚡ ", Style::default().fg(Color::LightGreen)),
+                Span::styled(
+                    format!("3/3 ONAY ALINDI (Güven: %{})! Tereddüt etme, plana sadık kal.", score),
+                    Style::default().fg(Color::LightGreen).add_modifier(Modifier::BOLD),
+                ),
+            ]));
+            lines.push(Line::from(Span::styled(
+                format!(
+                    "      Dar stop fitil arkasında (${:.2}). Hedef (${:.2}) için net R:R 1:{:.1} lehimize.",
+                    setup.stop_loss(),
+                    setup.target_price(),
+                    setup.r_multiple()
+                ),
+                Style::default().fg(Color::White),
+            )));
+            lines.push(Line::from(Span::styled(
+                "      [g] tuşuna basarak %50 TP1 Kâr Kilitlemeli İşlem Biletini anında başlatabilirsiniz.",
+                Style::default().fg(Color::LightCyan),
+            )));
+        }
+        crate::tjr::TjrTrafficLightState::AwaitingAbsorption { level_label, elapsed_ms, .. } => {
+            lines.push(Line::from(vec![
+                Span::styled("   ⏳ ", Style::default().fg(Color::Yellow)),
+                Span::styled(
+                    format!("ERKEN GİRME! {} süpürüldü ancak karşıt itme henüz teyit edilmedi ({:.1}s).", level_label, *elapsed_ms as f64 / 1000.0),
+                    Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+                ),
+            ]));
+            lines.push(Line::from(Span::styled(
+                "      Düşen bıçağı tutma. Tahtanın fitil ucunu savunmasını ve karşıt delta patlamasını bekle.",
+                Style::default().fg(Color::Gray),
+            )));
+        }
+        crate::tjr::TjrTrafficLightState::TrapVeto { reason, .. } => {
+            lines.push(Line::from(vec![
+                Span::styled("   🛑 ", Style::default().fg(Color::Red)),
+                Span::styled(
+                    "TERS İŞLEM AÇMA VETOSU! Şelale / Roket kırılımı aktif.",
+                    Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+                ),
+            ]));
+            lines.push(Line::from(Span::styled(
+                format!("      Sebep: {reason}"),
+                Style::default().fg(Color::LightRed),
+            )));
+            lines.push(Line::from(Span::styled(
+                "      Trend önüne atlanmaz; kırılım yönünde momentum takip edilir veya kenarda beklenir.",
+                Style::default().fg(Color::Gray),
+            )));
+        }
+        crate::tjr::TjrTrafficLightState::Neutral => {
+            lines.push(Line::from(vec![
+                Span::styled("   ⚪ ", Style::default().fg(Color::Gray)),
+                Span::styled(
+                    "Piyasa şu anda izleme modunda. Seans tepe/dip ve likidite kalelerine temas bekleniyor.",
+                    Style::default().fg(Color::Gray),
+                ),
+            ]));
+            lines.push(Line::from(Span::styled(
+                "      Sakin kal, rastgele işlem açma. Yalnızca 3/3 Yeşil yandığında masaya otur.",
+                Style::default().fg(Color::DarkGray),
+            )));
         }
     }
 
@@ -4350,5 +4639,35 @@ mod tests {
         // TJR sinyalinin kaydedildiğini ve status_message'ın güncellendiğini doğrula
         assert!(app.tjr.last_signal.is_some());
         assert!(!app.status_message.is_empty());
+    }
+
+    #[test]
+    fn test_traffic_light_hud_modal_toggle_and_render() {
+        let config = AppConfig::default();
+        let mut app = AppState::new(config);
+
+        // 1. Başlangıçta HUD kapalı olmalı
+        assert!(!app.show_traffic_light_hud);
+
+        // 2. [y] ile HUD modalını aç
+        app.handle_key_event(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
+        assert!(app.show_traffic_light_hud);
+
+        // 3. Modalı çiz ve hatasız render olduğunu doğrula
+        let backend = TestBackend::new(140, 26);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| render_ui(frame, &app))
+            .expect("TJR Trafik Işığı HUD modalı hatasız çizilmeli");
+
+        // 4. [y] tuşuna tekrar basıldığında kapanmalı
+        app.handle_key_event(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
+        assert!(!app.show_traffic_light_hud);
+
+        // 5. Tekrar açıp Esc ile kapat
+        app.handle_key_event(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
+        assert!(app.show_traffic_light_hud);
+        app.handle_key_event(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(!app.show_traffic_light_hud);
     }
 }
