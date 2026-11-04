@@ -793,6 +793,14 @@ impl AppState {
                 self.status_message = status;
             }
         }
+
+        // Vadeleri dolan gölge sinyalleri ölçüm için logs/shadow_outcomes.csv dosyasına yaz
+        let outcomes = self.detector.shadow_alpha.drain_completed_outcomes();
+        if !outcomes.is_empty() {
+            let _ = self
+                .recorder
+                .record_shadow_outcomes(ex_str, &sym_str, &outcomes, timestamp_label);
+        }
     }
 
     /// Faz 21: 5-faktörlü kurumsal konfluens ve Anti-Stop-Hunt `A+` Sniper İşlem Planını günceller.

@@ -175,6 +175,23 @@ pub struct PendingShadowTrade {
     pub resolved_60s: Option<f64>,
 }
 
+/// Üç vadesi (`5s`, `30s`, `60s`) da dolmuş, diske yazılmaya hazır gölge sinyal sonucu.
+/// `net_*` değerleri komisyon + kayma düşülmüş getiridir; brüt getiri = `net + friction_bps`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ShadowOutcome {
+    pub category: ShadowSignalCategory,
+    pub direction: i8,
+    pub entry_price: f64,
+    pub entry_ms: u64,
+    pub friction_bps: f64,
+    pub net_5s_bps: f64,
+    pub net_30s_bps: f64,
+    pub net_60s_bps: f64,
+}
+
+/// Diske yazılmayı bekleyen tamamlanmış sonuç kuyruğunun üst sınırı.
+const MAX_COMPLETED_SHADOW_OUTCOMES: usize = 256;
+
 /// Gerçekçi Komisyon (Taker Fee) ve Kayma (Slippage) Cezalı Gölge PnL ve Alfa Motoru (Faz 20).
 ///
 /// Kağıt üstü yanılsamaları ("Paper Trading Fantasy") önlemek için her sinyale
@@ -200,6 +217,8 @@ pub struct ShadowAlphaEngine {
     pub horizon_60s: HorizonStats,
     /// Sinyal kategorisi bazında performans (`Spoof`, `Iceberg`, `Sweep`, `ObiShift`)
     pub category_stats: [CategoryAlphaStats; 4],
+    /// Üç vadesi de dolan ve `logs/shadow_outcomes.csv` dosyasına yazılmayı bekleyen sonuçlar
+    pub completed_outcomes: VecDeque<ShadowOutcome>,
 }
 
 impl Default for ShadowAlphaEngine {
@@ -220,13 +239,20 @@ impl ShadowAlphaEngine {
             horizon_30s: HorizonStats::default(),
             horizon_60s: HorizonStats::default(),
             category_stats: [CategoryAlphaStats::default(); 4],
+            completed_outcomes: VecDeque::new(),
         }
+    }
+
+    /// Tamamlanan sinyal sonuçlarını kuyruktan alır (diske yazmak için).
+    pub fn drain_completed_outcomes(&mut self) -> Vec<ShadowOutcome> {
+        self.completed_outcomes.drain(..).collect()
     }
 
     /// Tüm gölge PnL istatistiklerini ve bekleyen pozisyonları sıfırlar.
     pub fn reset(&mut self) {
         self.total_signals = 0;
         self.pending_trades.clear();
+        self.completed_outcomes.clear();
         self.horizon_5s = HorizonStats::default();
         self.horizon_30s = HorizonStats::default();
         self.horizon_60s = HorizonStats::default();
@@ -349,6 +375,24 @@ impl ShadowAlphaEngine {
             if trade.resolved_60s.is_none() && elapsed_ms >= 60_000 {
                 trade.resolved_60s = Some(net_bps);
                 self.horizon_60s.record(raw_return_bps, net_bps, net_usd);
+
+                if let (Some(net_5s_bps), Some(net_30s_bps)) =
+                    (trade.resolved_5s, trade.resolved_30s)
+                {
+                    if self.completed_outcomes.len() >= MAX_COMPLETED_SHADOW_OUTCOMES {
+                        self.completed_outcomes.pop_front();
+                    }
+                    self.completed_outcomes.push_back(ShadowOutcome {
+                        category: trade.category,
+                        direction: trade.direction,
+                        entry_price: trade.entry_price,
+                        entry_ms: trade.entry_ms,
+                        friction_bps: trade.friction_bps,
+                        net_5s_bps,
+                        net_30s_bps,
+                        net_60s_bps: net_bps,
+                    });
+                }
             }
         }
 

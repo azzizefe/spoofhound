@@ -8,8 +8,8 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::detector::{
-    format_usd_compact, AnomalyKind, AnomalyRecord, KellyCompoundingVault, Side, SniperTradePlan,
-    WhaleFingerprint,
+    format_usd_compact, AnomalyKind, AnomalyRecord, KellyCompoundingVault, ShadowOutcome,
+    ShadowSignalCategory, Side, SniperTradePlan, WhaleFingerprint,
 };
 use crate::orderbook::PriceLevel;
 
@@ -27,6 +27,46 @@ const CSV_HEADER: &str = "timestamp,exchange,symbol,anomaly_type,side,price,prim
 
 /// Faz 25: 60 günlük 2x bileşik büyüme günlüğü (`compounding_journal.csv`) başlık satırı.
 const COMPOUNDING_JOURNAL_HEADER: &str = "timestamp,day,exchange,symbol,direction,entry_price,initial_stop,tp1_price,tp2_price,close_reason,position_size_usd,tp1_locked_net_usd,tp2_net_usd,total_net_pnl_usd,equity_before_usd,equity_after_usd,growth_pct,progress_2x_pct\n";
+
+/// Gölge PnL sinyal sonuçları günlüğü: her satır, vadeleri dolmuş tek bir sinyaldir.
+pub const DEFAULT_SHADOW_OUTCOMES_PATH: &str = "logs/shadow_outcomes.csv";
+
+/// `shadow_outcomes.csv` başlık satırı. `gross_*` = fiyat getirisi, `net_*` = komisyon + kayma düşülmüş getiri (bps).
+const SHADOW_OUTCOMES_HEADER: &str = "logged_at,entry_ms,exchange,symbol,signal,direction,entry_price,friction_bps,gross_5s_bps,net_5s_bps,gross_30s_bps,net_30s_bps,gross_60s_bps,net_60s_bps\n";
+
+/// Bir gölge sinyal sonucunu `shadow_outcomes.csv` satırına çevirir.
+pub fn shadow_outcome_csv_row(
+    logged_at: &str,
+    exchange: &str,
+    symbol: &str,
+    outcome: &ShadowOutcome,
+) -> String {
+    let signal = match outcome.category {
+        ShadowSignalCategory::Spoof => "SPOOF",
+        ShadowSignalCategory::Iceberg => "ICEBERG",
+        ShadowSignalCategory::MarketSweep => "MARKET_SWEEP",
+        ShadowSignalCategory::ObiShift => "OBI_SHIFT",
+    };
+    let direction = if outcome.direction >= 0 { "LONG" } else { "SHORT" };
+    let f = outcome.friction_bps;
+    format!(
+        "{},{},{},{},{},{},{:.6},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2}\n",
+        logged_at.replace(',', " "),
+        outcome.entry_ms,
+        exchange,
+        symbol,
+        signal,
+        direction,
+        outcome.entry_price,
+        f,
+        outcome.net_5s_bps + f,
+        outcome.net_5s_bps,
+        outcome.net_30s_bps + f,
+        outcome.net_30s_bps,
+        outcome.net_60s_bps + f,
+        outcome.net_60s_bps,
+    )
+}
 
 /// Faz 25: Parçalı Kâr Kilitleyen (`%50 TP1 + Breakeven`) İşlem Biletinin yaşam döngüsü aşaması (`[g]`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1311,6 +1351,8 @@ pub struct AnomalyRecorder {
     pub jsonl_path: PathBuf,
     /// Faz 25: 60 günlük 2x bileşik kasa günlüğü (`logs/compounding_journal.csv`) dosya yolu
     pub compounding_journal_path: PathBuf,
+    /// Gölge PnL sinyal sonuçları günlüğü (`logs/shadow_outcomes.csv`) dosya yolu
+    pub shadow_outcomes_path: PathBuf,
     pub stats: SessionStats,
     pub persisted_count: usize,
     /// Faz 25: `[g]` ekranında takip edilen aktif Parçalı Kâr Kilitleyen (`%50 TP1 + Breakeven`) işlem bileti
@@ -1336,6 +1378,7 @@ impl AnomalyRecorder {
             csv_path: PathBuf::from(DEFAULT_CSV_LOG_PATH),
             jsonl_path: PathBuf::from(DEFAULT_JSONL_LOG_PATH),
             compounding_journal_path: PathBuf::from(DEFAULT_COMPOUNDING_JOURNAL_PATH),
+            shadow_outcomes_path: PathBuf::from(DEFAULT_SHADOW_OUTCOMES_PATH),
             stats: SessionStats::default(),
             persisted_count: 0,
             active_ticket: None,
@@ -1351,11 +1394,16 @@ impl AnomalyRecorder {
             .parent()
             .map(|p| p.join("compounding_journal.csv"))
             .unwrap_or_else(|| PathBuf::from(DEFAULT_COMPOUNDING_JOURNAL_PATH));
+        let shadow_p = csv_p
+            .parent()
+            .map(|p| p.join("shadow_outcomes.csv"))
+            .unwrap_or_else(|| PathBuf::from(DEFAULT_SHADOW_OUTCOMES_PATH));
         Self {
             enabled: true,
             csv_path: csv_p,
             jsonl_path: jsonl_path.into(),
             compounding_journal_path: journal_p,
+            shadow_outcomes_path: shadow_p,
             stats: SessionStats::default(),
             persisted_count: 0,
             active_ticket: None,
@@ -1559,6 +1607,43 @@ impl AnomalyRecorder {
         Ok(())
     }
 
+    /// Vadeleri dolmuş gölge sinyal sonuçlarını kayıt aktifse `logs/shadow_outcomes.csv` dosyasına ekler.
+    pub fn record_shadow_outcomes(
+        &self,
+        exchange: &str,
+        symbol: &str,
+        outcomes: &[ShadowOutcome],
+        logged_at: &str,
+    ) -> Result<()> {
+        if !self.enabled || outcomes.is_empty() {
+            return Ok(());
+        }
+        if let Some(parent) = self.shadow_outcomes_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        let needs_header = fs::metadata(&self.shadow_outcomes_path)
+            .map(|m| m.len() == 0)
+            .unwrap_or(true);
+
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.shadow_outcomes_path)
+            .context("shadow_outcomes.csv dosyası açılamadı")?;
+
+        let mut buf = String::new();
+        if needs_header {
+            buf.push_str(SHADOW_OUTCOMES_HEADER);
+        }
+        for outcome in outcomes {
+            buf.push_str(&shadow_outcome_csv_row(logged_at, exchange, symbol, outcome));
+        }
+        file.write_all(buf.as_bytes())?;
+        Ok(())
+    }
+
     /// Yakalanan bir anomaliyi oturum istatistiklerine işler ve kayıt aktifse CSV + JSONL dosyalarına yazar.
     pub fn record(&mut self, exchange: &str, symbol: &str, record: &AnomalyRecord) -> Result<()> {
         self.stats.record_anomaly(record);
@@ -1655,6 +1740,68 @@ mod tests {
     use super::*;
     use crate::detector::WhaleSignatureKind;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn test_shadow_outcomes_resolve_after_60s_and_persist_to_csv() {
+        use crate::detector::ShadowAlphaEngine;
+
+        let mut engine = ShadowAlphaEngine::new();
+        // Sürtünme = 5 bps komisyon + 2 bps kayma = 7 bps
+        engine.on_anomaly_signal(
+            &AnomalyKind::ObiShift {
+                previous_obi: -0.5,
+                current_obi: 0.6,
+            },
+            Some(100.0),
+            0.0,
+            0,
+        );
+        engine.on_price_tick(100.10, 5_000);
+        engine.on_price_tick(99.90, 30_000);
+        assert!(engine.drain_completed_outcomes().is_empty());
+        engine.on_price_tick(100.20, 60_000);
+
+        let outcomes = engine.drain_completed_outcomes();
+        assert_eq!(outcomes.len(), 1);
+        assert!(engine.pending_trades.is_empty());
+        assert!(engine.drain_completed_outcomes().is_empty());
+
+        let unique_suffix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let temp_dir =
+            std::env::temp_dir().join(format!("spoofhound_shadow_test_{unique_suffix}"));
+        let mut recorder = AnomalyRecorder::with_paths(
+            temp_dir.join("anomalies.csv"),
+            temp_dir.join("anomalies.jsonl"),
+        );
+        recorder
+            .record_shadow_outcomes("BINANCE", "BTCUSDT", &outcomes, "12:00:00.000")
+            .unwrap();
+        recorder
+            .record_shadow_outcomes("BINANCE", "BTCUSDT", &outcomes, "12:00:01.000")
+            .unwrap();
+
+        let content = fs::read_to_string(&recorder.shadow_outcomes_path).unwrap();
+        let lines: Vec<&str> = content.lines().collect();
+        assert_eq!(lines.len(), 3, "başlık bir kez yazılmalı");
+        assert!(lines[0].starts_with("logged_at,entry_ms,exchange,symbol,signal"));
+        assert_eq!(
+            lines[1],
+            "12:00:00.000,0,BINANCE,BTCUSDT,OBI_SHIFT,LONG,100.000000,7.00,10.00,3.00,-10.00,-17.00,20.00,13.00"
+        );
+
+        // Kayıt kapalıyken diske hiçbir şey yazılmaz
+        recorder.enabled = false;
+        recorder
+            .record_shadow_outcomes("BINANCE", "BTCUSDT", &outcomes, "12:00:02.000")
+            .unwrap();
+        let after = fs::read_to_string(&recorder.shadow_outcomes_path).unwrap();
+        assert_eq!(after.lines().count(), 3);
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
 
     #[test]
     fn test_recorder_persists_csv_and_jsonl_and_replays_accurately() {
