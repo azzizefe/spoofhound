@@ -595,9 +595,9 @@ Sübjektif ve 1m/5m mum kapanışını bekleyen gecikmeli grafik çizimleri yeri
 
 ## 🛡️ Faz 34: Monte Carlo Kasa Çöküşü Kalkanı & Canlı Tilt / Revenge Kilit Şalteri
 > **⚠️ Kuant Kusuru:** *Üst üste 3-4 stopta trader'ın psikolojik olarak dağılması ve $100 kasayı 2 gün içinde eritmesi.*
-- [ ] **34.1. Günlük Sert Zarar Şalteri (`DailyHardMaxDrawdown`):**
+- [x] **34.1. Günlük Sert Zarar Şalteri (`DailyHardMaxDrawdown`):**
   - Gün içinde kasa `-%2.5` net zarar gördüğünde veya üst üste 3 işlem stop olduğunda terminali o gün için kilitleten (Revenge Trading & Duygusal Çöküş Kalkanı).
-- [ ] **34.2. Dinamik Kelly Pozisyon Küçültme (Streak Scaling):**
+- [x] **34.2. Dinamik Kelly Pozisyon Küçültme (Streak Scaling):**
   - Kasa zirvesinden (High-Water Mark) geriye her `%1` çekilmede bir sonraki işlem riskini otomatik olarak `%50` oranında azaltan koruma mekanizması.
 
 ---

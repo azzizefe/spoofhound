@@ -561,7 +561,7 @@ pub enum VaultDailyState {
     ActiveTrading,
     /// Günlük `+1.16%` - `+2.0%` bileşik büyüme hedefi tamamlandı (`✅ GÜNLÜK 2X BİLEŞİK HEDEF TAMAMLANDI (Kârı Koru)`)
     CompoundTargetReached,
-    /// Günlük net zarar `-%3.0` sınırına ulaştı (`🔒 GÜNLÜK RİSK ŞALTERİ ATILDI (Sermaye Korumada)`)
+    /// Faz 34.1: Günlük net zarar `-%2.5` sınırına veya üst üste 3 stopa ulaştı (`🔒 GÜNLÜK RİSK ŞALTERİ ATILDI (Revenge & Tilt Kalkanı)`)
     CircuitBreakerLocked,
 }
 
@@ -574,7 +574,7 @@ impl VaultDailyState {
                 "✅ GÜNLÜK 2X BİLEŞİK HEDEF TAMAMLANDI (Kârı Koru)"
             }
             VaultDailyState::CircuitBreakerLocked => {
-                "🔒 GÜNLÜK RİSK ŞALTERİ ATILDI (Sermaye Korumada)"
+                "🔒 GÜNLÜK RİSK ŞALTERİ ATILDI (Revenge & Tilt Kalkanı)"
             }
         }
     }
@@ -657,8 +657,10 @@ pub struct KellyCompoundingVault {
     pub max_effective_leverage: f64,
     /// Maksimum komisyon erozyonu eşiği (`20.0` -> `%20`)
     pub max_fee_erosion_pct: f64,
-    /// Günlük zarar kesici şalter sınırı (`3.0` -> `-%3.0`)
+    /// Faz 34.1: Günlük zarar kesici şalter sınırı (`2.5` -> `-%2.5`)
     pub daily_loss_limit_pct: f64,
+    /// Faz 34.1: Üst üste stop kesici şalter sınırı (`3` -> `3 stop`)
+    pub max_consecutive_losses: u32,
     /// Günlük `2x` bileşik büyüme hedef yüzdesi (`1.16` -> `+1.16%/gün`)
     pub daily_compound_target_pct: f64,
 }
@@ -689,7 +691,8 @@ impl KellyCompoundingVault {
             winning_trades: 0,
             max_effective_leverage: 3.0,
             max_fee_erosion_pct: 20.0,
-            daily_loss_limit_pct: 3.0,
+            daily_loss_limit_pct: 2.5,
+            max_consecutive_losses: 3,
             daily_compound_target_pct: 1.16,
         }
     }
@@ -734,13 +737,42 @@ impl KellyCompoundingVault {
         self.consecutive_losses >= 2
     }
 
-    /// Güncel işlem başı risk yüzdesini (`%1.6` veya kayıp serisinde `%0.8`) döndürür.
-    pub fn active_risk_pct(&self) -> f64 {
-        if self.is_drawdown_throttled() {
-            Self::THROTTLED_RISK_PCT
-        } else {
-            Self::BASE_RISK_PCT
+    /// Faz 34.2: Kasa zirvesinden (High-Water Mark) olan çekilme yüzdesini (`%`) döndürür.
+    pub fn drawdown_from_hwm_pct(&self) -> f64 {
+        if self.high_water_mark_usd <= 1e-6 {
+            return 0.0;
         }
+        let diff = self.high_water_mark_usd - self.current_equity_usd;
+        if diff <= 0.0 {
+            0.0
+        } else {
+            (diff / self.high_water_mark_usd) * 100.0
+        }
+    }
+
+    /// Faz 34.2: Kasa zirvesinden geriye her %1 çekilmede risk bütçesini %50 azaltan çarpanı döndürür.
+    /// - Çekilme < %1.0: 1.0x (Tam Risk)
+    /// - Çekilme >= %1.0: 0.5x (%50 Küçültme)
+    /// - Çekilme >= %2.0: 0.25x (%75 Küçültme)
+    pub fn streak_scaling_multiplier(&self) -> f64 {
+        let dd_pct = self.drawdown_from_hwm_pct();
+        let steps = (dd_pct / 1.0).floor() as i32;
+        0.5_f64.powi(steps.max(0))
+    }
+
+    /// Faz 34.2: Dinamik Kelly Pozisyon Küçültme (Streak Scaling) ve Anti-Martingale ile aktif risk yüzdesi.
+    /// - Zirveden geriye her %1 çekilmede risk otomatik olarak %50 oranında azaltılır (%1.6 -> %0.8 -> %0.4),
+    /// - Üst üste 2 stop yenildiğinde risk en fazla %0.8 ile sınırlandırılır.
+    pub fn active_risk_pct(&self) -> f64 {
+        let base = Self::BASE_RISK_PCT;
+        let streak_mult = self.streak_scaling_multiplier();
+        let mut risk = base * streak_mult;
+
+        if self.consecutive_losses >= 2 && risk > Self::THROTTLED_RISK_PCT {
+            risk = Self::THROTTLED_RISK_PCT;
+        }
+
+        risk.clamp(0.2, Self::BASE_RISK_PCT)
     }
 
     /// Günlük net kâr/zarar tutarını ($) döndürür.
@@ -775,10 +807,32 @@ impl KellyCompoundingVault {
         self.initial_equity_usd * (1.0 + rate).powi(day as i32)
     }
 
+    /// Faz 34.1: Günlük net zarar `-%2.5` sınırına veya üst üste 3 stopa ulaşıp ulaşmadığını döndürür.
+    pub fn is_circuit_breaker_triggered(&self) -> bool {
+        self.daily_pnl_pct() <= -self.daily_loss_limit_pct
+            || self.consecutive_losses >= self.max_consecutive_losses
+    }
+
+    /// Faz 34.1: Şalterin atma nedenini döndürür.
+    pub fn circuit_breaker_reason_tr(&self) -> Option<&'static str> {
+        let pnl_breached = self.daily_pnl_pct() <= -self.daily_loss_limit_pct;
+        let streak_breached = self.consecutive_losses >= self.max_consecutive_losses;
+
+        if pnl_breached && streak_breached {
+            Some("Günlük Sert Zarar (-%2.5) ve Üst Üste 3 Stop Aşıldı")
+        } else if pnl_breached {
+            Some("Günlük Sert Zarar Şalteri (-%2.5 Net Zarar)")
+        } else if streak_breached {
+            Some("Revenge Trading Kalkanı (Üst Üste 3 Stop)")
+        } else {
+            None
+        }
+    }
+
     /// Güncel günlük şalter / bileşik hedef durumunu döndürür.
     pub fn daily_state(&self) -> VaultDailyState {
         let pct = self.daily_pnl_pct();
-        if pct <= -self.daily_loss_limit_pct {
+        if self.is_circuit_breaker_triggered() {
             VaultDailyState::CircuitBreakerLocked
         } else if pct >= self.daily_compound_target_pct {
             VaultDailyState::CompoundTargetReached
@@ -3136,30 +3190,83 @@ mod tests {
 
         // 4. Anti-Martingale Dinamik Risk Kısıcı (Drawdown Throttling):
         // Üst üste 2 stop yenildiğinde işlem başı risk %1.6'dan otomatik olarak %0.8'e (yarıya) düşmeli!
-        vault.record_trade_outcome(-1.20);
+        vault.record_trade_outcome(-0.40);
         assert!(!vault.is_drawdown_throttled());
-        vault.record_trade_outcome(-1.20);
+        assert!((vault.active_risk_pct() - 1.6).abs() < 1e-6);
+        vault.record_trade_outcome(-0.40);
         assert!(vault.is_drawdown_throttled());
         assert!((vault.active_risk_pct() - 0.8).abs() < 1e-6);
 
         // Net kârlı bir işlem geldiğinde tekrar %1.6 normal riske dönmeli!
-        vault.record_trade_outcome(2.80);
+        vault.record_trade_outcome(2.00);
         assert!(!vault.is_drawdown_throttled());
         assert!((vault.active_risk_pct() - 1.6).abs() < 1e-6);
 
         // 5. Günlük +1.16% 2x Bileşik Hedef Tamamlandı durumu:
-        vault.record_trade_outcome(1.50); // Günlük net: +$1.90 (+1.90% >= +1.16%)
+        vault.record_trade_outcome(1.50); // Günlük net: +$2.70 (+2.70% >= +1.16%)
         assert_eq!(vault.daily_state(), VaultDailyState::CompoundTargetReached);
         assert!(vault
             .daily_state()
             .badge_tr()
             .contains("GÜNLÜK 2X BİLEŞİK HEDEF TAMAMLANDI"));
 
-        // 6. Günlük -%3.0 Zarar Kesici Şalter (Circuit Breaker):
-        vault.record_trade_outcome(-5.20); // Günlük net: -$3.30 (-3.30% <= -3.0%)
+        // 6. Faz 34.1: Günlük -%2.5 Zarar Kesici Şalter (Circuit Breaker):
+        vault.record_trade_outcome(-6.00); // Günlük net: -$3.30 (-3.30% <= -2.5%)
         assert_eq!(vault.daily_state(), VaultDailyState::CircuitBreakerLocked);
+        assert!(vault.is_circuit_breaker_triggered());
+        assert!(vault.circuit_breaker_reason_tr().unwrap().contains("-%2.5"));
         let locked_alloc = vault.evaluate_position_sizing(25.0, 2.5, 68_000.0, true, 1.0);
         assert!((locked_alloc.position_size_usd - 0.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_monte_carlo_streak_scaling_and_consecutive_losses_circuit_breaker() {
+        let mut vault = KellyCompoundingVault::new(100.0);
+
+        // 1. Zirveden her %1 çekilmede %50 risk küçültme (Streak Scaling)
+        assert!((vault.drawdown_from_hwm_pct() - 0.0).abs() < 1e-6);
+        assert!((vault.streak_scaling_multiplier() - 1.0).abs() < 1e-6);
+        assert!((vault.active_risk_pct() - 1.6).abs() < 1e-6);
+
+        // Kasa -$1.20 zarar gördü: HWM $100 -> Güncel $98.80 (Çekilme: %1.20 >= %1.0)
+        // Risk: 1.6 * 0.5 = %0.80
+        vault.record_trade_outcome(-1.20);
+        assert!((vault.drawdown_from_hwm_pct() - 1.20).abs() < 1e-4);
+        assert!((vault.streak_scaling_multiplier() - 0.50).abs() < 1e-4);
+        assert!((vault.active_risk_pct() - 0.80).abs() < 1e-4);
+
+        // Kasa -$0.90 daha zarar gördü: Toplam $97.90 (Çekilme: %2.10 >= %2.0)
+        // Risk: 1.6 * 0.25 = %0.40
+        vault.record_trade_outcome(-0.90);
+        assert!((vault.drawdown_from_hwm_pct() - 2.10).abs() < 1e-4);
+        assert!((vault.streak_scaling_multiplier() - 0.25).abs() < 1e-4);
+        assert!((vault.active_risk_pct() - 0.40).abs() < 1e-4);
+
+        // 2. Faz 34.1: Üst üste 3 stopta Revenge Kalkanı kilidi (Günlük zarar < %2.5 olsa bile!)
+        let mut tilt_vault = KellyCompoundingVault::new(100.0);
+        tilt_vault.record_trade_outcome(-0.40); // 1. stop (net -$0.40)
+        assert_eq!(tilt_vault.daily_state(), VaultDailyState::ActiveTrading);
+        tilt_vault.record_trade_outcome(-0.40); // 2. stop (net -$0.80)
+        assert_eq!(tilt_vault.daily_state(), VaultDailyState::ActiveTrading);
+        tilt_vault.record_trade_outcome(-0.40); // 3. stop (net -$1.20 = -%1.2 < -%2.5 ama 3 ardışık stop!)
+        assert_eq!(tilt_vault.consecutive_losses, 3);
+        assert!(tilt_vault.is_circuit_breaker_triggered());
+        assert_eq!(tilt_vault.daily_state(), VaultDailyState::CircuitBreakerLocked);
+        assert_eq!(
+            tilt_vault.circuit_breaker_reason_tr(),
+            Some("Revenge Trading Kalkanı (Üst Üste 3 Stop)")
+        );
+
+        // 3. Faz 34.1: Günlük -%2.5 sert zarar şalteri kilidi (Tek işlemde aşılsa bile)
+        let mut hard_dd_vault = KellyCompoundingVault::new(100.0);
+        hard_dd_vault.record_trade_outcome(-2.60); // Günlük -%2.60 <= -%2.5
+        assert_eq!(hard_dd_vault.consecutive_losses, 1);
+        assert!(hard_dd_vault.is_circuit_breaker_triggered());
+        assert_eq!(hard_dd_vault.daily_state(), VaultDailyState::CircuitBreakerLocked);
+        assert_eq!(
+            hard_dd_vault.circuit_breaker_reason_tr(),
+            Some("Günlük Sert Zarar Şalteri (-%2.5 Net Zarar)")
+        );
     }
 
     #[test]

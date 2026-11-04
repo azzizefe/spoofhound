@@ -512,3 +512,48 @@ fn test_simulation_pre_trade_net_rr_gate_and_realized_vwap_slippage() {
     assert_eq!(journal.close_reason, spoofhound::recorder::TicketCloseReason::InitialStopLossHit);
     assert!(journal.total_net_pnl_usd < 0.0);
 }
+
+/// Faz 34: Monte Carlo Kasa Çöküşü Kalkanı & Canlı Tilt / Revenge Kilit Şalteri Simülasyonu
+#[test]
+fn test_simulation_monte_carlo_circuit_breaker_and_tilt_shield_blocks_ticket_launch() {
+    use spoofhound::{
+        config::AppConfig,
+        detector::VaultDailyState,
+        ui::AppState,
+    };
+
+    let mut app = AppState::new(AppConfig::default());
+
+    // 1. Senaryo: Üst üste 3 işlem stop olur (Kayıp ufak olsa bile Revenge Kalkanı devreye girer!)
+    app.detector.kelly_vault.record_trade_outcome(-0.30);
+    app.detector.kelly_vault.record_trade_outcome(-0.30);
+    app.detector.kelly_vault.record_trade_outcome(-0.30);
+
+    assert_eq!(app.detector.kelly_vault.consecutive_losses, 3);
+    assert_eq!(
+        app.detector.kelly_vault.daily_state(),
+        VaultDailyState::CircuitBreakerLocked
+    );
+
+    // Trader tilt olup intikam işlemi açmaya çalışır ([g])
+    app.launch_guided_sniper_ticket(2_000);
+
+    // Şalter devrede olduğu için bilet açılışı kesinlikle engellenmeli!
+    assert!(app.recorder.active_ticket.is_none());
+    assert!(app.status_message.contains("İŞLEM ENGELLENDİ [Günlük Sert Şalter]"));
+    assert!(app.status_message.contains("Revenge Trading Kalkanı (Üst Üste 3 Stop)"));
+
+    // 2. Senaryo: Günlük -%2.5 net zarar sınırı tek işlemde aşılır
+    app.detector.kelly_vault.reset();
+    app.detector.kelly_vault.record_trade_outcome(-2.60); // -%2.60 <= -%2.5
+
+    assert_eq!(
+        app.detector.kelly_vault.daily_state(),
+        VaultDailyState::CircuitBreakerLocked
+    );
+    app.launch_guided_sniper_ticket(3_000);
+
+    assert!(app.recorder.active_ticket.is_none());
+    assert!(app.status_message.contains("İŞLEM ENGELLENDİ [Günlük Sert Şalter]"));
+    assert!(app.status_message.contains("Günlük Sert Zarar Şalteri (-%2.5 Net Zarar)"));
+}

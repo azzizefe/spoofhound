@@ -769,6 +769,20 @@ impl AppState {
     /// Faz 25: Mevcut `A+ Sniper Planı` veya anlık emir defteri fiyatı üzerinden
     /// Parçalı Kâr Kilitleyen (`%50 TP1 + Breakeven`) işlem biletini (`[g]`) başlatır.
     pub fn launch_guided_sniper_ticket(&mut self, now_ms: u64) {
+        // Faz 34.1: Günlük Sert Zarar Şalteri (-%2.5 Net Kayıp veya Üst Üste 3 Stop) Kilit Kontrolü
+        if self.detector.kelly_vault.daily_state() == VaultDailyState::CircuitBreakerLocked {
+            let reason = self
+                .detector
+                .kelly_vault
+                .circuit_breaker_reason_tr()
+                .unwrap_or("Sermaye Korumada");
+            self.status_message = format!(
+                "🔒 İŞLEM ENGELLENDİ [Günlük Sert Şalter]: {} │ Kasa Kilitli (Duygusal Çöküş Kalkanı)",
+                reason
+            );
+            return;
+        }
+
         let ex_str = self.config.exchange.as_str().to_string();
         let sym_str = self.config.symbol.clone();
         let spread_bps = self.current_spread_bps();
@@ -2789,9 +2803,12 @@ fn render_kelly_vault_modal(frame: &mut Frame, area: Rect, app: &AppState) {
         Span::styled("   • Günlük Net PnL:    ", Style::default().fg(Color::Gray)),
         Span::styled(
             format!(
-                "{:+.2}$ ({:+.2}%) │ Günlük Hedef: +1.16% - +2.00% │ Şalter Sınırı: -3.00%",
+                "{:+.2}$ ({:+.2}%) │ Günlük Hedef: +{:.2}% │ Sert Şalter: -{:.2}% / {} Stop",
                 vault.daily_pnl_usd(),
                 vault.daily_pnl_pct(),
+                vault.daily_compound_target_pct,
+                vault.daily_loss_limit_pct,
+                vault.max_consecutive_losses,
             ),
             Style::default().fg(if vault.daily_pnl_usd() >= 0.0 {
                 Color::LightGreen
@@ -2803,17 +2820,29 @@ fn render_kelly_vault_modal(frame: &mut Frame, area: Rect, app: &AppState) {
 
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(
-        " ── 2. ANTI-MARTINGALE DİNAMİK RİSK VE SERT KALDIRAÇ TAVANI (MAX 3X) ──────────",
+        " ── 2. DİNAMİK KELLY KÜÇÜLTME (STREAK SCALING) VE SERT KALDIRAÇ TAVANI (MAX 3X) ──────────",
         Style::default().fg(Color::DarkGray),
     )));
-    let throttle_label = if vault.is_drawdown_throttled() {
+    let throttle_label = if vault.daily_state() == VaultDailyState::CircuitBreakerLocked {
         format!(
-            "⚠️ ANTI-MARTINGALE YARI-RİSK AKTİF (%{:.1} Risk — {} Ardışık Stop)",
+            "🔒 GÜNLÜK ŞALTER KİLİTLİ (%0.0 Risk — {})",
+            vault.circuit_breaker_reason_tr().unwrap_or("Kasa Kilitli")
+        )
+    } else if vault.drawdown_from_hwm_pct() >= 1.0 {
+        format!(
+            "⚠️ STREAK SCALING KÜÇÜLTME (%{:.2} Risk — HWM Çekilme: %{:.1}, {} Ardışık Stop)",
+            alloc.risk_pct,
+            vault.drawdown_from_hwm_pct(),
+            vault.consecutive_losses
+        )
+    } else if vault.is_drawdown_throttled() {
+        format!(
+            "⚠️ ANTI-MARTINGALE YARI-RİSK AKTİF (%{:.2} Risk — {} Ardışık Stop)",
             alloc.risk_pct, vault.consecutive_losses
         )
     } else {
         format!(
-            "🔥 ZİRVE (HIGH-WATER MARK) TAM RİSK (%{:.1} Risk — Kayıp Serisi Yok)",
+            "🔥 ZİRVE (HIGH-WATER MARK) TAM RİSK (%{:.2} Risk — Kayıp Serisi Yok)",
             alloc.risk_pct
         )
     };
@@ -2822,7 +2851,9 @@ fn render_kelly_vault_modal(frame: &mut Frame, area: Rect, app: &AppState) {
         Span::styled(
             throttle_label,
             Style::default()
-                .fg(if vault.is_drawdown_throttled() {
+                .fg(if vault.daily_state() == VaultDailyState::CircuitBreakerLocked {
+                    Color::LightRed
+                } else if vault.is_drawdown_throttled() || vault.drawdown_from_hwm_pct() >= 1.0 {
                     Color::Yellow
                 } else {
                     Color::LightGreen
