@@ -604,10 +604,10 @@ Sübjektif ve 1m/5m mum kapanışını bekleyen gecikmeli grafik çizimleri yeri
 
 ## 👻 Faz 35: HFT İptal & Hayalet Derinlik Takipçisi (`PhantomLiquidityFilter`)
 > **⚠️ Kuant Kusuru:** *Kuyruktaki emirlerin trade olmadan milisaniyede iptal edilip (Pull/Spoof) buharlaşmasını görmemek. Sahte sıranın arkasında beklenirken toksik akışa yem olunur.*
-- [ ] **35.1. Kuyruk Buharlaşma & İptal Oranı Analizcisi (`QueueDepletionTracker`):**
+- [x] **35.1. Kuyruk Buharlaşma & İptal Oranı Analizcisi (`QueueDepletionTracker`):**
   - Kademede bekleyen derinliğin gerçek trade akışıyla mı yoksa pasif emir çekilmesiyle (cancel) mi azaldığını ayrıştırma.
   - Eğer seviyedeki hacim %70+ oranında iptal ile eridiyse, sanal kuyruk konumunu derhal sıfırlama veya spoof tuzağı vetosu koyma.
-- [ ] **35.2. Mikro-Envanter Acil Boşaltma (Micro-Inventory Panic Bleed):**
+- [x] **35.2. Mikro-Envanter Acil Boşaltma (Micro-Inventory Panic Bleed):**
   - Emir dolduktan hemen sonra karşı kademedeki derinlik çökerse başabaş beklemek yerine bir sonraki likit seviyeye anında acil IOC (Immediate or Cancel) emirle pozisyondan sıyrılma.
 
 ---

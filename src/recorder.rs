@@ -72,7 +72,12 @@ pub enum TicketCloseReason {
     /// Faz 31: Limit emir kuyrukta beklerken fiyat dolmadan sekti (>= 8.0 bps); kaçan fırsat olarak kapatıldı (FOMO veto).
     UnfilledMissedMove,
     /// Faz 31: Dolum sonrası 500 ms içinde tahta desteği %70+ çöktü; aleyhte seçilim tahliyesiyle başabaşta çıkıldı.
+    /// Faz 31.2: Dolum sonrası 500 ms içinde tahta desteği %70+ çöktü; başabaş tahliyesi
     AdverseSelectionEvacuation,
+    /// Faz 35.1: Kademede bekleyen hacmin %70+'ı trade olmadan iptalle buharlaştı (Spoof Tuzağı Vetosu)
+    PhantomLiquiditySpoofPull,
+    /// Faz 35.2: Emir dolduktan hemen sonra tahta çöktü; başabaş beklemek yerine acil IOC ile çıkıldı
+    MicroInventoryPanicBleed,
 }
 
 impl TicketCloseReason {
@@ -84,6 +89,8 @@ impl TicketCloseReason {
             TicketCloseReason::ManualClose => "MANUAL_CLOSE",
             TicketCloseReason::UnfilledMissedMove => "UNFILLED_MISSED_MOVE",
             TicketCloseReason::AdverseSelectionEvacuation => "ADVERSE_SELECTION_EVACUATION",
+            TicketCloseReason::PhantomLiquiditySpoofPull => "PHANTOM_LIQUIDITY_SPOOF_PULL",
+            TicketCloseReason::MicroInventoryPanicBleed => "MICRO_INVENTORY_PANIC_BLEED",
         }
     }
 
@@ -98,6 +105,12 @@ impl TicketCloseReason {
             TicketCloseReason::UnfilledMissedMove => "🚫 DOLMADI (Fırsat Kaçtı / FOMO Veto)",
             TicketCloseReason::AdverseSelectionEvacuation => {
                 "🛡️ ALK TAHLİYESİ (500ms Tahta Çöküşü / Breakeven)"
+            }
+            TicketCloseReason::PhantomLiquiditySpoofPull => {
+                "👻 HAYALET LİKİDİTE VETOSU (Spoof Çekilmesi / İptal Oranı >= %70)"
+            }
+            TicketCloseReason::MicroInventoryPanicBleed => {
+                "🚨 MİKRO-ENVANTER ACİL BOŞALTMA (500ms Tahta Çöküşü / IOC Kayma)"
             }
         }
     }
@@ -114,6 +127,10 @@ pub enum QueueOrderStatus {
     UnfilledMissedMove,
     /// Dolum sonrası 500 ms içinde destek derinliği %70+ çöktü; başabaşta tahliye edildi.
     EvacuatedAdverseSelection,
+    /// Faz 35.1: Seviyedeki derinlik %70+ oranında trade olmadan pasif iptalle buharlaştı (Spoof Vetosu).
+    PhantomCancellationVeto,
+    /// Faz 35.2: Dolum sonrası derinlik çöküşünde acil IOC piyasa emriyle boşaltma tetiklendi.
+    PanicBleedIoc,
 }
 
 impl QueueOrderStatus {
@@ -123,11 +140,13 @@ impl QueueOrderStatus {
             QueueOrderStatus::Filled => "FILLED",
             QueueOrderStatus::UnfilledMissedMove => "UNFILLED_MISSED_MOVE",
             QueueOrderStatus::EvacuatedAdverseSelection => "EVACUATED_ADVERSE_SELECTION",
+            QueueOrderStatus::PhantomCancellationVeto => "PHANTOM_CANCELLATION_VETO",
+            QueueOrderStatus::PanicBleedIoc => "PANIC_BLEED_IOC",
         }
     }
 }
 
-/// Faz 31: L2 FIFO Kuyruk Takip Simülatörü ve Aleyhte Seçilim (Adverse Selection) Kalkanı.
+/// Faz 31 & Faz 35: L2 FIFO Kuyruk Takip Simülatörü, Hayalet Likidite Filtresi ve Mikro-Envanter Tahliye Kalkanı.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct QueuePositionTracker {
     pub direction: Side,
@@ -141,7 +160,18 @@ pub struct QueuePositionTracker {
     pub bounce_threshold_bps: f64,
     pub adverse_window_ms: u64,
     pub adverse_collapse_ratio: f64,
+    /// Faz 35.1: Kademede gerçek işlemlerle eritilen kümülatif hacim (USD)
+    pub filled_by_trades_usd: f64,
+    /// Faz 35.1: İşlem olmadan pasif emir iptaliyle (Pull) buharlaşan hacim (USD)
+    pub cancelled_ahead_usd: f64,
+    /// Faz 35.1: Hayalet likidite iptal oranı eşiği (varsayılan %70 = 0.70)
+    pub phantom_cancel_ratio_threshold: f64,
+    /// Faz 35.2: Mikro-envanter acil boşaltma makas tamponu (bps, varsayılan 3.0 bps)
+    pub panic_bleed_spread_bps: f64,
 }
+
+/// Faz 35.1: Kuyruk Buharlaşma & İptal Oranı Analizcisi tip takma adı
+pub type QueueDepletionTracker = QueuePositionTracker;
 
 impl QueuePositionTracker {
     pub fn new(direction: Side, entry_price: f64, queue_ahead_usd: f64, now_ms: u64) -> Self {
@@ -164,6 +194,10 @@ impl QueuePositionTracker {
             bounce_threshold_bps: 8.0,
             adverse_window_ms: 500,
             adverse_collapse_ratio: 0.70,
+            filled_by_trades_usd: 0.0,
+            cancelled_ahead_usd: 0.0,
+            phantom_cancel_ratio_threshold: 0.70,
+            panic_bleed_spread_bps: 3.0,
         }
     }
 
@@ -177,6 +211,49 @@ impl QueuePositionTracker {
                 * 100.0)
                 .clamp(0.0, 100.0)
         }
+    }
+
+    /// Faz 35.1: Seviyede eriyen toplam hacim içindeki pasif iptal oranını döndürür (0.0 - 1.0).
+    pub fn cancel_ratio(&self) -> f64 {
+        let total_depleted = self.filled_by_trades_usd + self.cancelled_ahead_usd;
+        if total_depleted <= 0.0 {
+            0.0
+        } else {
+            (self.cancelled_ahead_usd / total_depleted).clamp(0.0, 1.0)
+        }
+    }
+
+    /// Faz 35.1: Kademede bekleyen güncel derinlik (`current_level_depth_usd`) ile
+    /// pasif emir çekilmelerini (cancellations/spoof pull) hesaplar.
+    /// Eğer seviyedeki hacim %70+ oranında iptal ile eridiyse `PhantomCancellationVeto` döner.
+    pub fn on_depth_update(
+        &mut self,
+        current_level_depth_usd: f64,
+        _now_ms: u64,
+    ) -> QueueOrderStatus {
+        if self.status != QueueOrderStatus::PendingInQueue {
+            return self.status;
+        }
+
+        let baseline_depth = self.initial_support_depth_usd.max(self.initial_queue_ahead_usd);
+        if baseline_depth > 0.0 && current_level_depth_usd < baseline_depth {
+            let total_level_depletion = baseline_depth - current_level_depth_usd;
+            let cancelled = (total_level_depletion - self.filled_by_trades_usd).max(0.0);
+            self.cancelled_ahead_usd = cancelled;
+
+            // Seviyedeki toplam hacim başlangıç derinliğinin en az %20'si kadar erimişse
+            // ve bu erimenin %70+'ı trade olmadan iptalle buharlaşmışsa
+            let total_eroded = self.filled_by_trades_usd + self.cancelled_ahead_usd;
+            if total_eroded >= baseline_depth * 0.20 {
+                let ratio = self.cancel_ratio();
+                if ratio >= self.phantom_cancel_ratio_threshold {
+                    self.status = QueueOrderStatus::PhantomCancellationVeto;
+                    return self.status;
+                }
+            }
+        }
+
+        self.status
     }
 
     /// Gerçekleşen piyasa işlemiyle (`trade_price`, `trade_notional_usd`) kuyruk erimesini veya sekme/kaçan fırsatı günceller.
@@ -207,6 +284,7 @@ impl QueuePositionTracker {
         };
 
         if is_at_or_crossing_entry && trade_notional_usd > 0.0 {
+            self.filled_by_trades_usd += trade_notional_usd;
             self.remaining_queue_ahead_usd =
                 (self.remaining_queue_ahead_usd - trade_notional_usd).max(0.0);
             if self.remaining_queue_ahead_usd <= 0.0 {
@@ -237,7 +315,7 @@ impl QueuePositionTracker {
                 && current_support_depth_usd
                     <= self.initial_support_depth_usd * (1.0 - self.adverse_collapse_ratio)
             {
-                self.status = QueueOrderStatus::EvacuatedAdverseSelection;
+                self.status = QueueOrderStatus::PanicBleedIoc;
                 return true;
             }
         }
@@ -249,10 +327,11 @@ impl QueuePositionTracker {
     pub fn badge_str(&self) -> String {
         match self.status {
             QueueOrderStatus::PendingInQueue => format!(
-                "⏳ SIRA: %{:.1} eridi (${:.0} / ${:.0} kaldı)",
+                "⏳ SIRA: %{:.1} eridi (${:.0} / ${:.0} kaldı) [İptal: %{:.0}]",
                 self.queue_depletion_pct(),
                 self.remaining_queue_ahead_usd,
-                self.initial_queue_ahead_usd
+                self.initial_queue_ahead_usd,
+                self.cancel_ratio() * 100.0
             ),
             QueueOrderStatus::Filled => "⚡ DOLDU (Kuyruk Tükendi)".to_string(),
             QueueOrderStatus::UnfilledMissedMove => format!(
@@ -261,6 +340,16 @@ impl QueuePositionTracker {
             ),
             QueueOrderStatus::EvacuatedAdverseSelection => format!(
                 "🛡️ ALK TAHLİYESİ ({}ms içinde tahta %{:.0} çöktü)",
+                self.adverse_window_ms,
+                self.adverse_collapse_ratio * 100.0
+            ),
+            QueueOrderStatus::PhantomCancellationVeto => format!(
+                "👻 HAYALET DERİNLİK VETOSU (İptal Oranı %{:.0} >= %{:.0})",
+                self.cancel_ratio() * 100.0,
+                self.phantom_cancel_ratio_threshold * 100.0
+            ),
+            QueueOrderStatus::PanicBleedIoc => format!(
+                "🚨 MİKRO-ENVANTER ACİL BOŞALTMA ({}ms içinde tahta %{:.0} çöktü)",
                 self.adverse_window_ms,
                 self.adverse_collapse_ratio * 100.0
             ),
@@ -612,11 +701,28 @@ impl GuidedSniperTicket {
         }
     }
 
-    /// Faz 31: Canlı işlem akışı (`trade_price`, `trade_notional_usd`, `current_support_depth_usd`, `now_ms`) ile bilet durumunu günceller:
-    /// - `PendingLimitQueue`: Önündeki hacim erimeden fiyat sekerse (`>= 8.0 bps`) `UnfilledMissedMove` ile kapatılır.
-    /// - `PendingLimitQueue`: Kuyruk bittiğinde pozisyon açılır (`Stage1FullPosition`).
-    /// - `Stage1FullPosition`: İlk 500 ms içinde tahta desteği %70+ çökerse `AdverseSelectionEvacuation` ile başabaşta kapatılır.
-    /// - Diğer durumlarda normal Stop-Loss ve TP1 / TP2 seviyeleri işletilir.
+    /// Faz 35.1: Canlı kademe derinliği güncellemesiyle kuyruk buharlaşmasını ve hayalet likidite iptallerini denetler.
+    pub fn on_depth_tick(
+        &mut self,
+        current_level_depth_usd: f64,
+        now_ms: u64,
+    ) -> Option<TicketCloseReason> {
+        if self.stage == SniperTicketStage::PendingLimitQueue {
+            if let Some(tracker) = self.queue_tracker.as_mut() {
+                let status = tracker.on_depth_update(current_level_depth_usd, now_ms);
+                if status == QueueOrderStatus::PhantomCancellationVeto {
+                    self.tp1_realized_net_usd = 0.0;
+                    self.tp2_realized_net_usd = 0.0;
+                    self.remaining_fraction = 0.0;
+                    self.stage = SniperTicketStage::Closed;
+                    self.close_reason = Some(TicketCloseReason::PhantomLiquiditySpoofPull);
+                    return self.close_reason;
+                }
+            }
+        }
+        None
+    }
+
     /// Faz 31: Canlı işlem akışı (`trade_price`, `trade_notional_usd`, `current_support_depth_usd`, `now_ms`) ile bilet durumunu günceller.
     pub fn on_trade_tick(
         &mut self,
@@ -634,8 +740,10 @@ impl GuidedSniperTicket {
         )
     }
 
-    /// Faz 33.1: Canlı işlem akışı ve emir defteri derinlik kademeleri (`exit_levels`) ile bilet durumunu günceller:
+    /// Faz 33.1 & Faz 35: Canlı işlem akışı ve emir defteri derinlik kademeleri (`exit_levels`) ile bilet durumunu günceller:
     /// - Stop veya TP tetiklendiğinde tek sabit fiyat yerine ilk 3 derinlik kademesinin ağırlıklı ortalama fiyatını (`VWAP Execution`) baz alır.
+    /// - `PendingLimitQueue`: Kademede bekleyen hacmin %70+'ı trade olmadan iptal edildiyse (`PhantomCancellationVeto`) spoof tuzağı vetosuyla iptal edilir.
+    /// - `Stage1FullPosition`: Dolum sonrası ilk 500 ms içinde destek %70+ çökerse (`Micro-Inventory Panic Bleed`) acil IOC ile çıkış yapılır.
     pub fn on_trade_tick_with_depth(
         &mut self,
         trade_price: f64,
@@ -651,6 +759,19 @@ impl GuidedSniperTicket {
 
         if self.stage == SniperTicketStage::PendingLimitQueue {
             if let Some(tracker) = self.queue_tracker.as_mut() {
+                // Faz 35.1: Destek derinliği bilgisi geldiyse önce hayalet likidite iptallerini denetle
+                if current_support_depth_usd > 0.0 {
+                    let depth_status = tracker.on_depth_update(current_support_depth_usd, now_ms);
+                    if depth_status == QueueOrderStatus::PhantomCancellationVeto {
+                        self.tp1_realized_net_usd = 0.0;
+                        self.tp2_realized_net_usd = 0.0;
+                        self.remaining_fraction = 0.0;
+                        self.stage = SniperTicketStage::Closed;
+                        self.close_reason = Some(TicketCloseReason::PhantomLiquiditySpoofPull);
+                        return self.close_reason;
+                    }
+                }
+
                 let status = tracker.on_trade(trade_price, trade_notional_usd, now_ms);
                 match status {
                     QueueOrderStatus::UnfilledMissedMove => {
@@ -659,6 +780,14 @@ impl GuidedSniperTicket {
                         self.remaining_fraction = 0.0;
                         self.stage = SniperTicketStage::Closed;
                         self.close_reason = Some(TicketCloseReason::UnfilledMissedMove);
+                        return self.close_reason;
+                    }
+                    QueueOrderStatus::PhantomCancellationVeto => {
+                        self.tp1_realized_net_usd = 0.0;
+                        self.tp2_realized_net_usd = 0.0;
+                        self.remaining_fraction = 0.0;
+                        self.stage = SniperTicketStage::Closed;
+                        self.close_reason = Some(TicketCloseReason::PhantomLiquiditySpoofPull);
                         return self.close_reason;
                     }
                     QueueOrderStatus::Filled => {
@@ -670,7 +799,7 @@ impl GuidedSniperTicket {
                     QueueOrderStatus::PendingInQueue => {
                         return None;
                     }
-                    QueueOrderStatus::EvacuatedAdverseSelection => {
+                    QueueOrderStatus::EvacuatedAdverseSelection | QueueOrderStatus::PanicBleedIoc => {
                         // Pending durumundan doğrudan buraya geçilmez
                     }
                 }
@@ -680,16 +809,36 @@ impl GuidedSniperTicket {
         }
 
         if self.stage == SniperTicketStage::Stage1FullPosition {
-            // Faz 31.2: Aleyhte Seçilim Kalkanı (500 ms içinde destek derinliği %70+ çökerse)
+            // Faz 31.2 & Faz 35.2: Aleyhte Seçilim Kalkanı ve Mikro-Envanter Acil Boşaltma (Micro-Inventory Panic Bleed)
+            // Dolum sonrası ilk 500 ms içinde destek derinliği %70+ çökerse
             if let Some(tracker) = self.queue_tracker.as_mut() {
                 if tracker.check_adverse_selection(current_support_depth_usd, now_ms) {
-                    let fee_ratio = self.roundtrip_fee_bps / 10_000.0;
-                    self.tp1_realized_net_usd = 0.0;
-                    self.tp2_realized_net_usd = -self.position_size_usd * fee_ratio;
-                    self.remaining_fraction = 0.0;
-                    self.stage = SniperTicketStage::Closed;
-                    self.close_reason = Some(TicketCloseReason::AdverseSelectionEvacuation);
-                    return self.close_reason;
+                    if exit_levels.is_empty() {
+                        let fee_ratio = self.roundtrip_fee_bps / 10_000.0;
+                        self.tp1_realized_net_usd = 0.0;
+                        self.tp2_realized_net_usd = -self.position_size_usd * fee_ratio;
+                        self.remaining_fraction = 0.0;
+                        self.stage = SniperTicketStage::Closed;
+                        self.close_reason = Some(TicketCloseReason::AdverseSelectionEvacuation);
+                        return self.close_reason;
+                    } else {
+                        let execution = self.slippage_engine.calculate_vwap_execution(
+                            self.direction,
+                            self.entry_price,
+                            self.position_size_usd,
+                            exit_levels,
+                        );
+                        self.last_realized_slippage_bps = execution.slippage_bps;
+                        self.tp1_realized_net_usd = 0.0;
+                        self.tp2_realized_net_usd = self.calc_slice_net_pnl_usd(
+                            execution.vwap_price,
+                            self.position_size_usd,
+                        );
+                        self.remaining_fraction = 0.0;
+                        self.stage = SniperTicketStage::Closed;
+                        self.close_reason = Some(TicketCloseReason::MicroInventoryPanicBleed);
+                        return self.close_reason;
+                    }
                 }
             }
         }
@@ -1235,8 +1384,10 @@ impl AnomalyRecorder {
         let equity_before_usd = vault.current_equity_usd;
         let total_net_pnl_usd = ticket.total_net_pnl_usd();
 
-        // Faz 31: Dolmadan seken kaçan fırsatlar (UnfilledMissedMove) kasanın kazanma/kayıp istatistiklerini kirletmez!
-        if close_reason != TicketCloseReason::UnfilledMissedMove {
+        // Faz 31 & Faz 35: Dolmadan seken kaçan fırsatlar (UnfilledMissedMove) ve hayalet likidite vetoları (PhantomLiquiditySpoofPull) kasanın kazanma/kayıp istatistiklerini kirletmez!
+        if close_reason != TicketCloseReason::UnfilledMissedMove
+            && close_reason != TicketCloseReason::PhantomLiquiditySpoofPull
+        {
             vault.record_trade_outcome(total_net_pnl_usd);
         }
 
@@ -1328,6 +1479,34 @@ impl AnomalyRecorder {
                     exit_levels,
                 )
                 .is_some()
+        } else {
+            false
+        };
+
+        if should_finalize {
+            if let Some(closed_ticket) = self.active_ticket.take() {
+                return self
+                    .finalize_closed_ticket(&closed_ticket, vault, timestamp)
+                    .ok();
+            }
+        }
+        None
+    }
+
+    /// Faz 35.1: Canlı derinlik güncellemesi (`current_level_depth_usd`, `now_ms`) ile kuyruktaki limit emrin hayalet likidite iptallerini denetler.
+    pub fn on_depth_tick_ticket(
+        &mut self,
+        symbol: &str,
+        current_level_depth_usd: f64,
+        now_ms: u64,
+        vault: &mut KellyCompoundingVault,
+        timestamp: &str,
+    ) -> Option<CompoundingJournalEntry> {
+        let should_finalize = if let Some(ticket) = self.active_ticket.as_mut() {
+            if !ticket.symbol.eq_ignore_ascii_case(symbol) {
+                return None;
+            }
+            ticket.on_depth_tick(current_level_depth_usd, now_ms).is_some()
         } else {
             false
         };
@@ -1885,6 +2064,134 @@ mod tests {
         // Nominal $67,800'den çıkışa göre kayma nedeniyle reel zarar daha büyüktür
         let nominal_loss = ticket.calc_slice_net_pnl_usd(67_800.0, 300.0);
         assert!(ticket.tp2_realized_net_usd < nominal_loss);
+    }
+
+    #[test]
+    fn test_phantom_liquidity_cancel_ratio_and_spoof_veto() {
+        let mut tracker = QueuePositionTracker::new(Side::Bid, 68_000.0, 10_000.0, 1_000);
+        tracker.initial_support_depth_usd = 50_000.0;
+
+        // 1. Durum: Sadece 500$ gerçek trade gerçekleşir
+        let st1 = tracker.on_trade(68_000.0, 500.0, 1_050);
+        assert_eq!(st1, QueueOrderStatus::PendingInQueue);
+        assert_eq!(tracker.filled_by_trades_usd, 500.0);
+        assert_eq!(tracker.cancelled_ahead_usd, 0.0);
+        assert_eq!(tracker.cancel_ratio(), 0.0);
+
+        // 2. Durum: Derinlik güncellemesi gelir; tahtadaki 50.000$'lık duvar 10.000$'a düşer (40.000$ erimiştir)
+        // Bunun 500$'ı trade, kalan 39.500$'ı pasif iptaldir (Pull).
+        // İptal oranı = 39,500 / 40,000 = %98.75 >= %70 eşiği -> Hayalet derinlik vetosu!
+        let st2 = tracker.on_depth_update(10_000.0, 1_100);
+        assert_eq!(st2, QueueOrderStatus::PhantomCancellationVeto);
+        assert_eq!(tracker.cancelled_ahead_usd, 39_500.0);
+        assert!(tracker.cancel_ratio() > 0.70);
+        assert!(tracker.badge_str().contains("HAYALET DERİNLİK VETOSU"));
+
+        // Bilet seviyesinde Hayalet Likidite iptali testi
+        let mut ticket = GuidedSniperTicket::new(
+            "BINANCE",
+            "BTCUSDT",
+            Side::Bid,
+            68_000.0,
+            67_800.0,
+            68_400.0,
+            68_800.0,
+            200.0,
+            7.0,
+            1_000,
+        )
+        .with_queue_ahead(10_000.0, 50_000.0, 1_000);
+
+        assert_eq!(ticket.stage, SniperTicketStage::PendingLimitQueue);
+
+        // Derinlik güncellemesiyle hayalet duvar çekilirse bilet anında veto edilmeli
+        let reason = ticket.on_depth_tick(8_000.0, 1_050);
+        assert_eq!(reason, Some(TicketCloseReason::PhantomLiquiditySpoofPull));
+        assert_eq!(ticket.stage, SniperTicketStage::Closed);
+        assert_eq!(ticket.total_net_pnl_usd(), 0.0);
+
+        // Kasayı kirletmemeli
+        let mut vault = KellyCompoundingVault::new(100.0);
+        let mut recorder = AnomalyRecorder::new();
+        let entry = recorder
+            .finalize_closed_ticket(&ticket, &mut vault, "12:00:00")
+            .unwrap();
+        assert_eq!(entry.close_reason, TicketCloseReason::PhantomLiquiditySpoofPull);
+        assert_eq!(vault.total_trades, 0);
+        assert_eq!(vault.current_equity_usd, 100.0);
+    }
+
+    #[test]
+    fn test_micro_inventory_panic_bleed_ioc_vwap_execution() {
+        let mut ticket = GuidedSniperTicket::new(
+            "BINANCE",
+            "BTCUSDT",
+            Side::Bid,
+            68_000.0,
+            67_800.0,
+            68_400.0,
+            68_800.0,
+            300.0,
+            7.0,
+            1_000,
+        )
+        .with_queue_ahead(5_000.0, 100_000.0, 1_000);
+
+        // 1. Emir 5.000$ trade ile dolar
+        let fill_reason = ticket.on_trade_tick(68_000.0, 5_000.0, 100_000.0, 1_050);
+        assert_eq!(fill_reason, None);
+        assert_eq!(ticket.stage, SniperTicketStage::Stage1FullPosition);
+
+        // 2. Dolumdan 100ms sonra (<500ms) tahta desteği 100.000$'dan 15.000$'a çöker (%85 çöküş)
+        // Karşı kademelerde çıkış derinliği (exit_bids):
+        let exit_bids = vec![
+            PriceLevel {
+                price: 67_990.0,
+                quantity: 100.0 / 67_990.0,
+                notional_usd: 100.0,
+                is_whale_wall: false,
+            },
+            PriceLevel {
+                price: 67_970.0,
+                quantity: 100.0 / 67_970.0,
+                notional_usd: 100.0,
+                is_whale_wall: false,
+            },
+            PriceLevel {
+                price: 67_950.0,
+                quantity: 100.0 / 67_950.0,
+                notional_usd: 100.0,
+                is_whale_wall: false,
+            },
+        ];
+
+        let panic_reason = ticket.on_trade_tick_with_depth(
+            68_000.0,
+            100.0,
+            15_000.0,
+            1_150,
+            &exit_bids,
+        );
+
+        assert_eq!(
+            panic_reason,
+            Some(TicketCloseReason::MicroInventoryPanicBleed)
+        );
+        assert_eq!(ticket.stage, SniperTicketStage::Closed);
+        // VWAP = (100*67990 + 100*67970 + 100*67950) / 300 = 67,970.0
+        // Kayma ve komisyon sonrası net zarar gerçekleşir, pozisyon askıda kalmaz
+        assert!(ticket.last_realized_slippage_bps > 0.0);
+        assert!(ticket.total_net_pnl_usd() < 0.0);
+
+        // Kasaya işlenmeli (gerçekleşen mikro-zarar)
+        let mut vault = KellyCompoundingVault::new(100.0);
+        let mut recorder = AnomalyRecorder::new();
+        let entry = recorder
+            .finalize_closed_ticket(&ticket, &mut vault, "12:00:01")
+            .unwrap();
+        assert_eq!(entry.close_reason, TicketCloseReason::MicroInventoryPanicBleed);
+        assert_eq!(vault.total_trades, 1);
+        assert!(vault.current_equity_usd < 100.0);
     }
 }
 
