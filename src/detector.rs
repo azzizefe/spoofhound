@@ -1025,6 +1025,427 @@ pub struct KellySizingAllocation {
     pub execution_mode: OrderExecutionMode,
     /// Güncel günlük şalter / hedef durumu
     pub daily_state: VaultDailyState,
+    /// Faz 38.2: Kasanın 2x yörüngesine göre konumu
+    pub compounding_pace: CompoundingPace,
+    /// Faz 38.2: Yörünge konumuna göre uygulanan risk çarpanı
+    pub pace_risk_multiplier: f64,
+    /// Faz 38.2: Pozisyon borsa minimum emir büyüklüğünün altında kaldı (işlem açılmamalı)
+    pub below_min_notional: bool,
+}
+
+/// Faz 38.1: Şalter kilidinin otomatik açılma koşullarının anlık durumu.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum RegimeUnlockStatus {
+    /// Kasa kilitli değil
+    NotLocked,
+    /// Kilit sonrası zorunlu soğuma süresi dolmadı (Revenge Trading kalkanı)
+    CoolingDown { remaining_ms: u64 },
+    /// Tarihsel volatilite medyanı için yeterli örnek yok
+    WarmingUp { samples: usize, required: usize },
+    /// Son dönem mikro-volatilite hâlâ tarihsel medyanın üstünde
+    VolatilityElevated { recent_bps: f64, median_bps: f64 },
+    /// Volatilite normale döndü ama dengeli piyasa (`TwoSidedConsolidation`) yeterince uzun sürmedi
+    AwaitingConsolidation { calm_ms: u64, required_ms: u64 },
+    /// Günlük otomatik kilit açma hakkı kullanıldı; kilit yeni güne kadar sürer
+    DailyUnlockQuotaUsed,
+    /// Koşullar sağlandı, kilit açıldı
+    Unlocked,
+}
+
+impl RegimeUnlockStatus {
+    /// TUI üzerinde gösterilecek kilit açma durum etiketini üretir.
+    pub fn label_tr(&self) -> String {
+        match self {
+            RegimeUnlockStatus::NotLocked => "🟢 Kilit Yok".to_string(),
+            RegimeUnlockStatus::CoolingDown { remaining_ms } => format!(
+                "⏳ Soğuma Süresi: {} dk kaldı",
+                remaining_ms.div_ceil(60_000)
+            ),
+            RegimeUnlockStatus::WarmingUp { samples, required } => format!(
+                "📊 Volatilite Medyanı Isınıyor ({}/{} örnek)",
+                samples, required
+            ),
+            RegimeUnlockStatus::VolatilityElevated {
+                recent_bps,
+                median_bps,
+            } => format!(
+                "🌪️ Volatilite Yüksek ({:.1} bps > Medyan {:.1} bps)",
+                recent_bps, median_bps
+            ),
+            RegimeUnlockStatus::AwaitingConsolidation {
+                calm_ms,
+                required_ms,
+            } => format!(
+                "⚖️ Dengeli Piyasa Bekleniyor ({}/{} sn)",
+                calm_ms / 1_000,
+                required_ms / 1_000
+            ),
+            RegimeUnlockStatus::DailyUnlockQuotaUsed => {
+                "🔒 Günlük Otomatik Açma Hakkı Kullanıldı (Yeni Güne Kadar Kilitli)".to_string()
+            }
+            RegimeUnlockStatus::Unlocked => {
+                "🔓 Rejim Sönümlendi — Kilit Otomatik Açıldı (Deneme Modu)".to_string()
+            }
+        }
+    }
+}
+
+/// Faz 38.1: Volatilite Sönümlenmesiyle Akıllı Kilit Açma (`RegimeDecayAutoUnlock`).
+///
+/// Günlük şalter kilidi yeni günü beklemek yerine şu koşulların hepsi sağlanınca açılır:
+/// 1. Kilitten sonra en az `min_cooldown_ms` (30 dk) geçti (duygusal soğuma),
+/// 2. Son 30 sn ortalama mikro-volatilite tarihsel medyanın en fazla %5 üstünde,
+/// 3. Piyasa en az `required_calm_ms` (5 dk) kesintisiz `TwoSidedConsolidation` rejiminde,
+/// 4. O gün daha önce otomatik açma yapılmadı (`max_auto_unlocks_per_day = 1`).
+///
+/// Tarihsel medyan yalnızca kasa kilitli DEĞİLKEN beslenir: kilit süresince süren bir
+/// fırtına kendi kendini "yeni normal" ilan edip kilidi açamaz.
+#[derive(Debug, Clone)]
+pub struct RegimeDecayAutoUnlock {
+    /// Kilitsiz dönemden 1 Hz mikro-volatilite örnekleri (bps) — tarihsel referans
+    volatility_history_bps: VecDeque<f64>,
+    /// Her zaman beslenen son dönem örnekleri (bps)
+    recent_samples_bps: VecDeque<f64>,
+    cached_median_bps: Option<f64>,
+    last_sample_ms: Option<u64>,
+    /// Örnekleme aralığı (`1_000` ms)
+    pub sample_interval_ms: u64,
+    /// Tarihsel medyan penceresi (`3_600` örnek = 1 saat)
+    pub history_capacity: usize,
+    /// Medyanın güvenilir sayılması için gereken en az örnek (`120` = 2 dk)
+    pub min_history_samples: usize,
+    /// "Son dönem" volatilite ortalaması için örnek sayısı (`30` = 30 sn)
+    pub recent_window_samples: usize,
+    /// Son dönem volatilitenin medyana göre izin verilen üst sınırı (`1.05` = %5 tolerans)
+    pub median_tolerance: f64,
+    /// Kilitten sonra zorunlu soğuma süresi (`30 dk`)
+    pub min_cooldown_ms: u64,
+    /// Gereken kesintisiz dengeli piyasa süresi (`5 dk`)
+    pub required_calm_ms: u64,
+    /// Günde en fazla otomatik açma sayısı (`1`)
+    pub max_auto_unlocks_per_day: u32,
+    /// Bugün yapılan otomatik açma sayısı
+    pub auto_unlocks_today: u32,
+    /// Son otomatik açmanın zaman damgası
+    pub last_unlock_ms: Option<u64>,
+    locked_since_ms: Option<u64>,
+    calm_since_ms: Option<u64>,
+    last_status: RegimeUnlockStatus,
+}
+
+impl Default for RegimeDecayAutoUnlock {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RegimeDecayAutoUnlock {
+    pub fn new() -> Self {
+        Self {
+            volatility_history_bps: VecDeque::with_capacity(3_600),
+            recent_samples_bps: VecDeque::with_capacity(30),
+            cached_median_bps: None,
+            last_sample_ms: None,
+            sample_interval_ms: 1_000,
+            history_capacity: 3_600,
+            min_history_samples: 120,
+            recent_window_samples: 30,
+            median_tolerance: 1.05,
+            min_cooldown_ms: 30 * 60_000,
+            required_calm_ms: 5 * 60_000,
+            max_auto_unlocks_per_day: 1,
+            auto_unlocks_today: 0,
+            last_unlock_ms: None,
+            locked_since_ms: None,
+            calm_since_ms: None,
+            last_status: RegimeUnlockStatus::NotLocked,
+        }
+    }
+
+    /// Son değerlendirmenin durumunu döndürür.
+    pub fn status(&self) -> RegimeUnlockStatus {
+        self.last_status
+    }
+
+    /// Kilidin başladığı an (kilit yoksa `None`).
+    pub fn locked_since_ms(&self) -> Option<u64> {
+        self.locked_since_ms
+    }
+
+    /// Kilitsiz dönemin tarihsel mikro-volatilite medyanı (bps). Örnek yoksa `None`.
+    pub fn median_volatility_bps(&self) -> Option<f64> {
+        self.cached_median_bps
+    }
+
+    fn compute_median(samples: &VecDeque<f64>) -> Option<f64> {
+        if samples.is_empty() {
+            return None;
+        }
+        let mut sorted: Vec<f64> = samples.iter().copied().collect();
+        sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let mid = sorted.len() / 2;
+        Some(if sorted.len() % 2 == 0 {
+            (sorted[mid - 1] + sorted[mid]) * 0.5
+        } else {
+            sorted[mid]
+        })
+    }
+
+    /// Son `recent_window_samples` örneğin ortalama mikro-volatilitesi (bps).
+    pub fn recent_volatility_bps(&self) -> Option<f64> {
+        if self.recent_samples_bps.is_empty() {
+            return None;
+        }
+        let sum: f64 = self.recent_samples_bps.iter().sum();
+        Some(sum / self.recent_samples_bps.len() as f64)
+    }
+
+    fn push_sample(&mut self, sigma_bps: f64, is_locked: bool, now_ms: u64) {
+        if !sigma_bps.is_finite() || sigma_bps <= 0.0 {
+            return;
+        }
+        let due = self
+            .last_sample_ms
+            .map_or(true, |ts| now_ms.saturating_sub(ts) >= self.sample_interval_ms);
+        if !due {
+            return;
+        }
+        self.last_sample_ms = Some(now_ms);
+
+        if self.recent_samples_bps.len() >= self.recent_window_samples.max(1) {
+            self.recent_samples_bps.pop_front();
+        }
+        self.recent_samples_bps.push_back(sigma_bps);
+
+        if !is_locked {
+            if self.volatility_history_bps.len() >= self.history_capacity.max(1) {
+                self.volatility_history_bps.pop_front();
+            }
+            self.volatility_history_bps.push_back(sigma_bps);
+            self.cached_median_bps = Self::compute_median(&self.volatility_history_bps);
+        }
+    }
+
+    /// Volatilite örneğini işler ve kasa kilitliyse açılma koşullarını değerlendirir.
+    /// Kilit bu çağrıda açılmalıysa `true` döner (sayaçları da günceller).
+    pub fn evaluate(
+        &mut self,
+        sigma_bps: f64,
+        regime: SpotRegimeKind,
+        is_locked: bool,
+        now_ms: u64,
+    ) -> bool {
+        self.push_sample(sigma_bps, is_locked, now_ms);
+
+        if !is_locked {
+            self.locked_since_ms = None;
+            self.calm_since_ms = None;
+            self.last_status = RegimeUnlockStatus::NotLocked;
+            return false;
+        }
+
+        let locked_since = *self.locked_since_ms.get_or_insert(now_ms);
+
+        if self.auto_unlocks_today >= self.max_auto_unlocks_per_day {
+            self.calm_since_ms = None;
+            self.last_status = RegimeUnlockStatus::DailyUnlockQuotaUsed;
+            return false;
+        }
+
+        let warmed = self.volatility_history_bps.len() >= self.min_history_samples;
+        let median = self.median_volatility_bps().unwrap_or(0.0);
+        let recent = self.recent_volatility_bps().unwrap_or(f64::MAX);
+        let vol_normal = warmed && median > 0.0 && recent <= median * self.median_tolerance;
+        let consolidating = regime == SpotRegimeKind::TwoSidedConsolidation;
+
+        // Sakinlik saati soğuma süresinden bağımsız işler: soğuma bittiğinde piyasa
+        // zaten 5 dk'dır dengeliyse kilit hemen açılır.
+        if vol_normal && consolidating {
+            self.calm_since_ms.get_or_insert(now_ms);
+        } else {
+            self.calm_since_ms = None;
+        }
+
+        let elapsed = now_ms.saturating_sub(locked_since);
+        if elapsed < self.min_cooldown_ms {
+            self.last_status = RegimeUnlockStatus::CoolingDown {
+                remaining_ms: self.min_cooldown_ms - elapsed,
+            };
+            return false;
+        }
+        if !warmed {
+            self.last_status = RegimeUnlockStatus::WarmingUp {
+                samples: self.volatility_history_bps.len(),
+                required: self.min_history_samples,
+            };
+            return false;
+        }
+        if !vol_normal {
+            self.last_status = RegimeUnlockStatus::VolatilityElevated {
+                recent_bps: recent,
+                median_bps: median,
+            };
+            return false;
+        }
+        let calm_ms = self
+            .calm_since_ms
+            .map_or(0, |since| now_ms.saturating_sub(since));
+        if calm_ms < self.required_calm_ms {
+            self.last_status = RegimeUnlockStatus::AwaitingConsolidation {
+                calm_ms,
+                required_ms: self.required_calm_ms,
+            };
+            return false;
+        }
+
+        self.auto_unlocks_today = self.auto_unlocks_today.saturating_add(1);
+        self.last_unlock_ms = Some(now_ms);
+        self.locked_since_ms = None;
+        self.calm_since_ms = None;
+        self.last_status = RegimeUnlockStatus::Unlocked;
+        true
+    }
+
+    /// Yeni işlem günü: otomatik açma hakkını ve kilit sayaçlarını sıfırlar (volatilite geçmişi korunur).
+    pub fn on_new_day(&mut self) {
+        self.auto_unlocks_today = 0;
+        self.locked_since_ms = None;
+        self.calm_since_ms = None;
+        self.last_status = RegimeUnlockStatus::NotLocked;
+    }
+}
+
+/// Faz 38.2: Kasanın 60 günlük 2x bileşik yörüngesine göre konumu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompoundingPace {
+    /// Kasa yörüngenin üstünde: kazanılanı korumak için risk %25 azaltılır
+    AheadOfCurve,
+    /// Kasa yörünge bandında (±%1): tam risk
+    OnTrack,
+    /// Kasa yörüngenin altında: risk ARTIRILMAZ (Martingale yok), tam risk
+    BehindCurve,
+    /// 2x hedefine ulaşıldı: risk yarıya iner
+    TargetReached,
+}
+
+impl CompoundingPace {
+    pub fn label_tr(&self) -> &'static str {
+        match self {
+            CompoundingPace::AheadOfCurve => "🚀 YÖRÜNGE ÜSTÜ (Kârı Koru: Risk x0.75)",
+            CompoundingPace::OnTrack => "🎯 YÖRÜNGEDE (Tam Bileşik Risk x1.00)",
+            CompoundingPace::BehindCurve => "🐢 YÖRÜNGE ALTI (Martingale Yok: Risk x1.00)",
+            CompoundingPace::TargetReached => "🏆 2X HEDEFİ TAMAMLANDI (Risk x0.50)",
+        }
+    }
+}
+
+/// Faz 38.2: Güncel net kasaya göre yeniden hesaplanan bileşik boyutlandırma özeti.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CompoundingSizerSnapshot {
+    /// Güncel net kasa ($)
+    pub current_equity_usd: f64,
+    /// 60. gün 2x hedef kasa ($)
+    pub target_equity_usd: f64,
+    /// Bugünün başında yörüngede olunması gereken kasa ($)
+    pub trajectory_equity_usd: f64,
+    /// Kasanın yörüngeden sapması (%)
+    pub deviation_from_curve_pct: f64,
+    /// Bugün dahil kalan gün sayısı
+    pub remaining_days: u32,
+    /// Güncel kasadan 2x hedefe kalan günlerde ulaşmak için gereken günlük bileşik oran (%)
+    pub required_daily_rate_pct: f64,
+    /// Yörüngeye göre konum
+    pub pace: CompoundingPace,
+    /// Konuma göre risk çarpanı (`0.5..=1.0`, asla > 1.0)
+    pub pace_risk_multiplier: f64,
+}
+
+/// Faz 38.2: Gerçek 2x Bileşik Büyüme Boyutlandırıcısı (`TrueCompoundingSizer`).
+///
+/// Risk bütçesi sabit dolar değil, her işlemden sonra güncel net kasa (`current_equity_usd`)
+/// üzerinden yeniden hesaplanır. Kasanın 2x yörüngesine göre konumu risk çarpanını belirler:
+/// önde ise kazanç korunur, geride ise risk asla artırılmaz (kayıp kovalamak yok).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TrueCompoundingSizer {
+    /// Hedef büyüme katı (`2.0` = 2x)
+    pub target_multiple: f64,
+    /// Yörünge bandı toleransı (`1.0` = ±%1)
+    pub on_track_tolerance_pct: f64,
+    /// Yörüngenin üstündeyken risk çarpanı (`0.75`)
+    pub ahead_risk_multiplier: f64,
+    /// Hedefe ulaşıldığında risk çarpanı (`0.5`)
+    pub target_reached_risk_multiplier: f64,
+    /// Borsa minimum emir büyüklüğü ($). Altındaki pozisyonlar şişirilmez, reddedilir.
+    pub min_order_notional_usd: f64,
+}
+
+impl Default for TrueCompoundingSizer {
+    fn default() -> Self {
+        Self {
+            target_multiple: 2.0,
+            on_track_tolerance_pct: 1.0,
+            ahead_risk_multiplier: 0.75,
+            target_reached_risk_multiplier: 0.5,
+            min_order_notional_usd: 10.0,
+        }
+    }
+}
+
+impl TrueCompoundingSizer {
+    /// Kasa durumundan yörünge konumunu, gereken günlük oranı ve risk çarpanını hesaplar.
+    pub fn snapshot(
+        &self,
+        initial_equity_usd: f64,
+        current_equity_usd: f64,
+        active_day: u32,
+        target_days: u32,
+        daily_target_pct: f64,
+    ) -> CompoundingSizerSnapshot {
+        let initial = initial_equity_usd.max(1e-6);
+        let current = current_equity_usd.max(0.0);
+        let target_equity_usd = initial * self.target_multiple;
+        let elapsed_days = active_day.max(1) - 1;
+        let trajectory_equity_usd =
+            initial * (1.0 + daily_target_pct / 100.0).powi(elapsed_days as i32);
+        let remaining_days = target_days.saturating_sub(elapsed_days).max(1);
+
+        let required_daily_rate_pct = if current >= target_equity_usd || current <= 1e-6 {
+            0.0
+        } else {
+            ((target_equity_usd / current).powf(1.0 / remaining_days as f64) - 1.0) * 100.0
+        };
+
+        let deviation_from_curve_pct =
+            ((current - trajectory_equity_usd) / trajectory_equity_usd) * 100.0;
+
+        let pace = if current >= target_equity_usd {
+            CompoundingPace::TargetReached
+        } else if deviation_from_curve_pct > self.on_track_tolerance_pct {
+            CompoundingPace::AheadOfCurve
+        } else if deviation_from_curve_pct >= -self.on_track_tolerance_pct {
+            CompoundingPace::OnTrack
+        } else {
+            CompoundingPace::BehindCurve
+        };
+
+        let pace_risk_multiplier = match pace {
+            CompoundingPace::TargetReached => self.target_reached_risk_multiplier,
+            CompoundingPace::AheadOfCurve => self.ahead_risk_multiplier,
+            CompoundingPace::OnTrack | CompoundingPace::BehindCurve => 1.0,
+        }
+        .clamp(0.0, 1.0);
+
+        CompoundingSizerSnapshot {
+            current_equity_usd: current,
+            target_equity_usd,
+            trajectory_equity_usd,
+            deviation_from_curve_pct,
+            remaining_days,
+            required_daily_rate_pct,
+            pace,
+            pace_risk_multiplier,
+        }
+    }
 }
 
 /// Faz 22: 60 Günde 2x Bileşik Kasa, Komisyon Kalkanı ve Anti-Martingale Kelly Motoru (`[k]`).
@@ -1058,6 +1479,17 @@ pub struct KellyCompoundingVault {
     pub max_consecutive_losses: u32,
     /// Günlük `2x` bileşik büyüme hedef yüzdesi (`1.16` -> `+1.16%/gün`)
     pub daily_compound_target_pct: f64,
+    /// Faz 38.1: Şalterin ölçtüğü oturum başlangıç bakiyesi. Normalde gün başıyla aynıdır;
+    /// otomatik kilit açıldığında güncel kasaya taşınır ($)
+    pub session_start_equity_usd: f64,
+    /// Faz 38.1: Otomatik kilit açma sonrası deneme modu (yarım risk, yarım zarar limiti, 2 stop)
+    pub probation_active: bool,
+    /// Faz 38.1: Volatilite Sönümlenmesiyle Akıllı Kilit Açma motoru
+    pub regime_unlock: RegimeDecayAutoUnlock,
+    /// Faz 38.2: Gerçek 2x Bileşik Büyüme Boyutlandırıcısı
+    pub compounding_sizer: TrueCompoundingSizer,
+    /// Faz 38.1: TUI'ye bir kez gösterilecek "kilit açıldı" bildirimi
+    pending_unlock_notice: bool,
 }
 
 impl Default for KellyCompoundingVault {
@@ -1089,6 +1521,11 @@ impl KellyCompoundingVault {
             daily_loss_limit_pct: 2.5,
             max_consecutive_losses: 3,
             daily_compound_target_pct: 1.16,
+            session_start_equity_usd: init,
+            probation_active: false,
+            regime_unlock: RegimeDecayAutoUnlock::new(),
+            compounding_sizer: TrueCompoundingSizer::default(),
+            pending_unlock_notice: false,
         }
     }
 
@@ -1110,10 +1547,16 @@ impl KellyCompoundingVault {
         } else {
             1.0
         };
+        let session_ratio = if self.initial_equity_usd > 0.0 {
+            self.session_start_equity_usd / self.initial_equity_usd
+        } else {
+            1.0
+        };
         self.initial_equity_usd = clean;
         self.current_equity_usd = clean * ratio;
         self.day_start_equity_usd = clean * day_ratio;
         self.high_water_mark_usd = clean * hwm_ratio;
+        self.session_start_equity_usd = clean * session_ratio;
     }
 
     /// Kasayı başlangıç sermayesine sıfırlar.
@@ -1121,10 +1564,93 @@ impl KellyCompoundingVault {
         self.current_equity_usd = self.initial_equity_usd;
         self.high_water_mark_usd = self.initial_equity_usd;
         self.day_start_equity_usd = self.initial_equity_usd;
+        self.session_start_equity_usd = self.initial_equity_usd;
         self.active_day = 1;
         self.consecutive_losses = 0;
         self.total_trades = 0;
         self.winning_trades = 0;
+        self.probation_active = false;
+        self.pending_unlock_notice = false;
+        self.regime_unlock.on_new_day();
+    }
+
+    /// Yeni işlem gününü başlatır: gün/oturum bakiyesini güncel kasaya taşır, o güne ait
+    /// şalter sayaçlarını (ardışık stop, deneme modu, otomatik açma hakkı) sıfırlar.
+    pub fn start_new_day(&mut self, day: u32) {
+        self.active_day = day.max(1);
+        self.day_start_equity_usd = self.current_equity_usd;
+        self.session_start_equity_usd = self.current_equity_usd;
+        self.consecutive_losses = 0;
+        self.probation_active = false;
+        self.pending_unlock_notice = false;
+        self.regime_unlock.on_new_day();
+    }
+
+    /// Faz 38.1: Şalterin oturum zarar limiti (deneme modunda yarıya iner).
+    pub fn effective_loss_limit_pct(&self) -> f64 {
+        if self.probation_active {
+            self.daily_loss_limit_pct * 0.5
+        } else {
+            self.daily_loss_limit_pct
+        }
+    }
+
+    /// Faz 38.1: Şalterin ardışık stop limiti (deneme modunda 1 eksik, en az 1).
+    pub fn effective_max_consecutive_losses(&self) -> u32 {
+        if self.probation_active {
+            self.max_consecutive_losses.saturating_sub(1).max(1)
+        } else {
+            self.max_consecutive_losses
+        }
+    }
+
+    /// Faz 38.1: Şalterin ölçtüğü oturum kâr/zarar yüzdesi (otomatik açmadan sonra yeni baz).
+    pub fn session_pnl_pct(&self) -> f64 {
+        if self.session_start_equity_usd <= 1e-6 {
+            return 0.0;
+        }
+        ((self.current_equity_usd - self.session_start_equity_usd) / self.session_start_equity_usd)
+            * 100.0
+    }
+
+    /// Faz 38.1: Volatilite örneğini ve rejimi işler; koşullar sağlanırsa şalter kilidini
+    /// otomatik açıp deneme moduna geçer. Kilit bu çağrıda açıldıysa `true` döner.
+    pub fn on_regime_tick(&mut self, sigma_bps: f64, regime: SpotRegimeKind, now_ms: u64) -> bool {
+        let locked = self.is_circuit_breaker_triggered();
+        if !self.regime_unlock.evaluate(sigma_bps, regime, locked, now_ms) {
+            return false;
+        }
+        // Yeni oturum bazı: zarar limiti güncel kasadan ölçülür, stop serisi sıfırlanır.
+        // HWM çekilme küçültmesi (Faz 34.2) korunur; deneme modu riski ayrıca yarıya indirir.
+        self.session_start_equity_usd = self.current_equity_usd;
+        self.consecutive_losses = 0;
+        self.probation_active = true;
+        self.pending_unlock_notice = true;
+        true
+    }
+
+    /// Faz 38.1: Bekleyen "kilit açıldı" bildirimini bir kez döndürür.
+    pub fn take_unlock_notice(&mut self) -> bool {
+        std::mem::take(&mut self.pending_unlock_notice)
+    }
+
+    /// Faz 38.2: Güncel kasaya göre 2x yörünge konumu ve gereken günlük oran.
+    pub fn compounding_snapshot(&self) -> CompoundingSizerSnapshot {
+        self.compounding_sizer.snapshot(
+            self.initial_equity_usd,
+            self.current_equity_usd,
+            self.active_day,
+            self.target_days_2x,
+            self.daily_compound_target_pct,
+        )
+    }
+
+    /// Faz 38: İşleme uygulanacak nihai risk yüzdesi:
+    /// HWM/Anti-Martingale riski (Faz 34.2) × yörünge çarpanı (Faz 38.2) × deneme modu (Faz 38.1).
+    pub fn effective_risk_pct(&self) -> f64 {
+        let pace_mult = self.compounding_snapshot().pace_risk_multiplier;
+        let probation_mult = if self.probation_active { 0.5 } else { 1.0 };
+        (self.active_risk_pct() * pace_mult * probation_mult).clamp(0.2, Self::BASE_RISK_PCT)
     }
 
     /// Üst üste 2 veya daha fazla stop yenildiği için Anti-Martingale yarı-risk (`%0.8`) modunun aktif olup olmadığını döndürür.
@@ -1203,17 +1729,21 @@ impl KellyCompoundingVault {
     }
 
     /// Faz 34.1: Günlük net zarar `-%2.5` sınırına veya üst üste 3 stopa ulaşıp ulaşmadığını döndürür.
+    /// Faz 38.1: Otomatik açma sonrası deneme modunda limitler yarı zarar / 2 stopa iner
+    /// ve zarar, açılış anındaki kasadan (oturum bazı) ölçülür.
     pub fn is_circuit_breaker_triggered(&self) -> bool {
-        self.daily_pnl_pct() <= -self.daily_loss_limit_pct
-            || self.consecutive_losses >= self.max_consecutive_losses
+        self.session_pnl_pct() <= -self.effective_loss_limit_pct()
+            || self.consecutive_losses >= self.effective_max_consecutive_losses()
     }
 
     /// Faz 34.1: Şalterin atma nedenini döndürür.
     pub fn circuit_breaker_reason_tr(&self) -> Option<&'static str> {
-        let pnl_breached = self.daily_pnl_pct() <= -self.daily_loss_limit_pct;
-        let streak_breached = self.consecutive_losses >= self.max_consecutive_losses;
+        let pnl_breached = self.session_pnl_pct() <= -self.effective_loss_limit_pct();
+        let streak_breached = self.consecutive_losses >= self.effective_max_consecutive_losses();
 
-        if pnl_breached && streak_breached {
+        if self.probation_active && (pnl_breached || streak_breached) {
+            Some("Deneme Modu Şalteri (Otomatik Açma Sonrası Yarı Limit Aşıldı)")
+        } else if pnl_breached && streak_breached {
             Some("Günlük Sert Zarar (-%2.5) ve Üst Üste 3 Stop Aşıldı")
         } else if pnl_breached {
             Some("Günlük Sert Zarar Şalteri (-%2.5 Net Zarar)")
@@ -1271,7 +1801,9 @@ impl KellyCompoundingVault {
         spread_bps: f64,
     ) -> KellySizingAllocation {
         let daily_state = self.daily_state();
-        let risk_pct = self.active_risk_pct();
+        // Faz 38.2: Risk bütçesi her çağrıda güncel net kasadan ve 2x yörünge konumundan yeniden hesaplanır.
+        let pace_snapshot = self.compounding_snapshot();
+        let risk_pct = self.effective_risk_pct();
         let risk_budget_usd = self.current_equity_usd * (risk_pct / 100.0);
         let safe_stop_bps = stop_distance_bps.max(5.0);
         let stop_fraction = safe_stop_bps / 10_000.0;
@@ -1333,6 +1865,10 @@ impl KellyCompoundingVault {
             fee_erosion_pct,
             execution_mode,
             daily_state,
+            compounding_pace: pace_snapshot.pace,
+            pace_risk_multiplier: pace_snapshot.pace_risk_multiplier,
+            below_min_notional: daily_state != VaultDailyState::CircuitBreakerLocked
+                && position_size_usd < self.compounding_sizer.min_order_notional_usd,
         }
     }
 }
@@ -2590,6 +3126,10 @@ impl AnomalyDetector {
             buy_ratio_pct,
         };
         self.current_regime = state;
+
+        // Faz 38.1: Rejim ve mikro-volatilite sönümlendiyse günlük şalter kilidini akıllıca aç
+        self.kelly_vault
+            .on_regime_tick(book.realized_micro_volatility_bps(), kind, now_ms);
         state
     }
 
@@ -3985,6 +4525,190 @@ mod tests {
             hard_dd_vault.circuit_breaker_reason_tr(),
             Some("Günlük Sert Zarar Şalteri (-%2.5 Net Zarar)")
         );
+    }
+
+    /// 1 Hz tik akışı yardımcısı: `[from_s, to_s)` aralığında her saniye bir rejim tiki gönderir.
+    /// Kilidin açıldığı saniyeyi döndürür.
+    fn feed_regime_ticks(
+        vault: &mut KellyCompoundingVault,
+        from_s: u64,
+        to_s: u64,
+        sigma_bps: f64,
+        regime: SpotRegimeKind,
+    ) -> Option<u64> {
+        let mut unlocked_at = None;
+        for s in from_s..to_s {
+            if vault.on_regime_tick(sigma_bps, regime, s * 1_000) && unlocked_at.is_none() {
+                unlocked_at = Some(s);
+            }
+        }
+        unlocked_at
+    }
+
+    #[test]
+    fn test_regime_decay_auto_unlock_cooldown_volatility_consolidation_and_daily_quota() {
+        let mut vault = KellyCompoundingVault::new(100.0);
+        let calm = SpotRegimeKind::TwoSidedConsolidation;
+        let storm = SpotRegimeKind::VacuumCascade { side: Side::Ask };
+
+        // 1. 30 dk sakin piyasa: tarihsel medyan ~5 bps, kasa kilitsiz
+        assert_eq!(feed_regime_ticks(&mut vault, 0, 1_800, 5.0, calm), None);
+        assert_eq!(vault.regime_unlock.status(), RegimeUnlockStatus::NotLocked);
+        assert!((vault.regime_unlock.median_volatility_bps().unwrap() - 5.0).abs() < 1e-9);
+
+        // 2. Üst üste 3 stop -> kilit
+        for _ in 0..3 {
+            vault.record_trade_outcome(-0.30);
+        }
+        assert_eq!(vault.daily_state(), VaultDailyState::CircuitBreakerLocked);
+
+        // 3. Kilitten sonra 10 dk fırtına: soğuma süresinde, kilit açılmaz
+        assert_eq!(feed_regime_ticks(&mut vault, 1_800, 2_400, 15.0, storm), None);
+        assert!(matches!(
+            vault.regime_unlock.status(),
+            RegimeUnlockStatus::CoolingDown { .. }
+        ));
+        assert_eq!(vault.regime_unlock.locked_since_ms(), Some(1_800_000));
+
+        // 4. Piyasa sakinleşir: volatilite medyana döner, rejim dengeli. Piyasa 5 dk'dan uzun
+        //    süredir sakin olsa bile 30 dk soğuma (1_800s + 1_800s = 3_600s) dolmadan açılmaz.
+        let unlocked_at = feed_regime_ticks(&mut vault, 2_400, 4_000, 5.0, calm);
+        assert_eq!(unlocked_at, Some(3_600));
+        assert_eq!(vault.regime_unlock.status(), RegimeUnlockStatus::NotLocked);
+        assert!(vault.take_unlock_notice());
+        assert!(!vault.take_unlock_notice(), "Bildirim yalnızca bir kez verilmeli");
+
+        // 5. Deneme modu: stop serisi sıfır, yeni oturum bazı, risk yarıya iner, limitler sıkılaşır
+        assert_eq!(vault.daily_state(), VaultDailyState::ActiveTrading);
+        assert!(vault.probation_active);
+        assert_eq!(vault.consecutive_losses, 0);
+        assert!((vault.session_start_equity_usd - vault.current_equity_usd).abs() < 1e-9);
+        assert!((vault.effective_loss_limit_pct() - 1.25).abs() < 1e-9);
+        assert_eq!(vault.effective_max_consecutive_losses(), 2);
+        assert!(vault.effective_risk_pct() <= vault.active_risk_pct() * 0.5 + 1e-9);
+        assert_eq!(vault.regime_unlock.auto_unlocks_today, 1);
+
+        // 6. Deneme modunda 2 stop -> yeniden kilit; günlük hak kullanıldığı için bir daha açılmaz
+        vault.record_trade_outcome(-0.20);
+        vault.record_trade_outcome(-0.20);
+        assert_eq!(vault.daily_state(), VaultDailyState::CircuitBreakerLocked);
+        assert!(vault
+            .circuit_breaker_reason_tr()
+            .unwrap()
+            .contains("Deneme Modu Şalteri"));
+        assert_eq!(feed_regime_ticks(&mut vault, 4_000, 9_000, 5.0, calm), None);
+        assert_eq!(
+            vault.regime_unlock.status(),
+            RegimeUnlockStatus::DailyUnlockQuotaUsed
+        );
+
+        // 7. Yeni gün: kilit, deneme modu ve otomatik açma hakkı sıfırlanır
+        vault.start_new_day(2);
+        assert_eq!(vault.daily_state(), VaultDailyState::ActiveTrading);
+        assert!(!vault.probation_active);
+        assert_eq!(vault.regime_unlock.auto_unlocks_today, 0);
+        assert_eq!(vault.active_day, 2);
+    }
+
+    #[test]
+    fn test_regime_decay_auto_unlock_blocked_by_elevated_volatility_and_unstable_regime() {
+        let calm = SpotRegimeKind::TwoSidedConsolidation;
+
+        // Volatilite medyanın %5'inden fazla üstünde kaldıkça soğuma bitse de kilit açılmaz
+        let mut vault = KellyCompoundingVault::new(100.0);
+        feed_regime_ticks(&mut vault, 0, 1_800, 5.0, calm);
+        vault.record_trade_outcome(-2.60);
+        assert_eq!(vault.daily_state(), VaultDailyState::CircuitBreakerLocked);
+        assert_eq!(feed_regime_ticks(&mut vault, 1_800, 5_400, 9.0, calm), None);
+        assert!(matches!(
+            vault.regime_unlock.status(),
+            RegimeUnlockStatus::VolatilityElevated { .. }
+        ));
+
+        // Volatilite normal ama rejim dengeli değil (Ani Derinlik Çökmesi) -> açılmaz
+        let mut thin_vault = KellyCompoundingVault::new(100.0);
+        feed_regime_ticks(&mut thin_vault, 0, 1_800, 5.0, calm);
+        thin_vault.record_trade_outcome(-2.60);
+        let thin = SpotRegimeKind::FlashThinning { depth_ratio_pct: 20 };
+        assert_eq!(feed_regime_ticks(&mut thin_vault, 1_800, 5_400, 5.0, thin), None);
+
+        // Dengeli rejim 5 dk sürmeden bozulursa sayaç sıfırlanır
+        assert_eq!(feed_regime_ticks(&mut thin_vault, 5_400, 5_640, 5.0, calm), None);
+        assert!(matches!(
+            thin_vault.regime_unlock.status(),
+            RegimeUnlockStatus::AwaitingConsolidation { .. }
+        ));
+        assert_eq!(feed_regime_ticks(&mut thin_vault, 5_640, 5_650, 5.0, thin), None);
+        assert_eq!(feed_regime_ticks(&mut thin_vault, 5_650, 5_940, 5.0, calm), None);
+        assert_eq!(
+            feed_regime_ticks(&mut thin_vault, 5_940, 6_000, 5.0, calm),
+            Some(5_950)
+        );
+
+        // Isınmamış geçmişle (2 dk'dan az örnek) kilit açılmaz
+        let mut cold_vault = KellyCompoundingVault::new(100.0);
+        cold_vault.record_trade_outcome(-2.60);
+        cold_vault.regime_unlock.min_cooldown_ms = 0;
+        assert_eq!(feed_regime_ticks(&mut cold_vault, 0, 60, 5.0, calm), None);
+        assert!(matches!(
+            cold_vault.regime_unlock.status(),
+            RegimeUnlockStatus::WarmingUp { .. }
+        ));
+    }
+
+    #[test]
+    fn test_true_compounding_sizer_scales_with_equity_and_never_martingales() {
+        let sizer = TrueCompoundingSizer::default();
+
+        // 1. Gün 1, $100: yörüngede; 2x için gereken günlük oran 2^(1/60) - 1 = %1.162
+        let start = sizer.snapshot(100.0, 100.0, 1, 60, 1.16);
+        assert_eq!(start.pace, CompoundingPace::OnTrack);
+        assert_eq!(start.remaining_days, 60);
+        assert!((start.target_equity_usd - 200.0).abs() < 1e-9);
+        assert!((start.required_daily_rate_pct - 1.1619).abs() < 1e-3);
+        assert!((start.pace_risk_multiplier - 1.0).abs() < 1e-9);
+
+        // 2. Yörüngenin üstünde: kazanç korunur (x0.75)
+        let ahead = sizer.snapshot(100.0, 105.0, 1, 60, 1.16);
+        assert_eq!(ahead.pace, CompoundingPace::AheadOfCurve);
+        assert!((ahead.pace_risk_multiplier - 0.75).abs() < 1e-9);
+
+        // 3. Yörüngenin altında: gereken oran artar ama risk ASLA artırılmaz
+        let behind = sizer.snapshot(100.0, 95.0, 10, 60, 1.16);
+        assert_eq!(behind.pace, CompoundingPace::BehindCurve);
+        assert!((behind.pace_risk_multiplier - 1.0).abs() < 1e-9);
+        assert!(behind.required_daily_rate_pct > start.required_daily_rate_pct);
+        assert_eq!(behind.remaining_days, 51);
+
+        // 4. 2x hedefi tamamlandı: risk yarıya iner, gereken oran sıfır
+        let done = sizer.snapshot(100.0, 201.0, 40, 60, 1.16);
+        assert_eq!(done.pace, CompoundingPace::TargetReached);
+        assert!((done.pace_risk_multiplier - 0.5).abs() < 1e-9);
+        assert!(done.required_daily_rate_pct.abs() < 1e-9);
+
+        // 5. Risk bütçesi sabit dolar değil, güncel kasayla bileşik büyür:
+        //    Gün 31'de yörüngedeki kasa (~$141) aynı stop için ~1.41x risk bütçesi alır.
+        let day1 = KellyCompoundingVault::new(100.0);
+        let mut day31 = KellyCompoundingVault::new(100.0);
+        day31.current_equity_usd = day31.target_equity_for_day(30);
+        day31.high_water_mark_usd = day31.current_equity_usd;
+        day31.start_new_day(31);
+        let a = day1.evaluate_position_sizing(80.0, 2.5, 68_000.0, true, 1.0);
+        let b = day31.evaluate_position_sizing(80.0, 2.5, 68_000.0, true, 1.0);
+        assert_eq!(b.compounding_pace, CompoundingPace::OnTrack);
+        let growth = day31.current_equity_usd / 100.0;
+        assert!((b.risk_budget_usd / a.risk_budget_usd - growth).abs() < 1e-6);
+        assert!((b.position_size_usd / a.position_size_usd - growth).abs() < 1e-6);
+
+        // 6. Küçük kasa + derin çekilme + geniş stop: $10 minimum emrin altında kalır,
+        //    sabit tabanla şişirilmez; işaretlenir.
+        let mut tiny = KellyCompoundingVault::new(10.0);
+        tiny.record_trade_outcome(-0.5); // %5 çekilme -> risk %0.2 tabanına iner
+        tiny.start_new_day(2); // günlük şalteri temizle, HWM çekilmesi kalsın
+        let tiny_alloc = tiny.evaluate_position_sizing(500.0, 2.5, 68_000.0, true, 1.0);
+        assert!(tiny_alloc.position_size_usd < 10.0);
+        assert!(tiny_alloc.below_min_notional);
+        assert!(!a.below_min_notional);
     }
 
     #[test]
