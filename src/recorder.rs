@@ -30,6 +30,8 @@ const COMPOUNDING_JOURNAL_HEADER: &str = "timestamp,day,exchange,symbol,directio
 /// Faz 25: Parçalı Kâr Kilitleyen (`%50 TP1 + Breakeven`) İşlem Biletinin yaşam döngüsü aşaması (`[g]`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SniperTicketStage {
+    /// Faz 31: Limit emir tahtaya iletildi, L2 FIFO kuyruğunda önündeki hacmin erimesi bekleniyor.
+    PendingLimitQueue,
     /// 1. Kademe: Pozisyonun `%100`'ü açık, `TP1` (`1.5R - 2.0R`) kuyruk korumalı dolumu bekleniyor.
     Stage1FullPosition,
     /// 2. Kademe: `TP1`'de `%50` net kâr cebimize kilitlendi; kalan `%50`'nin stopu `Giriş + Komisyon (Tam Risk-Free Breakeven)` noktasına çekildi!
@@ -41,6 +43,9 @@ pub enum SniperTicketStage {
 impl SniperTicketStage {
     pub fn label_tr(&self) -> &'static str {
         match self {
+            SniperTicketStage::PendingLimitQueue => {
+                "⏳ L2 KUYRUKTA BEKLİYOR — Önündeki Hacmin Erimesi Bekleniyor"
+            }
             SniperTicketStage::Stage1FullPosition => {
                 "1. KADEME (%100 AÇIK) — TP1 (%50 Kâr Kilidi) Bekleniyor"
             }
@@ -63,6 +68,10 @@ pub enum TicketCloseReason {
     InitialStopLossHit,
     /// Kullanıcı tarafından `[g]` ekranından manuel kapatıldı.
     ManualClose,
+    /// Faz 31: Limit emir kuyrukta beklerken fiyat dolmadan sekti (>= 8.0 bps); kaçan fırsat olarak kapatıldı (FOMO veto).
+    UnfilledMissedMove,
+    /// Faz 31: Dolum sonrası 500 ms içinde tahta desteği %70+ çöktü; aleyhte seçilim tahliyesiyle başabaşta çıkıldı.
+    AdverseSelectionEvacuation,
 }
 
 impl TicketCloseReason {
@@ -72,6 +81,8 @@ impl TicketCloseReason {
             TicketCloseReason::Tp1LockedThenBreakevenStop => "TP1_LOCKED_BREAKEVEN_SAVED",
             TicketCloseReason::InitialStopLossHit => "INITIAL_STOP_LOSS",
             TicketCloseReason::ManualClose => "MANUAL_CLOSE",
+            TicketCloseReason::UnfilledMissedMove => "UNFILLED_MISSED_MOVE",
+            TicketCloseReason::AdverseSelectionEvacuation => "ADVERSE_SELECTION_EVACUATION",
         }
     }
 
@@ -83,6 +94,175 @@ impl TicketCloseReason {
             }
             TicketCloseReason::InitialStopLossHit => "🛑 İLK STOP-LOSS (Kontrollü Risk)",
             TicketCloseReason::ManualClose => "✋ MANUEL KAPANIŞ",
+            TicketCloseReason::UnfilledMissedMove => "🚫 DOLMADI (Fırsat Kaçtı / FOMO Veto)",
+            TicketCloseReason::AdverseSelectionEvacuation => {
+                "🛡️ ALK TAHLİYESİ (500ms Tahta Çöküşü / Breakeven)"
+            }
+        }
+    }
+}
+
+/// Faz 31: L2 Limit emrin FIFO kuyruk durumu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum QueueOrderStatus {
+    /// Limit emir sırada bekliyor; önündeki hacim henüz erimedi.
+    PendingInQueue,
+    /// Önündeki kuyruk hacmi agresif işlemlerle tamamen eritildi ve emir doldu.
+    Filled,
+    /// Emir dolmadan fiyat kademeden >= 8.0 bps sekti; emir iptal edildi (FOMO kovalama vetosu).
+    UnfilledMissedMove,
+    /// Dolum sonrası 500 ms içinde destek derinliği %70+ çöktü; başabaşta tahliye edildi.
+    EvacuatedAdverseSelection,
+}
+
+impl QueueOrderStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            QueueOrderStatus::PendingInQueue => "PENDING_IN_QUEUE",
+            QueueOrderStatus::Filled => "FILLED",
+            QueueOrderStatus::UnfilledMissedMove => "UNFILLED_MISSED_MOVE",
+            QueueOrderStatus::EvacuatedAdverseSelection => "EVACUATED_ADVERSE_SELECTION",
+        }
+    }
+}
+
+/// Faz 31: L2 FIFO Kuyruk Takip Simülatörü ve Aleyhte Seçilim (Adverse Selection) Kalkanı.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct QueuePositionTracker {
+    pub direction: Side,
+    pub entry_price: f64,
+    pub initial_queue_ahead_usd: f64,
+    pub remaining_queue_ahead_usd: f64,
+    pub status: QueueOrderStatus,
+    pub placed_at_ms: u64,
+    pub fill_timestamp_ms: Option<u64>,
+    pub initial_support_depth_usd: f64,
+    pub bounce_threshold_bps: f64,
+    pub adverse_window_ms: u64,
+    pub adverse_collapse_ratio: f64,
+}
+
+impl QueuePositionTracker {
+    pub fn new(direction: Side, entry_price: f64, queue_ahead_usd: f64, now_ms: u64) -> Self {
+        let initial_queue = queue_ahead_usd.max(0.0);
+        let (status, remaining, fill_ms) = if initial_queue <= 0.0 {
+            (QueueOrderStatus::Filled, 0.0, Some(now_ms))
+        } else {
+            (QueueOrderStatus::PendingInQueue, initial_queue, None)
+        };
+
+        Self {
+            direction,
+            entry_price: entry_price.max(1e-8),
+            initial_queue_ahead_usd: initial_queue,
+            remaining_queue_ahead_usd: remaining,
+            status,
+            placed_at_ms: now_ms,
+            fill_timestamp_ms: fill_ms,
+            initial_support_depth_usd: 0.0,
+            bounce_threshold_bps: 8.0,
+            adverse_window_ms: 500,
+            adverse_collapse_ratio: 0.70,
+        }
+    }
+
+    /// Önümüzdeki kuyruğun erime yüzdesi (%0.0 - %100.0).
+    pub fn queue_depletion_pct(&self) -> f64 {
+        if self.initial_queue_ahead_usd <= 0.0 {
+            100.0
+        } else {
+            ((self.initial_queue_ahead_usd - self.remaining_queue_ahead_usd)
+                / self.initial_queue_ahead_usd
+                * 100.0)
+                .clamp(0.0, 100.0)
+        }
+    }
+
+    /// Gerçekleşen piyasa işlemiyle (`trade_price`, `trade_notional_usd`) kuyruk erimesini veya sekme/kaçan fırsatı günceller.
+    pub fn on_trade(
+        &mut self,
+        trade_price: f64,
+        trade_notional_usd: f64,
+        now_ms: u64,
+    ) -> QueueOrderStatus {
+        if self.status != QueueOrderStatus::PendingInQueue {
+            return self.status;
+        }
+
+        let bounce_ratio = self.bounce_threshold_bps / 10_000.0;
+        let bounced = match self.direction {
+            Side::Bid => trade_price >= self.entry_price * (1.0 + bounce_ratio),
+            Side::Ask => trade_price <= self.entry_price * (1.0 - bounce_ratio),
+        };
+
+        if bounced {
+            self.status = QueueOrderStatus::UnfilledMissedMove;
+            return self.status;
+        }
+
+        let is_at_or_crossing_entry = match self.direction {
+            Side::Bid => trade_price <= self.entry_price,
+            Side::Ask => trade_price >= self.entry_price,
+        };
+
+        if is_at_or_crossing_entry && trade_notional_usd > 0.0 {
+            self.remaining_queue_ahead_usd =
+                (self.remaining_queue_ahead_usd - trade_notional_usd).max(0.0);
+            if self.remaining_queue_ahead_usd <= 0.0 {
+                self.status = QueueOrderStatus::Filled;
+                self.fill_timestamp_ms = Some(now_ms);
+            }
+        }
+
+        self.status
+    }
+
+    /// Dolum gerçekleştikten sonraki ilk `adverse_window_ms` (varsayılan 500 ms) içinde tahtada
+    /// destek derinliğinin `%70` veya daha fazla çöküp çökmediğini kontrol eder.
+    pub fn check_adverse_selection(
+        &mut self,
+        current_support_depth_usd: f64,
+        now_ms: u64,
+    ) -> bool {
+        if self.status != QueueOrderStatus::Filled {
+            return false;
+        }
+        let Some(fill_ms) = self.fill_timestamp_ms else {
+            return false;
+        };
+
+        if now_ms <= fill_ms.saturating_add(self.adverse_window_ms) {
+            if self.initial_support_depth_usd > 0.0
+                && current_support_depth_usd
+                    <= self.initial_support_depth_usd * (1.0 - self.adverse_collapse_ratio)
+            {
+                self.status = QueueOrderStatus::EvacuatedAdverseSelection;
+                return true;
+            }
+        }
+
+        false
+    }
+
+    /// UI ve panellerde gösterilecek durum rozeti.
+    pub fn badge_str(&self) -> String {
+        match self.status {
+            QueueOrderStatus::PendingInQueue => format!(
+                "⏳ SIRA: %{:.1} eridi (${:.0} / ${:.0} kaldı)",
+                self.queue_depletion_pct(),
+                self.remaining_queue_ahead_usd,
+                self.initial_queue_ahead_usd
+            ),
+            QueueOrderStatus::Filled => "⚡ DOLDU (Kuyruk Tükendi)".to_string(),
+            QueueOrderStatus::UnfilledMissedMove => format!(
+                "🚫 DOLMADI / KAÇAN FIRSAT (Fiyat >= {:.1} bps sekti)",
+                self.bounce_threshold_bps
+            ),
+            QueueOrderStatus::EvacuatedAdverseSelection => format!(
+                "🛡️ ALK TAHLİYESİ ({}ms içinde tahta %{:.0} çöktü)",
+                self.adverse_window_ms,
+                self.adverse_collapse_ratio * 100.0
+            ),
         }
     }
 }
@@ -161,6 +341,8 @@ pub struct GuidedSniperTicket {
     /// Limit emrin gerçekten dolduğunu doğrulayan iğne koruması (`bps`, varsayılan `2.5 bps`)
     pub fill_buffer_bps: f64,
     pub stage: SniperTicketStage,
+    /// Faz 31: L2 Kuyruk ve Aleyhte Seçilim Takipçisi
+    pub queue_tracker: Option<QueuePositionTracker>,
     /// 1. Kademede (`TP1`) realize edilip cebimize kilitlenen `%50` net kâr (`USD`)
     pub tp1_realized_net_usd: f64,
     /// 2. Kademede (`TP2` veya Breakeven/Stop) kalan `%50`'den realize edilen net PnL (`USD`)
@@ -207,12 +389,32 @@ impl GuidedSniperTicket {
             roundtrip_fee_bps: roundtrip_fee_bps.max(2.0),
             fill_buffer_bps: 2.5,
             stage: SniperTicketStage::Stage1FullPosition,
+            queue_tracker: None,
             tp1_realized_net_usd: 0.0,
             tp2_realized_net_usd: 0.0,
             last_mark_price: safe_entry,
             opened_at_ms: now_ms,
             close_reason: None,
         }
+    }
+
+    /// Faz 31: L2 Limit emir için önünde bekleyen kuyruk hacmini (`queue_ahead_usd`) ve destek derinliğini tanımlar.
+    pub fn with_queue_ahead(
+        mut self,
+        queue_ahead_usd: f64,
+        initial_support_depth_usd: f64,
+        now_ms: u64,
+    ) -> Self {
+        let mut tracker =
+            QueuePositionTracker::new(self.direction, self.entry_price, queue_ahead_usd, now_ms);
+        tracker.initial_support_depth_usd = initial_support_depth_usd;
+        if tracker.status == QueueOrderStatus::Filled {
+            self.stage = SniperTicketStage::Stage1FullPosition;
+        } else {
+            self.stage = SniperTicketStage::PendingLimitQueue;
+        }
+        self.queue_tracker = Some(tracker);
+        self
     }
 
     /// Faz 21 `SniperTradePlan` üzerinden doğrudan işlem bileti başlatır.
@@ -285,6 +487,71 @@ impl GuidedSniperTicket {
         }
     }
 
+    /// Faz 31: Canlı işlem akışı (`trade_price`, `trade_notional_usd`, `current_support_depth_usd`, `now_ms`) ile bilet durumunu günceller:
+    /// - `PendingLimitQueue`: Önündeki hacim erimeden fiyat sekerse (`>= 8.0 bps`) `UnfilledMissedMove` ile kapatılır.
+    /// - `PendingLimitQueue`: Kuyruk bittiğinde pozisyon açılır (`Stage1FullPosition`).
+    /// - `Stage1FullPosition`: İlk 500 ms içinde tahta desteği %70+ çökerse `AdverseSelectionEvacuation` ile başabaşta kapatılır.
+    /// - Diğer durumlarda normal Stop-Loss ve TP1 / TP2 seviyeleri işletilir.
+    pub fn on_trade_tick(
+        &mut self,
+        trade_price: f64,
+        trade_notional_usd: f64,
+        current_support_depth_usd: f64,
+        now_ms: u64,
+    ) -> Option<TicketCloseReason> {
+        if !trade_price.is_finite() || trade_price <= 0.0 || self.stage == SniperTicketStage::Closed {
+            return None;
+        }
+        self.last_mark_price = trade_price;
+
+        if self.stage == SniperTicketStage::PendingLimitQueue {
+            if let Some(tracker) = self.queue_tracker.as_mut() {
+                let status = tracker.on_trade(trade_price, trade_notional_usd, now_ms);
+                match status {
+                    QueueOrderStatus::UnfilledMissedMove => {
+                        self.tp1_realized_net_usd = 0.0;
+                        self.tp2_realized_net_usd = 0.0;
+                        self.remaining_fraction = 0.0;
+                        self.stage = SniperTicketStage::Closed;
+                        self.close_reason = Some(TicketCloseReason::UnfilledMissedMove);
+                        return self.close_reason;
+                    }
+                    QueueOrderStatus::Filled => {
+                        if tracker.initial_support_depth_usd <= 0.0 {
+                            tracker.initial_support_depth_usd = current_support_depth_usd;
+                        }
+                        self.stage = SniperTicketStage::Stage1FullPosition;
+                    }
+                    QueueOrderStatus::PendingInQueue => {
+                        return None;
+                    }
+                    QueueOrderStatus::EvacuatedAdverseSelection => {
+                        // Pending durumundan doğrudan buraya geçilmez
+                    }
+                }
+            } else {
+                self.stage = SniperTicketStage::Stage1FullPosition;
+            }
+        }
+
+        if self.stage == SniperTicketStage::Stage1FullPosition {
+            // Faz 31.2: Aleyhte Seçilim Kalkanı (500 ms içinde destek derinliği %70+ çökerse)
+            if let Some(tracker) = self.queue_tracker.as_mut() {
+                if tracker.check_adverse_selection(current_support_depth_usd, now_ms) {
+                    let fee_ratio = self.roundtrip_fee_bps / 10_000.0;
+                    self.tp1_realized_net_usd = 0.0;
+                    self.tp2_realized_net_usd = -self.position_size_usd * fee_ratio;
+                    self.remaining_fraction = 0.0;
+                    self.stage = SniperTicketStage::Closed;
+                    self.close_reason = Some(TicketCloseReason::AdverseSelectionEvacuation);
+                    return self.close_reason;
+                }
+            }
+        }
+
+        self.evaluate_price_levels(trade_price)
+    }
+
     /// Canlı işlem fiyatını (`mark_price`) değerlendirir:
     /// - 1. Kademede `TP1` kuyruk korumalı tetik geçildiyse pozisyonun `%50`'sini net kârla kapatır
     ///   ve kalan `%50`'nin stopunu `Giriş + Komisyon (Tam Risk-Free Breakeven)` seviyesine çeker.
@@ -292,11 +559,11 @@ impl GuidedSniperTicket {
     ///   `TP2` geçilirse kalan `%50` de `TP2` kârıyla kapatılır.
     /// - Pozisyon tamamen kapandıysa `Some(TicketCloseReason)` döndürür.
     pub fn on_price_tick(&mut self, mark_price: f64) -> Option<TicketCloseReason> {
-        if !mark_price.is_finite() || mark_price <= 0.0 || self.stage == SniperTicketStage::Closed {
-            return None;
-        }
-        self.last_mark_price = mark_price;
+        self.on_trade_tick(mark_price, 0.0, 0.0, 0)
+    }
 
+    /// Kademeli SL ve TP tetik kontrollerini çalıştırır.
+    fn evaluate_price_levels(&mut self, mark_price: f64) -> Option<TicketCloseReason> {
         if self.stage == SniperTicketStage::Stage1FullPosition {
             // 1. Önce İlk Stop-Loss kontrolü
             let hit_initial_sl = match self.direction {
@@ -759,7 +1026,10 @@ impl AnomalyRecorder {
         let equity_before_usd = vault.current_equity_usd;
         let total_net_pnl_usd = ticket.total_net_pnl_usd();
 
-        vault.record_trade_outcome(total_net_pnl_usd);
+        // Faz 31: Dolmadan seken kaçan fırsatlar (UnfilledMissedMove) kasanın kazanma/kayıp istatistiklerini kirletmez!
+        if close_reason != TicketCloseReason::UnfilledMissedMove {
+            vault.record_trade_outcome(total_net_pnl_usd);
+        }
 
         let equity_after_usd = vault.current_equity_usd;
         let growth_pct = vault.total_growth_pct();
@@ -799,12 +1069,16 @@ impl AnomalyRecorder {
         Ok(entry)
     }
 
-    /// Faz 25: Canlı fiyat (`mark_price`) ile aktif işlem biletini günceller;
+    /// Faz 31: Canlı işlem akışı (`trade_price`, `trade_notional_usd`, `current_support_depth_usd`, `now_ms`)
+    /// ile aktif işlem biletinin kuyruk ve fiyat durumunu günceller;
     /// pozisyon kapandıysa otomatik olarak kasaya ve `logs/compounding_journal.csv` günlüğüne işler.
-    pub fn on_price_tick_ticket(
+    pub fn on_trade_tick_ticket(
         &mut self,
         symbol: &str,
-        mark_price: f64,
+        trade_price: f64,
+        trade_notional_usd: f64,
+        current_support_depth_usd: f64,
+        now_ms: u64,
         vault: &mut KellyCompoundingVault,
         timestamp: &str,
     ) -> Option<CompoundingJournalEntry> {
@@ -812,7 +1086,14 @@ impl AnomalyRecorder {
             if !ticket.symbol.eq_ignore_ascii_case(symbol) {
                 return None;
             }
-            ticket.on_price_tick(mark_price).is_some()
+            ticket
+                .on_trade_tick(
+                    trade_price,
+                    trade_notional_usd,
+                    current_support_depth_usd,
+                    now_ms,
+                )
+                .is_some()
         } else {
             false
         };
@@ -825,6 +1106,18 @@ impl AnomalyRecorder {
             }
         }
         None
+    }
+
+    /// Faz 25: Canlı fiyat (`mark_price`) ile aktif işlem biletini günceller;
+    /// pozisyon kapandıysa otomatik olarak kasaya ve `logs/compounding_journal.csv` günlüğüne işler.
+    pub fn on_price_tick_ticket(
+        &mut self,
+        symbol: &str,
+        mark_price: f64,
+        vault: &mut KellyCompoundingVault,
+        timestamp: &str,
+    ) -> Option<CompoundingJournalEntry> {
+        self.on_trade_tick_ticket(symbol, mark_price, 0.0, 0.0, 0, vault, timestamp)
     }
 
     fn append_compounding_journal(&self, entry: &CompoundingJournalEntry) -> Result<()> {
@@ -1109,6 +1402,133 @@ mod tests {
         assert!(journal_csv.contains("TP1_LOCKED_BREAKEVEN_SAVED"));
 
         let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_queue_position_tracker_fifo_depletion_and_unfilled_missed_move() {
+        let mut tracker = QueuePositionTracker::new(Side::Bid, 68_000.0, 15_000.0, 1_000);
+        assert_eq!(tracker.status, QueueOrderStatus::PendingInQueue);
+        assert_eq!(tracker.remaining_queue_ahead_usd, 15_000.0);
+        assert_eq!(tracker.queue_depletion_pct(), 0.0);
+
+        // 1. Kısmi erime: 5.000$ trade gelir, 10.000$ kalır (%33.3 erime)
+        let status = tracker.on_trade(68_000.0, 5_000.0, 1_100);
+        assert_eq!(status, QueueOrderStatus::PendingInQueue);
+        assert_eq!(tracker.remaining_queue_ahead_usd, 10_000.0);
+        assert!((tracker.queue_depletion_pct() - 33.333).abs() < 0.1);
+        assert!(tracker.badge_str().contains("33.3"));
+
+        // 2. Tam erime: 10.000$ trade gelir, sıra tamamen biter ve DOLAR!
+        let status = tracker.on_trade(67_999.0, 10_000.0, 1_200);
+        assert_eq!(status, QueueOrderStatus::Filled);
+        assert_eq!(tracker.remaining_queue_ahead_usd, 0.0);
+        assert_eq!(tracker.queue_depletion_pct(), 100.0);
+        assert_eq!(tracker.fill_timestamp_ms, Some(1_200));
+        assert!(tracker.badge_str().contains("DOLDU"));
+
+        // 3. Sekme / Kaçan Fırsat Testi: Emir dolmadan fiyat >= 8.0 bps sekerse FOMO iptali
+        let mut bounce_tracker = QueuePositionTracker::new(Side::Bid, 68_000.0, 20_000.0, 2_000);
+        // Sadece 5.000$ erir
+        bounce_tracker.on_trade(68_000.0, 5_000.0, 2_100);
+        assert_eq!(bounce_tracker.status, QueueOrderStatus::PendingInQueue);
+
+        // Fiyat 68,060.0'a fırlar (8.82 bps > 8.0 bps)
+        let status = bounce_tracker.on_trade(68_060.0, 10_000.0, 2_200);
+        assert_eq!(status, QueueOrderStatus::UnfilledMissedMove);
+        assert!(bounce_tracker.badge_str().contains("DOLMADI"));
+    }
+
+    #[test]
+    fn test_adverse_selection_evacuation_within_500ms_window() {
+        let mut ticket = GuidedSniperTicket::new(
+            "BINANCE",
+            "BTCUSDT",
+            Side::Bid,
+            68_000.0,
+            67_800.0,
+            68_400.0,
+            68_800.0,
+            300.0,
+            7.0,
+            1_000,
+        )
+        .with_queue_ahead(10_000.0, 100_000.0, 1_000);
+
+        assert_eq!(ticket.stage, SniperTicketStage::PendingLimitQueue);
+
+        // t=1,100ms: 10.000$ trade ile emir dolar!
+        let reason = ticket.on_trade_tick(68_000.0, 10_000.0, 100_000.0, 1_100);
+        assert_eq!(reason, None);
+        assert_eq!(ticket.stage, SniperTicketStage::Stage1FullPosition);
+
+        // t=1,300ms (dolumdan 200ms sonra, < 500ms penceresi):
+        // Tahtadaki destek derinliği 100.000$'dan 25.000$'a çöker (%75 çöküş >= %70 eşiği)!
+        let evac_reason = ticket.on_trade_tick(68_000.0, 1_000.0, 25_000.0, 1_300);
+        assert_eq!(
+            evac_reason,
+            Some(TicketCloseReason::AdverseSelectionEvacuation)
+        );
+        assert_eq!(ticket.stage, SniperTicketStage::Closed);
+        // Zarar sadece komisyon çizik maliyetidir (-0.21$), tam stop kaybı (-0.88$+) DEĞİLDİR!
+        assert!(ticket.total_net_pnl_usd() < 0.0);
+        assert!(ticket.total_net_pnl_usd() > -0.50);
+
+        // Pencere sonrası (>500ms) tahta çöküşünün ALK tahliyesini tetiklemediğini doğrula
+        let mut ticket2 = GuidedSniperTicket::new(
+            "BINANCE",
+            "BTCUSDT",
+            Side::Bid,
+            68_000.0,
+            67_800.0,
+            68_400.0,
+            68_800.0,
+            300.0,
+            7.0,
+            1_000,
+        )
+        .with_queue_ahead(5_000.0, 100_000.0, 1_000);
+
+        ticket2.on_trade_tick(68_000.0, 5_000.0, 100_000.0, 1_050);
+        assert_eq!(ticket2.stage, SniperTicketStage::Stage1FullPosition);
+
+        // t=1,600ms (dolumdan 550ms sonra > 500ms penceresi)
+        let post_window_reason = ticket2.on_trade_tick(68_010.0, 2_000.0, 10_000.0, 1_600);
+        assert_eq!(post_window_reason, None);
+        assert_eq!(ticket2.stage, SniperTicketStage::Stage1FullPosition);
+    }
+
+    #[test]
+    fn test_unfilled_missed_move_preserves_compounding_vault() {
+        let mut recorder = AnomalyRecorder::new();
+        let mut vault = KellyCompoundingVault::new(100.0);
+
+        let mut ticket = GuidedSniperTicket::new(
+            "BINANCE",
+            "BTCUSDT",
+            Side::Bid,
+            68_000.0,
+            67_800.0,
+            68_400.0,
+            68_800.0,
+            300.0,
+            7.0,
+            1_000,
+        )
+        .with_queue_ahead(10_000.0, 50_000.0, 1_000);
+
+        // Fiyat dolmadan yukarı kaçar (68,060 >= 8 bps)
+        let reason = ticket.on_trade_tick(68_060.0, 2_000.0, 50_000.0, 1_050);
+        assert_eq!(reason, Some(TicketCloseReason::UnfilledMissedMove));
+        assert_eq!(ticket.total_net_pnl_usd(), 0.0);
+
+        let entry = recorder
+            .finalize_closed_ticket(&ticket, &mut vault, "12:00:00")
+            .unwrap();
+
+        assert_eq!(entry.close_reason, TicketCloseReason::UnfilledMissedMove);
+        assert_eq!(entry.total_net_pnl_usd, 0.0);
+        assert_eq!(vault.current_equity_usd, 100.0);
+        assert_eq!(vault.total_trades, 0, "Dolmayan emir işlem sayısını artırmamalı!");
     }
 }
 
