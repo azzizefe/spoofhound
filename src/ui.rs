@@ -22,7 +22,7 @@ use crate::{
     orderbook::{BookSide, LeadLagRadar, MarketBias, OrderBook},
     recorder::{
         calculate_2x_compound_progress_pct, format_compounding_curve_banner, AnomalyRecorder,
-        GuidedSniperTicket, SniperTicketStage, TicketCloseReason,
+        GuidedSniperTicket, QueueOrderStatus, SniperTicketStage, TicketCloseReason,
     },
     tjr::TjrEngine,
 };
@@ -672,9 +672,27 @@ impl AppState {
 
                     self.tjr.record_signal(signal);
                 }
-                if let Some(entry) = self.recorder.on_price_tick_ticket(
+                let current_support_depth = match self.recorder.active_ticket.as_ref().map(|t| t.direction) {
+                    Some(crate::detector::Side::Bid) => self
+                        .orderbook
+                        .top_bids(5, f64::MAX)
+                        .iter()
+                        .map(|l| l.notional_usd)
+                        .sum::<f64>(),
+                    Some(crate::detector::Side::Ask) => self
+                        .orderbook
+                        .top_asks(5, f64::MAX)
+                        .iter()
+                        .map(|l| l.notional_usd)
+                        .sum::<f64>(),
+                    None => 0.0,
+                };
+                if let Some(entry) = self.recorder.on_trade_tick_ticket(
                     &sym_str,
                     price,
+                    trade_notional_usd,
+                    current_support_depth,
+                    effective_ms,
                     &mut self.detector.kelly_vault,
                     timestamp_label,
                 ) {
@@ -772,13 +790,42 @@ impl AppState {
             )
         };
 
+        let book_side = match ticket.direction {
+            crate::detector::Side::Bid => BookSide::Bid,
+            crate::detector::Side::Ask => BookSide::Ask,
+        };
+        let visible_qty = self.orderbook.visible_quantity(book_side, ticket.entry_price);
+        let queue_ahead_usd = visible_qty * ticket.entry_price;
+        let support_depth = match ticket.direction {
+            crate::detector::Side::Bid => self
+                .orderbook
+                .top_bids(5, f64::MAX)
+                .iter()
+                .map(|l| l.notional_usd)
+                .sum::<f64>(),
+            crate::detector::Side::Ask => self
+                .orderbook
+                .top_asks(5, f64::MAX)
+                .iter()
+                .map(|l| l.notional_usd)
+                .sum::<f64>(),
+        };
+        let ticket = ticket.with_queue_ahead(queue_ahead_usd, support_depth, now_ms);
+
+        let queue_info = if ticket.stage == SniperTicketStage::PendingLimitQueue {
+            format!(" │ ⏳ L2 Kuyruk: ${:.0}", queue_ahead_usd)
+        } else {
+            String::new()
+        };
+
         self.status_message = format!(
-            "🎫 Parçalı Kâr Bilet Başlatıldı ({} {}): Giriş ${} │ TP1 (%50): ${} │ TP2: ${}",
+            "🎫 Parçalı Kâr Bilet Başlatıldı ({} {}): Giriş ${} │ TP1 (%50): ${} │ TP2: ${}{}",
             ticket.symbol,
             ticket.direction.as_str(),
             format_price_with_commas(ticket.entry_price),
             format_price_with_commas(ticket.tp1_price),
             format_price_with_commas(ticket.tp2_price),
+            queue_info,
         );
         self.recorder.active_ticket = Some(ticket);
     }
@@ -3036,6 +3083,7 @@ fn render_sniper_ticket_modal(frame: &mut Frame, area: Rect, app: &AppState) {
             "🔴 SHORT (SATIŞ)"
         };
         let stage_color = match ticket.stage {
+            SniperTicketStage::PendingLimitQueue => Color::LightMagenta,
             SniperTicketStage::Stage1FullPosition => Color::Yellow,
             SniperTicketStage::Stage2ScaleOutBreakeven => Color::LightGreen,
             SniperTicketStage::Closed => Color::LightCyan,
@@ -3049,6 +3097,23 @@ fn render_sniper_ticket_modal(frame: &mut Frame, area: Rect, app: &AppState) {
                     .add_modifier(Modifier::BOLD),
             ),
         ]));
+        if let Some(tracker) = &ticket.queue_tracker {
+            let tracker_color = match tracker.status {
+                QueueOrderStatus::PendingInQueue => Color::LightMagenta,
+                QueueOrderStatus::Filled => Color::LightGreen,
+                QueueOrderStatus::UnfilledMissedMove => Color::LightRed,
+                QueueOrderStatus::EvacuatedAdverseSelection => Color::LightYellow,
+            };
+            lines.push(Line::from(vec![
+                Span::styled("   • L2 Kuyruk / ALK:   ", Style::default().fg(Color::Gray)),
+                Span::styled(
+                    tracker.badge_str(),
+                    Style::default()
+                        .fg(tracker_color)
+                        .add_modifier(Modifier::BOLD),
+                ),
+            ]));
+        }
         lines.push(Line::from(vec![
             Span::styled("   • Parite & Boyut:    ", Style::default().fg(Color::Gray)),
             Span::styled(
