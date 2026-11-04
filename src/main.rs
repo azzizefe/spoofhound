@@ -1,11 +1,3 @@
-pub mod config;
-pub mod detector;
-pub mod network;
-pub mod orderbook;
-pub mod recorder;
-pub mod tjr;
-pub mod ui;
-
 use std::{io, time::Duration};
 
 use anyhow::Result;
@@ -17,10 +9,10 @@ use crossterm::{
 use ratatui::{backend::CrosstermBackend, Terminal};
 use tokio::sync::{mpsc, watch};
 
-use crate::{
+use spoofhound::{
     config::{AppConfig, StreamTarget},
     detector::AnomalyDetector,
-    network::MarketEvent,
+    network::{self, MarketEvent},
     recorder::DEFAULT_JSONL_LOG_PATH,
     ui::{current_epoch_ms, render_ui, AppState},
 };

@@ -537,12 +537,12 @@ Sübjektif ve 1m/5m mum kapanışını bekleyen gecikmeli grafik çizimleri yeri
 ## 🖥️ Faz 30: "Trafik Işığı" Taktik HUD Paneli (`[y]` Kısayolu) & Uçtan Uca Doğrulama
 > **⚠️ Acımasız Kuant Eleştirisi (Metin Kalabalığı & Analiz Felci Kusuru):**
 > *Ekrana 6 satır teknik yazı dökmek canlı işlem anında trader'ı "Analysis Paralysis"e (karar verememe kilitlenmesine) sokar. Yazıyı okuyana kadar giriş fiyatı uçar gider!*
-- [ ] **30.1. TJR Taktik Trafik Işığı HUD Paneli (`ui.rs` - `[y]` Kısayolu):**
+- [x] **30.1. TJR Taktik Trafik Işığı HUD Paneli (`ui.rs` - `[y]` Kısayolu):**
   - 1 saniyede karar verdiren renkli 3 aşamalı durum rozeti:
     - 🟢 **3/3 ONAYLI (GİRİŞE HAZIR):** `[ 🟢 TJR LONG: $68,100 │ SL: $67,980 │ TP: $68,450 (R:R 1:2.9) │ Skor: %84 ]`
     - 🟡 **EMİLİM BEKLENİYOR:** Sadece sweep var, CVD teyitsiz (Erken girme!).
     - 🔴 **TUZAK VETOSU:** Breakout veya VacuumCascade modu aktif (Ters işlem açma!).
-- [ ] **30.2. Uçtan Uca Simülasyon Testleri (`tests/tjr_tests.rs`):**
+- [x] **30.2. Uçtan Uca Simülasyon Testleri (`tests/tjr_tests.rs`):**
   - Sweep, CVD Absorpsiyonu, FVG retest ve Delta Reversal aşamalarını kapsayan en az 6 yeni simülasyon birim testi.
 
 > **💡 Bu İyileştirme Ne Sağlar?**
