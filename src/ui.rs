@@ -599,7 +599,6 @@ impl AppState {
                     );
                 }
                 // Faz 26 & 27: TJR Likidite havuzları seans tepe/dip ve sweep takibi + Rejim korumalı CVD/OBI Kırılım Ayrıştırıcı
-                let trade_notional_usd = price * quantity;
                 if let Some(swept_pool) = self.tjr.on_trade_tick(price, trade_notional_usd, effective_ms) {
                     let obi = self.orderbook.calculate_obi(self.config.obi_depth);
                     let cvd_ratio = self.orderbook.cvd.rolling_60s_ratio(effective_ms);
