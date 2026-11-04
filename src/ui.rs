@@ -526,6 +526,9 @@ impl AppState {
                     .session_vwap
                     .on_trade(price, quantity, effective_ms);
                 self.detector.shadow_alpha.on_price_tick(price, effective_ms);
+                // Faz 29: Alt-saniyelik mikro delta akışını besle
+                let is_taker_buy = !is_buyer_maker;
+                self.tjr.micro_delta.on_trade(is_taker_buy, trade_notional_usd, effective_ms);
                 let spread_bps = self.current_spread_bps();
 
                 let resting_side = if is_buyer_maker {
@@ -580,6 +583,21 @@ impl AppState {
                         retested_fvg.consequent_encroachment
                     );
                 }
+                // Faz 29: Milisaniyelik Karşı İtme (Delta Reversal) & Düşük Stoplu MSS Kontrolü
+                let sigma_bps = self.orderbook.realized_micro_volatility_bps();
+                if let Some(setup) = self.tjr.evaluate_delta_reversal_mss(price, sigma_bps, effective_ms) {
+                    self.status_message = format!(
+                        "🎯 TJR DÜŞÜK STOPLU MSS [{}]: Giriş: ${:.2} │ SL: ${:.2} │ TP: ${:.2} │ R:R 1:{:.1}",
+                        match setup.direction() {
+                            crate::detector::Side::Bid => "LONG",
+                            crate::detector::Side::Ask => "SHORT",
+                        },
+                        setup.entry_price(),
+                        setup.stop_loss(),
+                        setup.target_price(),
+                        setup.r_multiple()
+                    );
+                }
                 // Faz 26 & 27: TJR Likidite havuzları seans tepe/dip ve sweep takibi + Rejim korumalı CVD/OBI Kırılım Ayrıştırıcı
                 let trade_notional_usd = price * quantity;
                 if let Some(swept_pool) = self.tjr.on_trade_tick(price, trade_notional_usd, effective_ms) {
@@ -606,6 +624,15 @@ impl AppState {
 
                     match signal.classification {
                         crate::tjr::TjrBreakoutClassification::LiquiditySweepTrap => {
+                            self.tjr.arm_pending_sweep(
+                                swept_pool.kind,
+                                swept_pool.center_price,
+                                price,
+                                signal.direction,
+                                signal.absorption_usd,
+                                signal.confidence_score,
+                                effective_ms,
+                            );
                             self.status_message = format!(
                                 "🎯 TJR TUZAK DÖNÜŞÜ [{}]: {} süpürüldü! | Güven: %{} | Emilim: ${:.0}K",
                                 match signal.direction {

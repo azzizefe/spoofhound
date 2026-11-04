@@ -1,3 +1,5 @@
+use std::collections::VecDeque;
+
 use crate::{
     detector::{Side, SpotRegimeKind},
     orderbook::{LiquidityClusters, OrderBook},
@@ -315,6 +317,177 @@ impl OrderBookFvg {
     }
 }
 
+/// Faz 29.2: TJR Kurulum Modelleri (High-Conviction TJR Setup Kinds).
+#[derive(Debug, Clone, PartialEq)]
+pub enum TjrSetupKind {
+    /// Seans dibi / EQL süpürüldü + alıcı absorpsiyonu + yukarı Delta Reversal + FVG/Direnç hedefi
+    BullishSweepAndLong {
+        swept_level: f64,
+        swept_extreme: f64,
+        entry_price: f64,
+        stop_loss: f64,
+        target_price: f64,
+        r_multiple: f64,
+        absorption_usd: f64,
+        micro_delta_usd: f64,
+        timestamp_ms: u64,
+    },
+    /// Seans tepesi / EQH süpürüldü + satıcı absorpsiyonu + aşağı Delta Reversal + FVG/Destek hedefi
+    BearishSweepAndShort {
+        swept_level: f64,
+        swept_extreme: f64,
+        entry_price: f64,
+        stop_loss: f64,
+        target_price: f64,
+        r_multiple: f64,
+        absorption_usd: f64,
+        micro_delta_usd: f64,
+        timestamp_ms: u64,
+    },
+}
+
+impl TjrSetupKind {
+    pub fn direction(&self) -> Side {
+        match self {
+            TjrSetupKind::BullishSweepAndLong { .. } => Side::Bid,
+            TjrSetupKind::BearishSweepAndShort { .. } => Side::Ask,
+        }
+    }
+
+    pub fn entry_price(&self) -> f64 {
+        match self {
+            TjrSetupKind::BullishSweepAndLong { entry_price, .. }
+            | TjrSetupKind::BearishSweepAndShort { entry_price, .. } => *entry_price,
+        }
+    }
+
+    pub fn stop_loss(&self) -> f64 {
+        match self {
+            TjrSetupKind::BullishSweepAndLong { stop_loss, .. }
+            | TjrSetupKind::BearishSweepAndShort { stop_loss, .. } => *stop_loss,
+        }
+    }
+
+    pub fn target_price(&self) -> f64 {
+        match self {
+            TjrSetupKind::BullishSweepAndLong { target_price, .. }
+            | TjrSetupKind::BearishSweepAndShort { target_price, .. } => *target_price,
+        }
+    }
+
+    pub fn r_multiple(&self) -> f64 {
+        match self {
+            TjrSetupKind::BullishSweepAndLong { r_multiple, .. }
+            | TjrSetupKind::BearishSweepAndShort { r_multiple, .. } => *r_multiple,
+        }
+    }
+
+    pub fn is_high_rr(&self) -> bool {
+        self.r_multiple() >= 2.5
+    }
+
+    pub fn label_tr(&self) -> &'static str {
+        match self {
+            TjrSetupKind::BullishSweepAndLong { .. } => "🟢 Bullish Sweep & Long (Dip Dönüşü)",
+            TjrSetupKind::BearishSweepAndShort { .. } => "🔴 Bearish Sweep & Short (Tepe Dönüşü)",
+        }
+    }
+}
+
+/// Faz 29.1: Sweep gerçekleştikten sonra alt-saniyelik Delta Reversal ve Mikro-MSS bekleyen bağlam.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PendingSweepContext {
+    pub swept_kind: LiquidityLevelKind,
+    pub swept_center_price: f64,
+    pub sweep_extreme_price: f64,
+    pub side: Side,
+    pub swept_at_ms: u64,
+    pub absorption_usd: f64,
+    pub confidence_score: u8,
+}
+
+/// Faz 29.1: Son 3 saniyelik (`3000 ms`) mikro alıcı/satıcı dengesini izleyen alt-saniyelik takipçi.
+#[derive(Debug, Clone)]
+pub struct MicroDeltaTracker {
+    trades: VecDeque<(u64, bool, f64)>, // (timestamp_ms, is_buy, notional_usd)
+}
+
+impl Default for MicroDeltaTracker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MicroDeltaTracker {
+    pub fn new() -> Self {
+        Self {
+            trades: VecDeque::with_capacity(500),
+        }
+    }
+
+    pub fn on_trade(&mut self, is_buy: bool, notional_usd: f64, now_ms: u64) {
+        if notional_usd <= 0.0 {
+            return;
+        }
+        self.trades.push_back((now_ms, is_buy, notional_usd));
+        self.prune(now_ms);
+    }
+
+    pub fn prune(&mut self, now_ms: u64) {
+        let cutoff = now_ms.saturating_sub(3_000);
+        while let Some(&(ts, _, _)) = self.trades.front() {
+            if ts < cutoff {
+                self.trades.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+
+    /// Son 3 saniyedeki net deltayı (`buy_usd - sell_usd`) döndürür.
+    pub fn net_delta_usd(&self, now_ms: u64) -> f64 {
+        let cutoff = now_ms.saturating_sub(3_000);
+        let mut buy_sum = 0.0;
+        let mut sell_sum = 0.0;
+        for &(ts, is_buy, notional) in &self.trades {
+            if ts >= cutoff {
+                if is_buy {
+                    buy_sum += notional;
+                } else {
+                    sell_sum += notional;
+                }
+            }
+        }
+        buy_sum - sell_sum
+    }
+
+    /// Son 3 saniyedeki alıcı hacim oranını (%0..100) döndürür.
+    pub fn buy_ratio_pct(&self, now_ms: u64) -> f64 {
+        let cutoff = now_ms.saturating_sub(3_000);
+        let mut buy_sum = 0.0;
+        let mut sell_sum = 0.0;
+        for &(ts, is_buy, notional) in &self.trades {
+            if ts >= cutoff {
+                if is_buy {
+                    buy_sum += notional;
+                } else {
+                    sell_sum += notional;
+                }
+            }
+        }
+        let total = buy_sum + sell_sum;
+        if total <= 1e-6 {
+            50.0
+        } else {
+            (buy_sum / total) * 100.0
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.trades.clear();
+    }
+}
+
 /// Faz 26: İzole Gözlemci (Observer) Mimarili TJR & Smart Money Concepts Motoru (`TjrEngine`).
 ///
 /// Mevcut `network.rs` veya `orderbook.rs` sıcak yoluna (hot-path) sıfır tahsisli maliyet getirir;
@@ -344,6 +517,14 @@ pub struct TjrEngine {
     pub active_fvgs: Vec<OrderBookFvg>,
     /// Artımlı FVG ID sayacı
     pub next_fvg_id: u64,
+    /// Faz 29.1: Alt-saniyelik (3000 ms) mikro delta akış takipçisi
+    pub micro_delta: MicroDeltaTracker,
+    /// Faz 29.1: Sweep sonrası mikro-reversal bekleyen potansiyel kurulum bağlamı
+    pub pending_sweep_setup: Option<PendingSweepContext>,
+    /// Faz 29.2: En son teyit edilen yüksek R:R TJR kurulumu
+    pub last_confirmed_setup: Option<TjrSetupKind>,
+    /// Faz 29.2: TJR kurulum geçmişi (maksimum 32 adet)
+    pub setup_history: Vec<TjrSetupKind>,
 }
 
 impl Default for TjrEngine {
@@ -367,6 +548,10 @@ impl TjrEngine {
             signal_history: Vec::with_capacity(32),
             active_fvgs: Vec::with_capacity(16),
             next_fvg_id: 0,
+            micro_delta: MicroDeltaTracker::new(),
+            pending_sweep_setup: None,
+            last_confirmed_setup: None,
+            setup_history: Vec::with_capacity(32),
         }
     }
 
@@ -742,10 +927,197 @@ impl TjrEngine {
             String::new()
         };
 
+        let setup_str = if let Some(setup) = &self.last_confirmed_setup {
+            format!(
+                " │ 🎯 TJR MSS: {} @ ${:.2} (SL: ${:.2} │ TP: ${:.2} │ R:R 1:{:.1})",
+                match setup {
+                    TjrSetupKind::BullishSweepAndLong { .. } => "LONG",
+                    TjrSetupKind::BearishSweepAndShort { .. } => "SHORT",
+                },
+                setup.entry_price(),
+                setup.stop_loss(),
+                setup.target_price(),
+                setup.r_multiple()
+            )
+        } else {
+            String::new()
+        };
+
         format!(
-            "🏛️ TJR Likidite: {} Havuz │ {} │ {}{}{}",
-            unswept_count, above_str, below_str, signal_str, fvg_str
+            "🏛️ TJR Likidite: {} Havuz │ {} │ {}{}{}{}",
+            unswept_count, above_str, below_str, signal_str, fvg_str, setup_str
         )
+    }
+
+    /// Faz 29.1: Bir likidite tuzağı sweep'i gerçekleştiğinde potansiyel MSS için kurulumu kurar (arm eder).
+    pub fn arm_pending_sweep(
+        &mut self,
+        swept_kind: LiquidityLevelKind,
+        swept_center_price: f64,
+        sweep_extreme_price: f64,
+        side: Side,
+        absorption_usd: f64,
+        confidence_score: u8,
+        now_ms: u64,
+    ) {
+        self.pending_sweep_setup = Some(PendingSweepContext {
+            swept_kind,
+            swept_center_price,
+            sweep_extreme_price,
+            side,
+            swept_at_ms: now_ms,
+            absorption_usd,
+            confidence_score,
+        });
+    }
+
+    /// Faz 29.1: Mikro-Kademe Karşı İtme (Sub-Second Delta Reversal) & Düşük Stoplu MSS Kontrolü.
+    ///
+    /// Fiyatın 1 dakikalık uzak swing desteğini kırmasını beklemek yerine,
+    /// L2 tahtasında ilk 3 kademede karşıt agresif emirlerin bastığı ve fiyatın fitil ucundan döndüğü anda
+    /// dar stoplu ve $R:R \ge 1:2.0$ (tercihen $\ge 2.5$) oranlı erken giriş (`TjrSetupKind`) üretir.
+    pub fn evaluate_delta_reversal_mss(
+        &mut self,
+        current_price: f64,
+        realized_sigma_bps: f64,
+        now_ms: u64,
+    ) -> Option<TjrSetupKind> {
+        let pending = self.pending_sweep_setup.clone()?;
+
+        // 10 saniyeden uzun süre reaksiyon gelmezse zaman aşımına uğrat
+        if now_ms.saturating_sub(pending.swept_at_ms) > 10_000 {
+            self.pending_sweep_setup = None;
+            return None;
+        }
+
+        let sigma = realized_sigma_bps.clamp(3.0, 30.0);
+        let buffer_pct = (sigma * 1.5) / 10_000.0;
+
+        match pending.side {
+            Side::Bid => {
+                // Dip Sweep'i (Boğa Dönüşü Beklentisi)
+                if current_price < pending.sweep_extreme_price {
+                    if let Some(p) = self.pending_sweep_setup.as_mut() {
+                        p.sweep_extreme_price = current_price;
+                    }
+                    return None;
+                }
+
+                let bounce_bps = ((current_price - pending.sweep_extreme_price) / pending.sweep_extreme_price) * 10_000.0;
+                let micro_delta = self.micro_delta.net_delta_usd(now_ms);
+                let buy_pct = self.micro_delta.buy_ratio_pct(now_ms);
+
+                if bounce_bps >= 2.0 && (buy_pct >= 60.0 || micro_delta > 15_000.0) {
+                    let entry_price = current_price;
+                    let stop_loss = pending.sweep_extreme_price * (1.0 - buffer_pct);
+                    let stop_distance = (entry_price - stop_loss).max(1e-6);
+
+                    let target_price = if let Some(fvg) = self.nearest_active_fvg(entry_price) {
+                        if fvg.consequent_encroachment > entry_price {
+                            fvg.consequent_encroachment
+                        } else {
+                            self.nearest_unswept_pools(entry_price)
+                                .0
+                                .map(|p| p.center_price)
+                                .unwrap_or(entry_price + stop_distance * 3.0)
+                        }
+                    } else {
+                        self.nearest_unswept_pools(entry_price)
+                            .0
+                            .map(|p| p.center_price)
+                            .unwrap_or(entry_price + stop_distance * 3.0)
+                    };
+
+                    let reward_distance = (target_price - entry_price).max(0.0);
+                    let r_multiple = reward_distance / stop_distance;
+
+                    if r_multiple >= 2.0 {
+                        let setup = TjrSetupKind::BullishSweepAndLong {
+                            swept_level: pending.swept_center_price,
+                            swept_extreme: pending.sweep_extreme_price,
+                            entry_price,
+                            stop_loss,
+                            target_price,
+                            r_multiple,
+                            absorption_usd: pending.absorption_usd,
+                            micro_delta_usd: micro_delta,
+                            timestamp_ms: now_ms,
+                        };
+
+                        self.last_confirmed_setup = Some(setup.clone());
+                        if self.setup_history.len() >= 32 {
+                            self.setup_history.remove(0);
+                        }
+                        self.setup_history.push(setup.clone());
+                        self.pending_sweep_setup = None;
+                        return Some(setup);
+                    }
+                }
+            }
+            Side::Ask => {
+                // Tepe Sweep'i (Ayı Dönüşü Beklentisi)
+                if current_price > pending.sweep_extreme_price {
+                    if let Some(p) = self.pending_sweep_setup.as_mut() {
+                        p.sweep_extreme_price = current_price;
+                    }
+                    return None;
+                }
+
+                let drop_bps = ((pending.sweep_extreme_price - current_price) / pending.sweep_extreme_price) * 10_000.0;
+                let micro_delta = self.micro_delta.net_delta_usd(now_ms);
+                let buy_pct = self.micro_delta.buy_ratio_pct(now_ms);
+                let sell_pct = 100.0 - buy_pct;
+
+                if drop_bps >= 2.0 && (sell_pct >= 60.0 || micro_delta < -15_000.0) {
+                    let entry_price = current_price;
+                    let stop_loss = pending.sweep_extreme_price * (1.0 + buffer_pct);
+                    let stop_distance = (stop_loss - entry_price).max(1e-6);
+
+                    let target_price = if let Some(fvg) = self.nearest_active_fvg(entry_price) {
+                        if fvg.consequent_encroachment < entry_price {
+                            fvg.consequent_encroachment
+                        } else {
+                            self.nearest_unswept_pools(entry_price)
+                                .1
+                                .map(|p| p.center_price)
+                                .unwrap_or(entry_price - stop_distance * 3.0)
+                        }
+                    } else {
+                        self.nearest_unswept_pools(entry_price)
+                            .1
+                            .map(|p| p.center_price)
+                            .unwrap_or(entry_price - stop_distance * 3.0)
+                    };
+
+                    let reward_distance = (entry_price - target_price).max(0.0);
+                    let r_multiple = reward_distance / stop_distance;
+
+                    if r_multiple >= 2.0 {
+                        let setup = TjrSetupKind::BearishSweepAndShort {
+                            swept_level: pending.swept_center_price,
+                            swept_extreme: pending.sweep_extreme_price,
+                            entry_price,
+                            stop_loss,
+                            target_price,
+                            r_multiple,
+                            absorption_usd: pending.absorption_usd,
+                            micro_delta_usd: micro_delta,
+                            timestamp_ms: now_ms,
+                        };
+
+                        self.last_confirmed_setup = Some(setup.clone());
+                        if self.setup_history.len() >= 32 {
+                            self.setup_history.remove(0);
+                        }
+                        self.setup_history.push(setup.clone());
+                        self.pending_sweep_setup = None;
+                        return Some(setup);
+                    }
+                }
+            }
+        }
+
+        None
     }
 
     /// Faz 28.1: Balina piyasa baskınında (`Whale Market Sweep`) aniden sıfırlanan kademelerden
@@ -898,6 +1270,10 @@ impl TjrEngine {
         self.signal_history.clear();
         self.active_fvgs.clear();
         self.next_fvg_id = 0;
+        self.pending_sweep_setup = None;
+        self.last_confirmed_setup = None;
+        self.setup_history.clear();
+        self.micro_delta.clear();
     }
 }
 
@@ -1182,5 +1558,89 @@ mod tests {
         // Terk edilen boşluk retest tetiklememeli
         let retest = engine.on_price_tick_fvgs(68_040.0, 37_000);
         assert!(retest.is_none());
+    }
+
+    #[test]
+    fn test_micro_delta_tracker_calculation_and_prune() {
+        let mut tracker = MicroDeltaTracker::new();
+        tracker.on_trade(true, 50_000.0, 1_000);
+        tracker.on_trade(true, 30_000.0, 1_500);
+        tracker.on_trade(false, 20_000.0, 2_000);
+
+        assert_eq!(tracker.net_delta_usd(2_500), 60_000.0);
+        assert_eq!(tracker.buy_ratio_pct(2_500), 80.0);
+
+        // 3 saniyeden eski işlemler budanmalı
+        tracker.on_trade(false, 10_000.0, 5_000);
+        assert_eq!(tracker.net_delta_usd(5_500), -10_000.0);
+        assert_eq!(tracker.buy_ratio_pct(5_500), 0.0);
+    }
+
+    #[test]
+    fn test_delta_reversal_mss_bullish_sweep_and_long() {
+        let mut engine = TjrEngine::new(16);
+        // Yukarıda direnç havuzu ekle
+        engine.add_or_update_pool(67_500.0, 10.0, 200_000.0, LiquidityLevelKind::EqualHighs);
+
+        // Dip sweep'i arm et (EQL sweep, extreme 66_980.0)
+        engine.arm_pending_sweep(
+            LiquidityLevelKind::EqualLows,
+            67_000.0,
+            66_980.0,
+            Side::Bid,
+            250_000.0,
+            85,
+            1_000,
+        );
+
+        // Alıcı mikro delta akışı besle
+        engine.micro_delta.on_trade(true, 40_000.0, 1_500);
+        engine.micro_delta.on_trade(true, 30_000.0, 1_800);
+
+        // Fiyat dipten yukarı döndü (67_010.0, +4.4 bps bounce)
+        let setup = engine.evaluate_delta_reversal_mss(67_010.0, 8.0, 2_000);
+        assert!(setup.is_some());
+        let setup = setup.unwrap();
+        assert_eq!(setup.direction(), Side::Bid);
+        assert!(setup.is_high_rr());
+        assert!(setup.r_multiple() >= 2.5);
+        assert!(setup.stop_loss() < 66_980.0);
+        assert_eq!(setup.target_price(), 67_500.0);
+
+        let badge = engine.summary_badge(67_010.0);
+        assert!(badge.contains("TJR MSS"));
+        assert!(badge.contains("LONG"));
+    }
+
+    #[test]
+    fn test_delta_reversal_mss_bearish_sweep_and_short() {
+        let mut engine = TjrEngine::new(16);
+        // Aşağıda destek havuzu ekle
+        engine.add_or_update_pool(68_000.0, 10.0, 200_000.0, LiquidityLevelKind::EqualLows);
+
+        // Tepe sweep'i arm et (EQH sweep, extreme 68_520.0)
+        engine.arm_pending_sweep(
+            LiquidityLevelKind::EqualHighs,
+            68_500.0,
+            68_520.0,
+            Side::Ask,
+            300_000.0,
+            90,
+            1_000,
+        );
+
+        // Satıcı mikro delta akışı besle
+        engine.micro_delta.on_trade(false, 50_000.0, 1_500);
+        engine.micro_delta.on_trade(false, 30_000.0, 1_800);
+
+        // Fiyat tepeden aşağı döndü (68_490.0, -4.3 bps drop)
+        let setup = engine.evaluate_delta_reversal_mss(68_490.0, 8.0, 2_000);
+        assert!(setup.is_some());
+        let setup = setup.unwrap();
+        assert_eq!(setup.direction(), Side::Ask);
+        assert!(setup.is_high_rr());
+        assert!(setup.r_multiple() >= 2.5);
+        assert!(setup.stop_loss() > 68_520.0);
+        assert_eq!(setup.target_price(), 68_000.0);
     }
 }
