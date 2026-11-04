@@ -203,6 +203,12 @@ pub enum MarketEvent {
     },
     /// Faz 24: Arka plan çoklu parite FOMO korumalı Pre-Pump & RVOL tarayıcı güncellemesi (`[m]`)
     PrePumpRadarUpdate(Vec<PrePumpRadarCandidate>),
+    /// Faz 37.2: Binance USDⓈ-M vadeli fonlama oranı (8 saatlik) ve bir sonraki ödeme zamanı
+    FundingRate {
+        symbol: String,
+        funding_rate: f64,
+        next_funding_time_ms: Option<u64>,
+    },
     /// Bağlantı durumu bilgisi
     Status(String),
 }
@@ -1280,6 +1286,89 @@ async fn run_pre_pump_scanner_poller(
     }
 }
 
+/// Faz 37.2: Binance `premiumIndex` yanıtından 8 saatlik fonlama oranını ve bir sonraki ödeme zamanını ayrıştırır.
+/// Binance sayıları metin olarak döndürür (`"lastFundingRate": "0.00010000"`).
+pub fn parse_binance_premium_index(json: &Value) -> Option<(f64, Option<u64>)> {
+    let rate = json
+        .get("lastFundingRate")
+        .and_then(|v| match v {
+            Value::String(s) => s.trim().parse::<f64>().ok(),
+            Value::Number(n) => n.as_f64(),
+            _ => None,
+        })
+        .filter(|r| r.is_finite())?;
+    let next_funding_time_ms = json
+        .get("nextFundingTime")
+        .and_then(|v| match v {
+            Value::String(s) => s.trim().parse::<u64>().ok(),
+            Value::Number(n) => n.as_u64(),
+            _ => None,
+        })
+        .filter(|&t| t > 0);
+    Some((rate, next_funding_time_ms))
+}
+
+/// Faz 37.2: Fonlama oranı sorgusu için sembolü ayraçlardan (`-`, `/`, `_`) arındırıp normalize eder.
+pub fn normalize_funding_symbol(symbol: &str) -> String {
+    symbol
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect::<String>()
+        .to_ascii_uppercase()
+}
+
+/// Faz 37.2: Aktif sembolün Binance USDⓈ-M vadeli fonlama oranını çeker (API anahtarı gerekmez).
+/// Sembolü Binance FAPI'ye iletmeden önce ayraç karakterlerini (`-`, `/`, `_`) temizler.
+/// Sembolün vadeli kontratı yoksa `None` döner.
+async fn fetch_binance_funding_rate(client: &Client, symbol: &str) -> Option<(f64, Option<u64>)> {
+    let clean_symbol = normalize_funding_symbol(symbol);
+    if clean_symbol.is_empty() {
+        return None;
+    }
+    let resp = client
+        .get("https://fapi.binance.com/fapi/v1/premiumIndex")
+        .query(&[("symbol", clean_symbol)])
+        .timeout(Duration::from_millis(2_500))
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let json: Value = resp.json().await.ok()?;
+    parse_binance_premium_index(&json)
+}
+
+/// Faz 37.2: Aktif sembolün fonlama oranını 60 saniyede bir ve sembol değişiminde hemen yenileyen görev.
+async fn run_funding_rate_poller(
+    http_client: Client,
+    mut target_rx: watch::Receiver<StreamTarget>,
+    event_tx: mpsc::Sender<MarketEvent>,
+) {
+    let mut interval = tokio::time::interval(Duration::from_secs(60));
+    loop {
+        tokio::select! {
+            _ = interval.tick() => {}
+            changed = target_rx.changed() => {
+                if changed.is_err() {
+                    break;
+                }
+                interval.reset();
+            }
+        }
+        let symbol = target_rx.borrow().symbol.clone();
+        if let Some((funding_rate, next_funding_time_ms)) =
+            fetch_binance_funding_rate(&http_client, &symbol).await
+        {
+            let _ = event_tx.try_send(MarketEvent::FundingRate {
+                symbol,
+                funding_rate,
+                next_funding_time_ms,
+            });
+        }
+    }
+}
+
 /// Çoklu Borsa (`Binance`, `Bybit`, `OKX`, `Coinbase`) WebSocket ve REST veri akışını yöneten ana asenkron görev döngüsü.
 pub async fn run_market_stream(
     mut target_rx: watch::Receiver<StreamTarget>,
@@ -1304,6 +1393,14 @@ pub async fn run_market_stream(
     let scanner_event_tx = event_tx.clone();
     let scanner_handle = tokio::spawn(async move {
         run_pre_pump_scanner_poller(scanner_client, scanner_target_rx, scanner_event_tx).await;
+    });
+
+    // Faz 37.2: Vadeli fonlama oranı takipçisini başlat
+    let funding_client = http_client.clone();
+    let funding_target_rx = target_rx.clone();
+    let funding_event_tx = event_tx.clone();
+    let funding_handle = tokio::spawn(async move {
+        run_funding_rate_poller(funding_client, funding_target_rx, funding_event_tx).await;
     });
 
     let mut endpoint_idx = 0usize;
@@ -1382,6 +1479,7 @@ pub async fn run_market_stream(
 
     bbo_handle.abort();
     scanner_handle.abort();
+    funding_handle.abort();
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1677,6 +1775,39 @@ async fn stream_multi_exchange_symbol(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_normalize_funding_symbol_strips_delimiters() {
+        assert_eq!(normalize_funding_symbol("BTC-USDT"), "BTCUSDT");
+        assert_eq!(normalize_funding_symbol("eth/usdt"), "ETHUSDT");
+        assert_eq!(normalize_funding_symbol("sol_usdc"), "SOLUSDC");
+        assert_eq!(normalize_funding_symbol("BTCUSDT"), "BTCUSDT");
+        assert_eq!(normalize_funding_symbol("---"), "");
+    }
+
+    #[test]
+    fn test_parse_binance_premium_index_funding_rate() {
+        // Binance sayıları metin olarak döndürür
+        let json: Value = serde_json::from_str(
+            r#"{"symbol":"BTCUSDT","markPrice":"68000.10","lastFundingRate":"0.00010000","nextFundingTime":1730736000000,"time":1730730000000}"#,
+        )
+        .unwrap();
+        let (rate, next) = parse_binance_premium_index(&json).expect("geçerli yanıt");
+        assert!((rate - 0.0001).abs() < 1e-12);
+        assert_eq!(next, Some(1_730_736_000_000));
+
+        // Negatif oran ve sayı biçimi de kabul edilir; sıfır ödeme zamanı yok sayılır
+        let json: Value =
+            serde_json::from_str(r#"{"lastFundingRate":-0.0005,"nextFundingTime":0}"#).unwrap();
+        let (rate, next) = parse_binance_premium_index(&json).unwrap();
+        assert!((rate + 0.0005).abs() < 1e-12);
+        assert_eq!(next, None);
+
+        // Vadeli kontratı olmayan sembol için hata yanıtı
+        let json: Value =
+            serde_json::from_str(r#"{"code":-1121,"msg":"Invalid symbol."}"#).unwrap();
+        assert!(parse_binance_premium_index(&json).is_none());
+    }
 
     #[test]
     fn test_parse_ws_depth_update_combined_stream() {

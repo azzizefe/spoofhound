@@ -449,6 +449,9 @@ fn test_simulation_pre_trade_net_rr_gate_and_realized_vwap_slippage() {
         tp1_price: 68_200.0,
         tp2_price: 68_300.0,
         net_rr: 1.45,
+        expected_stop_slippage_bps: 6.0,
+        funding_drag_bps: 0.0,
+        expected_hold_ms: 0,
         armor_wall_price: Some(68_000.0),
         armor_wall_age_ms: 15_000,
         opposing_wall_price: Some(68_310.0),
@@ -770,4 +773,108 @@ fn test_simulation_matching_engine_timestamp_alignment_and_basis_normalization()
             "NTP drift ve Baz normalizasyonu False Negative vetosunu önlemeli!"
         );
     }
+}
+
+/// Faz 37: Kaskad Likidasyon Kayması & Fonlama Maliyeti Amortismanı Simülasyonu
+/// - Fonlama oranı yalnızca aktif sembol için işlenir.
+/// - Fonlama net kârı eziyorsa işlem bileti hiç açılmaz.
+/// - Açık biletin stopu 10 kademelik şelalenin arkasından dolar; aleyhte rejimde kayıp büyür.
+#[test]
+fn test_simulation_cascade_stop_run_and_funding_drag_veto() {
+    use spoofhound::{
+        config::AppConfig,
+        detector::{ConfluenceBreakdown, SniperPlanStatus, SniperTradePlan},
+        network::MarketEvent,
+        orderbook::PriceLevel,
+        recorder::{GuidedSniperTicket, TicketCloseReason},
+        ui::AppState,
+    };
+
+    let mut app = AppState::new(AppConfig::default());
+    // Test gerçek logs/ klasörüne yazmasın
+    app.recorder.enabled = false;
+    let symbol = app.config.symbol.clone();
+
+    // 1. Başka sembolün fonlama verisi yok sayılır, aktif sembolünki işlenir
+    app.handle_market_event(
+        MarketEvent::FundingRate {
+            symbol: "DOGEUSDT_OTHER".to_string(),
+            funding_rate: 0.01,
+            next_funding_time_ms: None,
+        },
+        1_000,
+        "12:00:01.000",
+    );
+    assert!(app.detector.funding_drag.fresh_rate(1_000).is_none());
+    app.handle_market_event(
+        MarketEvent::FundingRate {
+            symbol: symbol.clone(),
+            funding_rate: 0.003,
+            next_funding_time_ms: Some(1_000 + 3_600_000),
+        },
+        1_000,
+        "12:00:01.000",
+    );
+    assert_eq!(app.detector.funding_drag.fresh_rate(1_000), Some(0.003));
+
+    // 2. Fonlama vetosu yemiş plan: bilet açılmamalı
+    app.detector.active_sniper_plan = Some(SniperTradePlan {
+        direction: Side::Bid,
+        score: 90,
+        breakdown: ConfluenceBreakdown {
+            manipulation_pts: 30,
+            flow_pts: 25,
+            fortress_pts: 20,
+            lead_lag_pts: 15,
+            regime_pts: 0,
+        },
+        status: SniperPlanStatus::VetoedFundingDrag,
+        entry_price: 68_000.0,
+        stop_loss_price: 67_850.0,
+        stop_distance_bps: 22.0,
+        sigma_micro_bps: 4.0,
+        tp1_price: 68_200.0,
+        tp2_price: 68_700.0,
+        net_rr: 2.4,
+        expected_stop_slippage_bps: 6.0,
+        funding_drag_bps: 30.0,
+        expected_hold_ms: 6 * 3_600_000,
+        armor_wall_price: Some(68_000.0),
+        armor_wall_age_ms: 15_000,
+        opposing_wall_price: Some(68_710.0),
+        updated_at_ms: 1_000,
+    });
+    app.launch_guided_sniper_ticket(1_000);
+    assert!(app.recorder.active_ticket.is_none());
+    assert!(app.status_message.contains("[Fonlama Maliyeti]"));
+
+    // 3. Şelale altında stop: normal rejim vs aleyhte satış baskını
+    let stop_bids: Vec<PriceLevel> = (0..10)
+        .map(|i| {
+            let price = 67_850.0 - 5.0 * i as f64;
+            PriceLevel {
+                price,
+                quantity: 1_000.0 / price,
+                notional_usd: 1_000.0,
+                is_whale_wall: false,
+            }
+        })
+        .collect();
+    let run_stop = |intensity: f64| {
+        let mut ticket = GuidedSniperTicket::new(
+            "BINANCE", "BTCUSDT", Side::Bid, 68_000.0, 67_850.0, 68_200.0, 68_700.0, 300.0, 7.0,
+            1_000,
+        );
+        ticket.cascade_model.intensity = intensity;
+        let reason = ticket.on_trade_tick_with_depth(67_850.0, 50.0, 0.0, 1_100, &stop_bids);
+        assert_eq!(reason, Some(TicketCloseReason::InitialStopLossHit));
+        ticket
+    };
+    let normal = run_stop(1.0);
+    let hostile = run_stop(2.0);
+    // Normal: ilk 3 kademe şelaleye gider, emir 67,835'ten dolar (~2.2 bps)
+    assert!((normal.last_realized_slippage_bps - 15.0 / 67_850.0 * 10_000.0).abs() < 1e-6);
+    // Aleyhte baskın: 6 kademe şelaleye gider, emir 67,820'den dolar (~4.4 bps)
+    assert!((hostile.last_realized_slippage_bps - 30.0 / 67_850.0 * 10_000.0).abs() < 1e-6);
+    assert!(hostile.tp2_realized_net_usd < normal.tp2_realized_net_usd);
 }

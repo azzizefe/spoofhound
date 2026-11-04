@@ -623,9 +623,9 @@ Sübjektif ve 1m/5m mum kapanışını bekleyen gecikmeli grafik çizimleri yeri
 
 ## 🌊 Faz 37: Kaskad Likidasyon Kayması & Fonlama Maliyeti Amortismanı
 > **⚠️ Kuant Kusuru:** *Stop anında oluşan perakende tasfiye şelalesini (Cascade Stop Run) ve vadeli işlemlerde saatlik fonlama oranının (Funding Drag) kârı eritmesini yok saymak.*
-- [ ] **37.1. Kaskad Likidasyon Kayma Çarpanı (`CascadeSlippageMultiplier`):**
+- [x] **37.1. Kaskad Likidasyon Kayma Çarpanı (`CascadeSlippageMultiplier`):**
   - Stop seviyesindeki yoğunlukta sadece ilk 3 kademeyi değil, stop yığılmasının yaratacağı 10 kademelik şelale boşalmasını simüle eden dinamik kayma modeli.
-- [ ] **37.2. Saatlik Fonlama Maliyeti Amortismanı (`FundingDragDeduction`):**
+- [x] **37.2. Saatlik Fonlama Maliyeti Amortismanı (`FundingDragDeduction`):**
   - 8 saatlik fonlama maliyetini (`Funding Rate`) beklenen pozisyon tutma süresine göre net $R:R$ hesabından peşinen düşme; net kârı eziyorsa işlemi baştan engelleme.
 
 ---
