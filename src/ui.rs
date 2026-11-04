@@ -688,7 +688,8 @@ impl AppState {
 
                     self.tjr.record_signal(signal);
                 }
-                let current_support_depth = match self.recorder.active_ticket.as_ref().map(|t| t.direction) {
+                let ticket_direction = self.recorder.active_ticket.as_ref().map(|t| t.direction);
+                let current_support_depth = match ticket_direction {
                     Some(crate::detector::Side::Bid) => self
                         .orderbook
                         .top_bids(5, f64::MAX)
@@ -703,12 +704,18 @@ impl AppState {
                         .sum::<f64>(),
                     None => 0.0,
                 };
-                if let Some(entry) = self.recorder.on_trade_tick_ticket(
+                let exit_levels = match ticket_direction {
+                    Some(crate::detector::Side::Bid) => self.orderbook.top_bids(3, f64::MAX),
+                    Some(crate::detector::Side::Ask) => self.orderbook.top_asks(3, f64::MAX),
+                    None => Vec::new(),
+                };
+                if let Some(entry) = self.recorder.on_trade_tick_ticket_with_depth(
                     &sym_str,
                     price,
                     trade_notional_usd,
                     current_support_depth,
                     effective_ms,
+                    &exit_levels,
                     &mut self.detector.kelly_vault,
                     timestamp_label,
                 ) {
@@ -767,6 +774,13 @@ impl AppState {
         let spread_bps = self.current_spread_bps();
 
         let ticket = if let Some(plan) = &self.detector.active_sniper_plan {
+            if plan.is_vetoed() || plan.net_rr < 2.0 {
+                self.status_message = format!(
+                    "⛔ İşlem Veto Edildi [Pre-Trade Net R:R Gate]: Net R:R {:.2} < 2.00 (Taker Komisyon + σ Kayma Koruması)",
+                    plan.net_rr
+                );
+                return;
+            }
             let is_long = plan.direction == crate::detector::Side::Bid;
             let alloc = self.detector.kelly_vault.evaluate_position_sizing(
                 plan.stop_distance_bps,
@@ -1856,7 +1870,7 @@ fn render_ids_radar_panel(frame: &mut Frame, area: Rect, app: &AppState) {
                     ),
                     Span::styled(
                         format!(
-                            " {} ({}/100) │ R:R 1:{:.2} < 1.80 (Karşı Kale: ${})",
+                            " {} ({}/100) │ Net R:R 1:{:.2} < 2.00 (Karşı Kale: ${})",
                             plan.direction_label(),
                             plan.score,
                             plan.net_rr,
@@ -4347,7 +4361,7 @@ mod tests {
             veto_text.push('\n');
         }
         assert!(veto_text.contains("ÖNÜ KAPALI (Düşük R:R) — GİRME"));
-        assert!(veto_text.contains("R:R 1:1.15 < 1.80"));
+        assert!(veto_text.contains("Net R:R 1:1.15 < 2.00"));
     }
 
     #[test]

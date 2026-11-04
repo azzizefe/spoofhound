@@ -11,6 +11,7 @@ use crate::detector::{
     format_usd_compact, AnomalyKind, AnomalyRecord, KellyCompoundingVault, Side, SniperTradePlan,
     WhaleFingerprint,
 };
+use crate::orderbook::PriceLevel;
 
 /// Varsayılan CSV anomali kayıt dosyası yolu.
 pub const DEFAULT_CSV_LOG_PATH: &str = "logs/anomalies.csv";
@@ -316,6 +317,124 @@ impl CompoundingJournalEntry {
     }
 }
 
+/// Faz 33.1: Çok Kademeli Defter Kayma Hesaplayıcısı (`RealizedSlippageEngine`).
+/// Stop ve TP tetiklendiğinde tek sabit fiyat yerine, defterdeki ilk 3 derinlik kademesinin
+/// ağırlıklı ortalama fiyatını (`VWAP Execution`) baz alarak reel PnL ve kayma hesaplar.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RealizedSlippageEngine {
+    /// VWAP hesaplanacak maksimum kademe derinliği (varsayılan: 3)
+    pub max_depth_levels: usize,
+    /// 3 kademe yetersiz kaldığında kalan açık hacim için sığ tahta ek kayma cezası (bps, varsayılan: 5.0 bps)
+    pub thin_book_penalty_bps: f64,
+}
+
+impl Default for RealizedSlippageEngine {
+    fn default() -> Self {
+        Self {
+            max_depth_levels: 3,
+            thin_book_penalty_bps: 5.0,
+        }
+    }
+}
+
+/// Faz 33.1: Gerçekleşen VWAP çıkış sonucu.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RealizedExecutionResult {
+    /// Gerçekleşen ağırlıklı ortalama çıkış fiyatı (VWAP)
+    pub vwap_price: f64,
+    /// Nominal tetik fiyatına göre gerçekleşen kayma (baz puan, bps)
+    pub slippage_bps: f64,
+    /// Tahta derinliğinin yeterli olup olmadığı (ilk 3 kademede dolduysa true)
+    pub fully_absorbed_by_top_levels: bool,
+}
+
+impl RealizedSlippageEngine {
+    pub fn new(max_depth_levels: usize, thin_book_penalty_bps: f64) -> Self {
+        Self {
+            max_depth_levels: max_depth_levels.max(1),
+            thin_book_penalty_bps: thin_book_penalty_bps.max(0.0),
+        }
+    }
+
+    /// Pozisyon kapatılırken (Long için Bid tahtası, Short için Ask tahtası)
+    /// ilk 3 kademe üzerinden VWAP çıkış fiyatını hesaplar.
+    pub fn calculate_vwap_execution(
+        &self,
+        position_direction: Side,
+        trigger_price: f64,
+        required_notional_usd: f64,
+        levels: &[PriceLevel],
+    ) -> RealizedExecutionResult {
+        if !trigger_price.is_finite() || trigger_price <= 0.0 || required_notional_usd <= 0.0 {
+            return RealizedExecutionResult {
+                vwap_price: trigger_price,
+                slippage_bps: 0.0,
+                fully_absorbed_by_top_levels: true,
+            };
+        }
+
+        if levels.is_empty() {
+            return RealizedExecutionResult {
+                vwap_price: trigger_price,
+                slippage_bps: 0.0,
+                fully_absorbed_by_top_levels: true,
+            };
+        }
+
+        let mut remaining_needed = required_notional_usd;
+        let mut weighted_sum = 0.0;
+        let mut total_filled = 0.0;
+        let mut last_level_price = trigger_price;
+
+        for level in levels.iter().take(self.max_depth_levels) {
+            if level.price <= 0.0 || level.notional_usd <= 0.0 {
+                continue;
+            }
+            last_level_price = level.price;
+            let fill_slice = remaining_needed.min(level.notional_usd);
+            if fill_slice > 0.0 {
+                weighted_sum += level.price * fill_slice;
+                total_filled += fill_slice;
+                remaining_needed -= fill_slice;
+                if remaining_needed <= 1e-6 {
+                    break;
+                }
+            }
+        }
+
+        let fully_absorbed = remaining_needed <= 1e-6;
+
+        if remaining_needed > 1e-6 {
+            // Sığ tahta: İlk 3 kademedeki likidite pozisyonu karşılamaya yetmedi!
+            // Kalan kısım tahtanın daha da derinine kayarak ceza yer.
+            let penalty_ratio = self.thin_book_penalty_bps / 10_000.0;
+            let penalized_price = match position_direction {
+                Side::Bid => last_level_price * (1.0 - penalty_ratio),
+                Side::Ask => last_level_price * (1.0 + penalty_ratio),
+            };
+            weighted_sum += penalized_price * remaining_needed;
+            total_filled += remaining_needed;
+        }
+
+        let vwap_price = if total_filled > 1e-6 {
+            weighted_sum / total_filled
+        } else {
+            trigger_price
+        };
+
+        let slippage_bps = match position_direction {
+            Side::Bid => ((trigger_price - vwap_price) / trigger_price) * 10_000.0,
+            Side::Ask => ((vwap_price - trigger_price) / trigger_price) * 10_000.0,
+        };
+
+        RealizedExecutionResult {
+            vwap_price,
+            slippage_bps: slippage_bps.max(0.0),
+            fully_absorbed_by_top_levels: fully_absorbed,
+        }
+    }
+}
+
 /// Faz 25: Kuyruk Korumalı ve Parçalı Kâr Kilitleyen (`Scale-Out %50 TP1 + Risk-Free Breakeven`) İşlem Bileti (`[g]`).
 ///
 /// İğne değmesini dolum sanan kağıt üstü yanılsamaları önlemek için `TP1` ve `TP2` seviyelerinin
@@ -343,6 +462,10 @@ pub struct GuidedSniperTicket {
     pub stage: SniperTicketStage,
     /// Faz 31: L2 Kuyruk ve Aleyhte Seçilim Takipçisi
     pub queue_tracker: Option<QueuePositionTracker>,
+    /// Faz 33.1: Çok Kademeli Defter Kayma Motoru (`RealizedSlippageEngine`)
+    pub slippage_engine: RealizedSlippageEngine,
+    /// Stop ve TP kapanışlarında gerçekleşen son ağırlıklı kayma (bps)
+    pub last_realized_slippage_bps: f64,
     /// 1. Kademede (`TP1`) realize edilip cebimize kilitlenen `%50` net kâr (`USD`)
     pub tp1_realized_net_usd: f64,
     /// 2. Kademede (`TP2` veya Breakeven/Stop) kalan `%50`'den realize edilen net PnL (`USD`)
@@ -390,6 +513,8 @@ impl GuidedSniperTicket {
             fill_buffer_bps: 2.5,
             stage: SniperTicketStage::Stage1FullPosition,
             queue_tracker: None,
+            slippage_engine: RealizedSlippageEngine::default(),
+            last_realized_slippage_bps: 0.0,
             tp1_realized_net_usd: 0.0,
             tp2_realized_net_usd: 0.0,
             last_mark_price: safe_entry,
@@ -492,12 +617,32 @@ impl GuidedSniperTicket {
     /// - `PendingLimitQueue`: Kuyruk bittiğinde pozisyon açılır (`Stage1FullPosition`).
     /// - `Stage1FullPosition`: İlk 500 ms içinde tahta desteği %70+ çökerse `AdverseSelectionEvacuation` ile başabaşta kapatılır.
     /// - Diğer durumlarda normal Stop-Loss ve TP1 / TP2 seviyeleri işletilir.
+    /// Faz 31: Canlı işlem akışı (`trade_price`, `trade_notional_usd`, `current_support_depth_usd`, `now_ms`) ile bilet durumunu günceller.
     pub fn on_trade_tick(
         &mut self,
         trade_price: f64,
         trade_notional_usd: f64,
         current_support_depth_usd: f64,
         now_ms: u64,
+    ) -> Option<TicketCloseReason> {
+        self.on_trade_tick_with_depth(
+            trade_price,
+            trade_notional_usd,
+            current_support_depth_usd,
+            now_ms,
+            &[],
+        )
+    }
+
+    /// Faz 33.1: Canlı işlem akışı ve emir defteri derinlik kademeleri (`exit_levels`) ile bilet durumunu günceller:
+    /// - Stop veya TP tetiklendiğinde tek sabit fiyat yerine ilk 3 derinlik kademesinin ağırlıklı ortalama fiyatını (`VWAP Execution`) baz alır.
+    pub fn on_trade_tick_with_depth(
+        &mut self,
+        trade_price: f64,
+        trade_notional_usd: f64,
+        current_support_depth_usd: f64,
+        now_ms: u64,
+        exit_levels: &[PriceLevel],
     ) -> Option<TicketCloseReason> {
         if !trade_price.is_finite() || trade_price <= 0.0 || self.stage == SniperTicketStage::Closed {
             return None;
@@ -549,7 +694,7 @@ impl GuidedSniperTicket {
             }
         }
 
-        self.evaluate_price_levels(trade_price)
+        self.evaluate_price_levels(trade_price, exit_levels)
     }
 
     /// Canlı işlem fiyatını (`mark_price`) değerlendirir:
@@ -562,8 +707,12 @@ impl GuidedSniperTicket {
         self.on_trade_tick(mark_price, 0.0, 0.0, 0)
     }
 
-    /// Kademeli SL ve TP tetik kontrollerini çalıştırır.
-    fn evaluate_price_levels(&mut self, mark_price: f64) -> Option<TicketCloseReason> {
+    /// Kademeli SL ve TP tetik kontrollerini çalıştırır (Faz 33.1: VWAP defter derinliği ile).
+    fn evaluate_price_levels(
+        &mut self,
+        mark_price: f64,
+        exit_levels: &[PriceLevel],
+    ) -> Option<TicketCloseReason> {
         if self.stage == SniperTicketStage::Stage1FullPosition {
             // 1. Önce İlk Stop-Loss kontrolü
             let hit_initial_sl = match self.direction {
@@ -571,8 +720,20 @@ impl GuidedSniperTicket {
                 Side::Ask => mark_price >= self.active_stop_loss,
             };
             if hit_initial_sl {
+                let (exit_price, slippage_bps) = if exit_levels.is_empty() {
+                    (self.active_stop_loss, 0.0)
+                } else {
+                    let execution = self.slippage_engine.calculate_vwap_execution(
+                        self.direction,
+                        self.active_stop_loss,
+                        self.position_size_usd,
+                        exit_levels,
+                    );
+                    (execution.vwap_price, execution.slippage_bps)
+                };
+                self.last_realized_slippage_bps = slippage_bps;
                 let net_loss =
-                    self.calc_slice_net_pnl_usd(self.active_stop_loss, self.position_size_usd);
+                    self.calc_slice_net_pnl_usd(exit_price, self.position_size_usd);
                 self.tp1_realized_net_usd = 0.0;
                 self.tp2_realized_net_usd = net_loss;
                 self.remaining_fraction = 0.0;
@@ -589,7 +750,19 @@ impl GuidedSniperTicket {
             };
             if hit_tp1 {
                 let half_notional = self.position_size_usd * 0.5;
-                self.tp1_realized_net_usd = self.calc_slice_net_pnl_usd(self.tp1_price, half_notional);
+                let (exit_price, slippage_bps) = if exit_levels.is_empty() {
+                    (self.tp1_price, 0.0)
+                } else {
+                    let execution = self.slippage_engine.calculate_vwap_execution(
+                        self.direction,
+                        self.tp1_price,
+                        half_notional,
+                        exit_levels,
+                    );
+                    (execution.vwap_price, execution.slippage_bps)
+                };
+                self.last_realized_slippage_bps = slippage_bps;
+                self.tp1_realized_net_usd = self.calc_slice_net_pnl_usd(exit_price, half_notional);
                 self.remaining_fraction = 0.5;
                 self.active_stop_loss = self.breakeven_stop_price;
                 self.stage = SniperTicketStage::Stage2ScaleOutBreakeven;
@@ -601,8 +774,20 @@ impl GuidedSniperTicket {
                     Side::Ask => mark_price <= tp2_trigger,
                 };
                 if hit_tp2 {
+                    let (exit_price2, slippage_bps2) = if exit_levels.is_empty() {
+                        (self.tp2_price, 0.0)
+                    } else {
+                        let execution2 = self.slippage_engine.calculate_vwap_execution(
+                            self.direction,
+                            self.tp2_price,
+                            half_notional,
+                            exit_levels,
+                        );
+                        (execution2.vwap_price, execution2.slippage_bps)
+                    };
+                    self.last_realized_slippage_bps = slippage_bps2;
                     self.tp2_realized_net_usd =
-                        self.calc_slice_net_pnl_usd(self.tp2_price, half_notional);
+                        self.calc_slice_net_pnl_usd(exit_price2, half_notional);
                     self.remaining_fraction = 0.0;
                     self.stage = SniperTicketStage::Closed;
                     self.close_reason = Some(TicketCloseReason::Tp2FullTargetHit);
@@ -619,8 +804,20 @@ impl GuidedSniperTicket {
                 Side::Ask => mark_price >= self.active_stop_loss,
             };
             if hit_breakeven_sl {
-                // Giriş + Komisyon seviyesinde kapandığı için kalan %50 net 0.0$ yazar; TP1 kârı %100 cepte kalır!
-                self.tp2_realized_net_usd = 0.0;
+                if exit_levels.is_empty() {
+                    self.last_realized_slippage_bps = 0.0;
+                    self.tp2_realized_net_usd = 0.0;
+                } else {
+                    let execution = self.slippage_engine.calculate_vwap_execution(
+                        self.direction,
+                        self.active_stop_loss,
+                        half_notional,
+                        exit_levels,
+                    );
+                    self.last_realized_slippage_bps = execution.slippage_bps;
+                    self.tp2_realized_net_usd =
+                        self.calc_slice_net_pnl_usd(execution.vwap_price, half_notional);
+                }
                 self.remaining_fraction = 0.0;
                 self.stage = SniperTicketStage::Closed;
                 self.close_reason = Some(TicketCloseReason::Tp1LockedThenBreakevenStop);
@@ -634,8 +831,20 @@ impl GuidedSniperTicket {
                 Side::Ask => mark_price <= tp2_trigger,
             };
             if hit_tp2 {
+                let (exit_price, slippage_bps) = if exit_levels.is_empty() {
+                    (self.tp2_price, 0.0)
+                } else {
+                    let execution = self.slippage_engine.calculate_vwap_execution(
+                        self.direction,
+                        self.tp2_price,
+                        half_notional,
+                        exit_levels,
+                    );
+                    (execution.vwap_price, execution.slippage_bps)
+                };
+                self.last_realized_slippage_bps = slippage_bps;
                 self.tp2_realized_net_usd =
-                    self.calc_slice_net_pnl_usd(self.tp2_price, half_notional);
+                    self.calc_slice_net_pnl_usd(exit_price, half_notional);
                 self.remaining_fraction = 0.0;
                 self.stage = SniperTicketStage::Closed;
                 self.close_reason = Some(TicketCloseReason::Tp2FullTargetHit);
@@ -1082,16 +1291,41 @@ impl AnomalyRecorder {
         vault: &mut KellyCompoundingVault,
         timestamp: &str,
     ) -> Option<CompoundingJournalEntry> {
+        self.on_trade_tick_ticket_with_depth(
+            symbol,
+            trade_price,
+            trade_notional_usd,
+            current_support_depth_usd,
+            now_ms,
+            &[],
+            vault,
+            timestamp,
+        )
+    }
+
+    /// Faz 33.1: Canlı işlem akışı ve derinlik kademeleri (`exit_levels`) ile VWAP bazlı bilet takibi.
+    pub fn on_trade_tick_ticket_with_depth(
+        &mut self,
+        symbol: &str,
+        trade_price: f64,
+        trade_notional_usd: f64,
+        current_support_depth_usd: f64,
+        now_ms: u64,
+        exit_levels: &[PriceLevel],
+        vault: &mut KellyCompoundingVault,
+        timestamp: &str,
+    ) -> Option<CompoundingJournalEntry> {
         let should_finalize = if let Some(ticket) = self.active_ticket.as_mut() {
             if !ticket.symbol.eq_ignore_ascii_case(symbol) {
                 return None;
             }
             ticket
-                .on_trade_tick(
+                .on_trade_tick_with_depth(
                     trade_price,
                     trade_notional_usd,
                     current_support_depth_usd,
                     now_ms,
+                    exit_levels,
                 )
                 .is_some()
         } else {
@@ -1529,6 +1763,128 @@ mod tests {
         assert_eq!(entry.total_net_pnl_usd, 0.0);
         assert_eq!(vault.current_equity_usd, 100.0);
         assert_eq!(vault.total_trades, 0, "Dolmayan emir işlem sayısını artırmamalı!");
+    }
+
+    #[test]
+    fn test_realized_slippage_engine_vwap_and_thin_depth_penalty() {
+        let engine = RealizedSlippageEngine::new(3, 5.0);
+
+        // 1. Long Çıkışı (Satış): Tahtadaki en iyi 3 Alış (Bid) kademesini tüketir
+        let bids = vec![
+            PriceLevel {
+                price: 68_000.0,
+                quantity: 4_000.0 / 68_000.0,
+                notional_usd: 4_000.0,
+                is_whale_wall: false,
+            },
+            PriceLevel {
+                price: 67_990.0,
+                quantity: 4_000.0 / 67_990.0,
+                notional_usd: 4_000.0,
+                is_whale_wall: false,
+            },
+            PriceLevel {
+                price: 67_980.0,
+                quantity: 4_000.0 / 67_980.0,
+                notional_usd: 4_000.0,
+                is_whale_wall: false,
+            },
+        ];
+
+        // $10,000 pozisyon çıkışı: $4k @ 68,000 + $4k @ 67,990 + $2k @ 67,980
+        // Toplam = (4000*68000 + 4000*67990 + 2000*67980) / 10000 = 67,992.00
+        let res_long = engine.calculate_vwap_execution(Side::Bid, 68_000.0, 10_000.0, &bids);
+        assert!(res_long.fully_absorbed_by_top_levels);
+        assert!((res_long.vwap_price - 67_992.0).abs() < 1e-4);
+        let expected_slippage_bps = ((68_000.0 - 67_992.0) / 68_000.0) * 10_000.0;
+        assert!((res_long.slippage_bps - expected_slippage_bps).abs() < 1e-4);
+
+        // 2. Sığ Tahta Testi: İlk 3 kademede sadece $5,000 derinlik var, kalan $5,000 tahtanın derinine kayar (5 bps ceza)
+        let thin_bids = vec![
+            PriceLevel {
+                price: 68_000.0,
+                quantity: 3_000.0 / 68_000.0,
+                notional_usd: 3_000.0,
+                is_whale_wall: false,
+            },
+            PriceLevel {
+                price: 67_990.0,
+                quantity: 2_000.0 / 67_990.0,
+                notional_usd: 2_000.0,
+                is_whale_wall: false,
+            },
+        ];
+        let res_thin = engine.calculate_vwap_execution(Side::Bid, 68_000.0, 10_000.0, &thin_bids);
+        assert!(!res_thin.fully_absorbed_by_top_levels);
+        assert!(res_thin.vwap_price < 67_990.0);
+        assert!(res_thin.slippage_bps > expected_slippage_bps);
+
+        // 3. Short Çıkışı (Alış): Tahtadaki en iyi 3 Satış (Ask) kademesini tüketir
+        let asks = vec![
+            PriceLevel {
+                price: 68_000.0,
+                quantity: 3_000.0 / 68_000.0,
+                notional_usd: 3_000.0,
+                is_whale_wall: false,
+            },
+            PriceLevel {
+                price: 68_010.0,
+                quantity: 3_000.0 / 68_010.0,
+                notional_usd: 3_000.0,
+                is_whale_wall: false,
+            },
+        ];
+        let res_short = engine.calculate_vwap_execution(Side::Ask, 68_000.0, 6_000.0, &asks);
+        assert!(res_short.fully_absorbed_by_top_levels);
+        assert!((res_short.vwap_price - 68_005.0).abs() < 1e-4);
+        assert!((res_short.slippage_bps - (5.0 / 68_000.0 * 10_000.0)).abs() < 1e-4);
+    }
+
+    #[test]
+    fn test_guided_sniper_ticket_stop_loss_realized_slippage_vwap_execution() {
+        let mut ticket = GuidedSniperTicket::new(
+            "BINANCE",
+            "BTCUSDT",
+            Side::Bid,
+            68_000.0,
+            67_800.0,
+            68_400.0,
+            68_800.0,
+            300.0,
+            7.0,
+            1_000,
+        );
+
+        // Derinlik kademeleri: Stop-Loss (67,800.0) seviyesinde tahta sığ, fiyat kademeleri aşağı kayıyor
+        let exit_bids = vec![
+            PriceLevel {
+                price: 67_800.0,
+                quantity: 100.0 / 67_800.0,
+                notional_usd: 100.0,
+                is_whale_wall: false,
+            },
+            PriceLevel {
+                price: 67_780.0,
+                quantity: 100.0 / 67_780.0,
+                notional_usd: 100.0,
+                is_whale_wall: false,
+            },
+            PriceLevel {
+                price: 67_760.0,
+                quantity: 100.0 / 67_760.0,
+                notional_usd: 100.0,
+                is_whale_wall: false,
+            },
+        ];
+
+        // Fiyat stop tetiğine çarptığında ($300 pozisyon: $100 @ 67800 + $100 @ 67780 + $100 @ 67760 = VWAP 67,780.0)
+        let reason = ticket.on_trade_tick_with_depth(67_800.0, 50.0, 10_000.0, 1_100, &exit_bids);
+        assert_eq!(reason, Some(TicketCloseReason::InitialStopLossHit));
+        assert!(ticket.last_realized_slippage_bps > 2.5);
+
+        // Nominal $67,800'den çıkışa göre kayma nedeniyle reel zarar daha büyüktür
+        let nominal_loss = ticket.calc_slice_net_pnl_usd(67_800.0, 300.0);
+        assert!(ticket.tp2_realized_net_usd < nominal_loss);
     }
 }
 

@@ -491,9 +491,9 @@ impl ConfluenceBreakdown {
 /// Faz 21: Sniper İşlem Planı Durumu (`🔥 A+ SNIPER SETUP`, `⛔ ÖNÜ KAPALI VETO`, `⏳ İZLENİYOR`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SniperPlanStatus {
-    /// Skor >= 80/100 ve karşı kaleye kadar Net R:R >= 1.8 (`🔥 A+ SNIPER SETUP`)
+    /// Skor >= 80/100 ve komisyon + kayma sonrası Net R:R >= 2.0 (`🔥 A+ SNIPER SETUP`)
     ActiveAPlus,
-    /// Karşı likidite kalesi çok yakın olduğu için Net R:R < 1.8 (`⛔ ÖNÜ KAPALI (Düşük R:R) — GİRME`)
+    /// Karşı likidite kalesi çok yakın veya komisyon-kayma erozyonu yüksek olduğu için Net R:R < 2.0 (`⛔ ÖNÜ KAPALI (Düşük R:R) — GİRME`)
     VetoedLowRr,
     /// Skor henüz < 80/100 (konfluens bekleniyor)
     Monitoring,
@@ -535,12 +535,12 @@ pub struct SniperTradePlan {
 }
 
 impl SniperTradePlan {
-    /// Kurulumun hem `Skor >= 80/100` hem de `Net R:R >= 1.8` şartını sağlayıp sağlamadığını döndürür.
+    /// Kurulumun hem `Skor >= 80/100` hem de `Net R:R >= 2.0` şartını sağlayıp sağlamadığını döndürür.
     pub fn is_a_plus(&self) -> bool {
-        self.score >= 80 && self.status == SniperPlanStatus::ActiveAPlus
+        self.score >= 80 && self.net_rr >= 2.0 && self.status == SniperPlanStatus::ActiveAPlus
     }
 
-    /// Karşı kale çok yakın olduğu için (`Net R:R < 1.8`) işlemin veto edilip edilmediğini döndürür.
+    /// Karşı kale çok yakın veya komisyon-kayma erozyonu yüksek olduğu için (`Net R:R < 2.0`) işlemin veto edilip edilmediğini döndürür.
     pub fn is_vetoed(&self) -> bool {
         self.status == SniperPlanStatus::VetoedLowRr
     }
@@ -2178,6 +2178,31 @@ impl AnomalyDetector {
             .map(|w| (w.price, now_ms.saturating_sub(w.created_at_ms)))
     }
 
+    /// Faz 33.2: Komisyon & Kayma Sonrası Net R:R Ön-Onay Hesaplayıcısı (Pre-Trade Realized R:R Gate).
+    /// Giriş Taker Komisyonu (%0.05 = 5.0 bps) + Stop Taker Komisyonu (%0.05 = 5.0 bps) +
+    /// Beklenen Kayma (σ_micro * 1.5 bps) düşüldükten sonra net R:R hesaplar.
+    ///
+    /// Net Risk (bps) = Raw Stop Distance (bps) + Stop Taker Komisyonu (5.0 bps) + Beklenen Kayma (σ_micro * 1.5 bps)
+    /// Net Reward (bps) = max(0.0, Raw Reward Distance (bps) - Giriş Taker Komisyonu (5.0 bps) - Çıkış Taker Komisyonu (5.0 bps))
+    /// Net R:R = Net Reward / Net Risk
+    pub fn calculate_realized_net_rr(
+        raw_reward_bps: f64,
+        raw_risk_bps: f64,
+        sigma_micro_bps: f64,
+        entry_taker_fee_bps: f64,
+        stop_taker_fee_bps: f64,
+    ) -> f64 {
+        let expected_slippage_bps = (sigma_micro_bps * 1.5).max(0.0);
+        let total_taker_fee_bps = entry_taker_fee_bps.max(0.0) + stop_taker_fee_bps.max(0.0);
+        let net_reward_bps = (raw_reward_bps - total_taker_fee_bps).max(0.0);
+        let realized_risk_bps = raw_risk_bps.max(1e-6) + stop_taker_fee_bps.max(0.0) + expected_slippage_bps;
+        if realized_risk_bps <= 1e-6 {
+            0.0
+        } else {
+            net_reward_bps / realized_risk_bps
+        }
+    }
+
     /// Faz 21: Tek bir yön (`Side::Bid` = LONG veya `Side::Ask` = SHORT) için
     /// 5-Faktörlü Kurumsal Konfluens puanını, `2.5 * sigma_micro` Stop-Hunt korumalı SL'yi
     /// ve karşı kale (`Kale - 2 tick`) Likidite Boşluğu R:R planını hesaplar.
@@ -2317,47 +2342,60 @@ impl AnomalyDetector {
             if is_long && opp_price > entry_price {
                 let void_tp2 = (opp_price - 2.0 * tick).max(entry_price + tick);
                 let reward_abs = (void_tp2 - entry_price).max(0.0);
-                let rr = reward_abs / risk_abs;
+                let raw_reward_bps = (reward_abs / entry_price) * 10_000.0;
+                let net_rr = Self::calculate_realized_net_rr(raw_reward_bps, stop_distance_bps, sigma_micro_bps, 5.0, 5.0);
                 let tp1_offset = (risk_abs * 1.8).min(reward_abs * 0.65);
-                (entry_price + tp1_offset, void_tp2, rr)
+                (entry_price + tp1_offset, void_tp2, net_rr)
             } else if !is_long && opp_price < entry_price {
                 let void_tp2 = (opp_price + 2.0 * tick).min(entry_price - tick);
                 let reward_abs = (entry_price - void_tp2).max(0.0);
-                let rr = reward_abs / risk_abs;
+                let raw_reward_bps = (reward_abs / entry_price) * 10_000.0;
+                let net_rr = Self::calculate_realized_net_rr(raw_reward_bps, stop_distance_bps, sigma_micro_bps, 5.0, 5.0);
                 let tp1_offset = (risk_abs * 1.8).min(reward_abs * 0.65);
-                (entry_price - tp1_offset, void_tp2, rr)
+                (entry_price - tp1_offset, void_tp2, net_rr)
             } else {
-                let rr = 2.6;
+                let target_net_rr = 2.5;
+                let expected_slippage = (sigma_micro_bps * 1.5).max(0.0);
+                let realized_risk = stop_distance_bps + 5.0 + expected_slippage;
+                let raw_reward_bps = (realized_risk * target_net_rr) + 10.0;
+                let net_rr = Self::calculate_realized_net_rr(raw_reward_bps, stop_distance_bps, sigma_micro_bps, 5.0, 5.0);
+                let reward_abs = (raw_reward_bps / 10_000.0) * entry_price;
                 let tp1 = if is_long {
                     entry_price + risk_abs * 1.8
                 } else {
                     entry_price - risk_abs * 1.8
                 };
                 let tp2 = if is_long {
-                    entry_price + risk_abs * rr
+                    entry_price + reward_abs
                 } else {
-                    entry_price - risk_abs * rr
+                    entry_price - reward_abs
                 };
-                (tp1, tp2, rr)
+                (tp1, tp2, net_rr)
             }
         } else {
-            let rr = 2.6;
+            let target_net_rr = 2.5;
+            let expected_slippage = (sigma_micro_bps * 1.5).max(0.0);
+            let realized_risk = stop_distance_bps + 5.0 + expected_slippage;
+            let raw_reward_bps = (realized_risk * target_net_rr) + 10.0;
+            let net_rr = Self::calculate_realized_net_rr(raw_reward_bps, stop_distance_bps, sigma_micro_bps, 5.0, 5.0);
+            let reward_abs = (raw_reward_bps / 10_000.0) * entry_price;
             let tp1 = if is_long {
                 entry_price + risk_abs * 1.8
             } else {
                 entry_price - risk_abs * 1.8
             };
             let tp2 = if is_long {
-                entry_price + risk_abs * rr
+                entry_price + reward_abs
             } else {
-                entry_price - risk_abs * rr
+                entry_price - reward_abs
             };
-            (tp1, tp2, rr)
+            (tp1, tp2, net_rr)
         };
 
-        let status = if score >= 55 && net_rr < 1.8 {
+        // Faz 33.2: Net R:R < 2.0 ise işlemi veto et (`SniperPlanStatus::VetoedLowRr`)
+        let status = if score >= 55 && net_rr < 2.0 {
             SniperPlanStatus::VetoedLowRr
-        } else if score >= 80 {
+        } else if score >= 80 && net_rr >= 2.0 {
             SniperPlanStatus::ActiveAPlus
         } else {
             SniperPlanStatus::Monitoring
@@ -3021,9 +3059,9 @@ mod tests {
         assert!(plan.stop_loss_price < 68_000.0);
         // TP2 karşı direnç kalesinin (68,850.0) 2 tick ($2.00) önünde olmalı (68,848.0)
         assert!((plan.tp2_price - 68_848.0).abs() < 1e-6);
-        assert!(plan.net_rr >= 1.8);
+        assert!(plan.net_rr >= 2.0);
 
-        // Şimdi karşı direnç kalesi çok yakına (68,080.00 ASK) konulursa -> Net R:R < 1.8 olacağı için
+        // Şimdi karşı direnç kalesi çok yakına (68,080.00 ASK) konulursa -> Net R:R < 2.0 olacağı için
         // 100/100 skora rağmen otomatik olarak `VetoedLowRr` (`⛔ ÖNÜ KAPALI — GİRME`) olmalı!
         book.apply_snapshot(
             2,
@@ -3035,7 +3073,29 @@ mod tests {
             .expect("Veto edilen plan dönmeli");
         assert_eq!(vetoed_plan.status, SniperPlanStatus::VetoedLowRr);
         assert!(vetoed_plan.is_vetoed());
-        assert!(vetoed_plan.net_rr < 1.8);
+        assert!(vetoed_plan.net_rr < 2.0);
+    }
+
+    #[test]
+    fn test_pre_trade_realized_net_rr_gate_calculation() {
+        // Ham ödül 60 bps, Ham risk 20 bps, sigma = 4 bps
+        // Giriş komisyonu 5 bps, Stop komisyonu 5 bps
+        // Beklenen kayma = 4 * 1.5 = 6 bps
+        // Net Ödül = 60 - 10 = 50 bps
+        // Realize Risk = 20 + 5 + 6 = 31 bps
+        // Net R:R = 50 / 31 = 1.6129 (< 2.0 => VETO!)
+        let net_rr_vetoed = AnomalyDetector::calculate_realized_net_rr(60.0, 20.0, 4.0, 5.0, 5.0);
+        assert!((net_rr_vetoed - (50.0 / 31.0)).abs() < 1e-4);
+        assert!(net_rr_vetoed < 2.0);
+
+        // Ham ödül 100 bps, Ham risk 20 bps, sigma = 2 bps
+        // Beklenen kayma = 2 * 1.5 = 3 bps
+        // Net Ödül = 100 - 10 = 90 bps
+        // Realize Risk = 20 + 5 + 3 = 28 bps
+        // Net R:R = 90 / 28 = 3.214 (>= 2.0 => GEÇER!)
+        let net_rr_pass = AnomalyDetector::calculate_realized_net_rr(100.0, 20.0, 2.0, 5.0, 5.0);
+        assert!((net_rr_pass - (90.0 / 28.0)).abs() < 1e-4);
+        assert!(net_rr_pass >= 2.0);
     }
 
     #[test]
