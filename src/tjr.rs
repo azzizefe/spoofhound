@@ -1,12 +1,15 @@
 use std::collections::VecDeque;
 
+use serde::{Deserialize, Serialize};
+
 use crate::{
+    config::Exchange,
     detector::{Side, SpotRegimeKind},
-    orderbook::{LiquidityClusters, OrderBook},
+    orderbook::{LeadLagRadar, LiquidityClusters, OrderBook},
 };
 
 /// Faz 27: Kırılım vs Likidite Tuzağı Sınıflandırması.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TjrBreakoutClassification {
     /// Gerçek Kırılım: Agresif akış + OBI + CVD onayı ile trend devamı (Tuzak yok, trend yönünde devam).
     RealBreakout,
@@ -16,6 +19,10 @@ pub enum TjrBreakoutClassification {
     VetoedByRegime,
     /// Nötr / Yetersiz Konfluens: Kırılım veya sweep net olarak teyit edilemedi.
     Indeterminate,
+    /// Faz 32.1: En az 2 büyük borsada aynı seviye delinmedi; lokal borsa gürültüsü / arbitraj tuzağı vetosu
+    LocalVenueNoiseVeto,
+    /// Faz 32.2: Lider borsada kurumsal momentum sweep yönünde akıyor; önüne atlama vetosu
+    LeaderImpulseVeto,
 }
 
 impl TjrBreakoutClassification {
@@ -25,6 +32,12 @@ impl TjrBreakoutClassification {
             TjrBreakoutClassification::LiquiditySweepTrap => "🎯 LİKİDİTE AVI TUZAĞI (TJR Dönüş Kurulumu)",
             TjrBreakoutClassification::VetoedByRegime => "⚠️ REJİM VETOSU (Trend Şelalesi / Aşırı Volatilite)",
             TjrBreakoutClassification::Indeterminate => "⏳ BELİRSİZ (Konfluens Bekleniyor)",
+            TjrBreakoutClassification::LocalVenueNoiseVeto => {
+                "🔇 LOKAL BORSA GÜRÜLTÜSÜ (Çapraz Borsa Teyitsiz Fitil Vetosu)"
+            }
+            TjrBreakoutClassification::LeaderImpulseVeto => {
+                "👑 LİDER BORSA MOMENTUM VETOSU (Kurumsal Akışın Önüne Atlama Vetosu)"
+            }
         }
     }
 }
@@ -507,8 +520,16 @@ impl TjrTrafficLightState {
             TjrTrafficLightState::AwaitingAbsorption { .. } => {
                 "[ 🟡 EMİLİM BEKLENİYOR: Sadece sweep var, CVD teyitsiz (Erken girme!) ]".to_string()
             }
-            TjrTrafficLightState::TrapVeto { .. } => {
-                "[ 🔴 TUZAK VETOSU: Breakout veya VacuumCascade modu aktif (Ters işlem açma!) ]".to_string()
+            TjrTrafficLightState::TrapVeto { reason, classification } => {
+                match classification {
+                    TjrBreakoutClassification::LocalVenueNoiseVeto => {
+                        format!("[ 🔴 TUZAK VETOSU: Lokal Borsa Gürültüsü / Çapraz Teyitsiz Fitil ({}) ]", reason)
+                    }
+                    TjrBreakoutClassification::LeaderImpulseVeto => {
+                        format!("[ 🔴 TUZAK VETOSU: Lider Borsa Momentum Akışı Sürüyor ({}) ]", reason)
+                    }
+                    _ => "[ 🔴 TUZAK VETOSU: Breakout veya VacuumCascade modu aktif (Ters işlem açma!) ]".to_string(),
+                }
             }
             TjrTrafficLightState::Neutral => {
                 "[ ⚪ TJR BEKLEMEDE: Likidite havuzu veya sweep aranıyor ]".to_string()
@@ -621,6 +642,165 @@ impl MicroDeltaTracker {
     }
 }
 
+/// Faz 32.1: Çapraz Borsa Sweep Doğrulama Sonucu.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CrossVenueValidationResult {
+    /// En az 2 borsada seviye delindi ve lider borsa momentumu ters yönde değil.
+    Confirmed {
+        confirming_venues: Vec<Exchange>,
+        consensus_count: usize,
+    },
+    /// En az 2 borsada aynı seviye delinmedi, hareket lokal borsa fitili / arbitraj tuzağı.
+    LocalVenueNoiseVeto {
+        active_exchange: Exchange,
+        breached_venues: Vec<Exchange>,
+        reason: String,
+    },
+    /// Lider borsada kurumsal momentum sweep yönünde akıyor (önüne atlama vetosu).
+    LeaderImpulseVeto {
+        leader_exchange: Exchange,
+        leader_impulse_dir: i8,
+        reason: String,
+    },
+}
+
+/// Faz 32: Çapraz Borsa Konsolide Likidite & Arbitraj Doğrulama Motoru.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CrossVenueSweepValidator {
+    /// Eşzamanlılık karşılaştırma tolerans penceresi (varsayılan: 300 ms)
+    pub sync_window_ms: u64,
+    /// Minimum onaylayıcı borsa sayısı (kendisi dahil: varsayılan 2)
+    pub min_confirming_venues: usize,
+}
+
+impl Default for CrossVenueSweepValidator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CrossVenueSweepValidator {
+    pub fn new() -> Self {
+        Self {
+            sync_window_ms: 300,
+            min_confirming_venues: 2,
+        }
+    }
+
+    /// Çapraz borsa likidite ve öncü borsa impuls teyidini doğrular.
+    pub fn validate_sweep(
+        &self,
+        active_exchange: Exchange,
+        swept_pool: &LiquidityClusterBand,
+        lead_lag: &LeadLagRadar,
+        now_ms: u64,
+    ) -> CrossVenueValidationResult {
+        // 1. Faz 32.2: Lider Borsa Momentum / Zıplatma Filtresi
+        // Lider borsada (OKX/Coinbase veya lead-lag öncüsünde) sweep yönünde agresif kırılım devam ediyorsa ters işlem açma!
+        let leader_candidates = if let Some(summary) = lead_lag.summary() {
+            vec![summary.leader_exchange, Exchange::Okx, Exchange::Coinbase]
+        } else {
+            vec![Exchange::Okx, Exchange::Coinbase]
+        };
+
+        for leader in leader_candidates {
+            if leader == active_exchange {
+                continue;
+            }
+            if let Some(leader_q) = lead_lag.quote_for(leader) {
+                let time_diff = if now_ms >= leader_q.calibrated_ts_ms {
+                    now_ms - leader_q.calibrated_ts_ms
+                } else {
+                    leader_q.calibrated_ts_ms - now_ms
+                };
+                if time_diff <= 1_000 {
+                    let sweep_side = swept_pool.kind.side();
+                    // EQH / Seans Tepesi sweep'i (Side::Ask) -> Short aranır.
+                    // Eğer Lider borsa yukarı impuls (last_impulse_dir > 0) üretiyorsa: VETO!
+                    if sweep_side == Side::Ask && leader_q.last_impulse_dir > 0 {
+                        return CrossVenueValidationResult::LeaderImpulseVeto {
+                            leader_exchange: leader,
+                            leader_impulse_dir: leader_q.last_impulse_dir,
+                            reason: format!(
+                                "Lider borsa ({:?}) yukarı yönlü kurumsal alım momentumu sürdürüyor (önüne short açmak veto edildi)",
+                                leader
+                            ),
+                        };
+                    }
+                    // EQL / Seans Dibi sweep'i (Side::Bid) -> Long aranır.
+                    // Eğer Lider borsa aşağı impuls (last_impulse_dir < 0) üretiyorsa: VETO!
+                    if sweep_side == Side::Bid && leader_q.last_impulse_dir < 0 {
+                        return CrossVenueValidationResult::LeaderImpulseVeto {
+                            leader_exchange: leader,
+                            leader_impulse_dir: leader_q.last_impulse_dir,
+                            reason: format!(
+                                "Lider borsa ({:?}) aşağı yönlü kurumsal satış momentumu sürdürüyor (önüne long açmak veto edildi)",
+                                leader
+                            ),
+                        };
+                    }
+                }
+            }
+        }
+
+        // 2. Faz 32.1: 3-Borsalı Sweep Konsolide Likidite Doğrulaması
+        let mut breached_venues = vec![active_exchange];
+        let mut active_other_venues_count = 0;
+
+        for &ex in Exchange::ALL {
+            if ex == active_exchange {
+                continue;
+            }
+            if let Some(quote) = lead_lag.quote_for(ex) {
+                let time_diff = if now_ms >= quote.calibrated_ts_ms {
+                    now_ms - quote.calibrated_ts_ms
+                } else {
+                    quote.calibrated_ts_ms - now_ms
+                };
+
+                // ±300 ms eşzamanlılık penceresi
+                if time_diff <= self.sync_window_ms {
+                    active_other_venues_count += 1;
+                    let sweep_side = swept_pool.kind.side();
+                    let breached = match sweep_side {
+                        Side::Ask => {
+                            // Seans Tepesi: Diğer borsanın ask veya orta fiyatı havuz bandına (min_price) ulaştı mı?
+                            quote.best_ask >= swept_pool.min_price || quote.mid_price >= swept_pool.min_price
+                        }
+                        Side::Bid => {
+                            // Seans Dibi: Diğer borsanın bid veya orta fiyatı havuz bandına (max_price) indi mi?
+                            quote.best_bid <= swept_pool.max_price || quote.mid_price <= swept_pool.max_price
+                        }
+                    };
+                    if breached {
+                        breached_venues.push(ex);
+                    }
+                }
+            }
+        }
+
+        // Eğer diğer büyük borsalardan en az 1 tanesi aktifse ama toplam delinen borsa < min_confirming_venues (2) ise:
+        // Lokal Borsa Gürültüsü / Arbitraj Tuzağı Vetosu!
+        if active_other_venues_count > 0 && breached_venues.len() < self.min_confirming_venues {
+            let reason = format!(
+                "Sweep yalnızca {:?} üzerinde gerçekleşti; diğer aktif borsalar ({}) seviyeyi delmedi (Lokal Borsa Gürültüsü / Arbitraj Tuzağı)",
+                active_exchange,
+                active_other_venues_count
+            );
+            return CrossVenueValidationResult::LocalVenueNoiseVeto {
+                active_exchange,
+                breached_venues,
+                reason,
+            };
+        }
+
+        CrossVenueValidationResult::Confirmed {
+            consensus_count: breached_venues.len(),
+            confirming_venues: breached_venues,
+        }
+    }
+}
+
 /// Faz 26: İzole Gözlemci (Observer) Mimarili TJR & Smart Money Concepts Motoru (`TjrEngine`).
 ///
 /// Mevcut `network.rs` veya `orderbook.rs` sıcak yoluna (hot-path) sıfır tahsisli maliyet getirir;
@@ -658,6 +838,8 @@ pub struct TjrEngine {
     pub last_confirmed_setup: Option<TjrSetupKind>,
     /// Faz 29.2: TJR kurulum geçmişi (maksimum 32 adet)
     pub setup_history: Vec<TjrSetupKind>,
+    /// Faz 32: Çapraz borsa konsolide likidite & arbitraj doğrulama motoru
+    pub cross_venue_validator: CrossVenueSweepValidator,
 }
 
 impl Default for TjrEngine {
@@ -685,6 +867,7 @@ impl TjrEngine {
             pending_sweep_setup: None,
             last_confirmed_setup: None,
             setup_history: Vec::with_capacity(32),
+            cross_venue_validator: CrossVenueSweepValidator::new(),
         }
     }
 
@@ -899,6 +1082,38 @@ impl TjrEngine {
         has_iceberg: bool,
         now_ms: u64,
     ) -> TjrSetupSignal {
+        self.classify_breakout_vs_sweep_cross_venue(
+            swept_pool,
+            trade_price,
+            trade_notional_usd,
+            obi,
+            cvd_ratio,
+            regime,
+            realized_volatility_bps,
+            baseline_volatility_bps,
+            has_iceberg,
+            Exchange::Binance,
+            None,
+            now_ms,
+        )
+    }
+
+    /// Faz 32: Çapraz borsa L2 teyitli ve öncü borsa impuls filtreli Sweep vs Breakout sınıflandırması.
+    pub fn classify_breakout_vs_sweep_cross_venue(
+        &self,
+        swept_pool: &LiquidityClusterBand,
+        trade_price: f64,
+        trade_notional_usd: f64,
+        obi: f64,
+        cvd_ratio: (f64, f64),
+        regime: SpotRegimeKind,
+        realized_volatility_bps: f64,
+        baseline_volatility_bps: f64,
+        has_iceberg: bool,
+        active_exchange: Exchange,
+        lead_lag: Option<&LeadLagRadar>,
+        now_ms: u64,
+    ) -> TjrSetupSignal {
         let pool_side = swept_pool.kind.side();
         let is_upside = pool_side == Side::Ask;
 
@@ -932,7 +1147,53 @@ impl TjrEngine {
             };
         }
 
-        // 2. Gerçek Kırılım (Real Breakout) Tespiti:
+        // 2. Faz 32: Çapraz Borsa Konsolide Likidite & Lider Borsa İmpuls Doğrulaması
+        let mut consensus_bonus: u8 = 0;
+        if let Some(radar) = lead_lag {
+            let validation = self.cross_venue_validator.validate_sweep(
+                active_exchange,
+                swept_pool,
+                radar,
+                now_ms,
+            );
+            match validation {
+                CrossVenueValidationResult::LocalVenueNoiseVeto { reason, .. } => {
+                    return TjrSetupSignal {
+                        direction: pool_side,
+                        swept_kind: swept_pool.kind,
+                        classification: TjrBreakoutClassification::LocalVenueNoiseVeto,
+                        confidence_score: 0,
+                        swept_price: swept_pool.center_price,
+                        absorption_usd: 0.0,
+                        obi,
+                        cvd_ratio,
+                        timestamp_ms: now_ms,
+                        reason,
+                    };
+                }
+                CrossVenueValidationResult::LeaderImpulseVeto { reason, .. } => {
+                    return TjrSetupSignal {
+                        direction: pool_side,
+                        swept_kind: swept_pool.kind,
+                        classification: TjrBreakoutClassification::LeaderImpulseVeto,
+                        confidence_score: 0,
+                        swept_price: swept_pool.center_price,
+                        absorption_usd: 0.0,
+                        obi,
+                        cvd_ratio,
+                        timestamp_ms: now_ms,
+                        reason,
+                    };
+                }
+                CrossVenueValidationResult::Confirmed { consensus_count, .. } => {
+                    if consensus_count >= 3 {
+                        consensus_bonus = 5;
+                    }
+                }
+            }
+        }
+
+        // 3. Gerçek Kırılım (Real Breakout) Tespiti:
         let (buyer_pct, seller_pct) = cvd_ratio;
         let is_real_breakout = if is_upside {
             obi >= 0.70 && buyer_pct >= 65.0 && trade_price >= swept_pool.max_price
@@ -960,7 +1221,7 @@ impl TjrEngine {
             };
         }
 
-        // 3. Likidite Avı Tuzağı (Liquidity Sweep Trap) Tespiti:
+        // 4. Likidite Avı Tuzağı (Liquidity Sweep Trap) Tespiti:
         let favorable_obi = if is_upside { -obi } else { obi };
         let is_sweep_trap = if is_upside {
             favorable_obi > 0.05
@@ -979,7 +1240,9 @@ impl TjrEngine {
                 favorable_obi,
                 has_iceberg,
                 regime,
-            );
+            )
+            .saturating_add(consensus_bonus)
+            .min(100);
 
             return TjrSetupSignal {
                 direction: pool_side,
@@ -1000,7 +1263,7 @@ impl TjrEngine {
             };
         }
 
-        // 4. Belirsiz / Yetersiz Konfluens
+        // 5. Belirsiz / Yetersiz Konfluens
         TjrSetupSignal {
             direction: pool_side,
             swept_kind: swept_pool.kind,
@@ -1047,6 +1310,12 @@ impl TjrEngine {
                 }
                 TjrBreakoutClassification::VetoedByRegime => {
                     " │ ⚠️ REJİM VETOSU".to_string()
+                }
+                TjrBreakoutClassification::LocalVenueNoiseVeto => {
+                    " │ 🔇 LOKAL GÜRÜLTÜ VETOSU".to_string()
+                }
+                TjrBreakoutClassification::LeaderImpulseVeto => {
+                    " │ 👑 LİDER BORSA VETOSU".to_string()
                 }
                 TjrBreakoutClassification::Indeterminate => String::new(),
             }
@@ -1264,7 +1533,9 @@ impl TjrEngine {
             if elapsed <= 30_000 {
                 match sig.classification {
                     TjrBreakoutClassification::RealBreakout
-                    | TjrBreakoutClassification::VetoedByRegime => {
+                    | TjrBreakoutClassification::VetoedByRegime
+                    | TjrBreakoutClassification::LocalVenueNoiseVeto
+                    | TjrBreakoutClassification::LeaderImpulseVeto => {
                         return TjrTrafficLightState::TrapVeto {
                             reason: sig.reason.clone(),
                             classification: sig.classification,
@@ -1832,5 +2103,145 @@ mod tests {
         assert!(setup.r_multiple() >= 2.5);
         assert!(setup.stop_loss() > 68_520.0);
         assert_eq!(setup.target_price(), 68_000.0);
+    }
+
+    #[test]
+    fn test_cross_venue_local_noise_veto() {
+        let mut engine = TjrEngine::new(16);
+        let mut lead_lag = LeadLagRadar::new();
+
+        let pool = LiquidityClusterBand::new(
+            68_000.0,
+            10.0,
+            200_000.0,
+            LiquidityLevelKind::EqualHighs,
+        );
+
+        // Binance 68,070'te tepeyi deldi
+        lead_lag.on_quote(Exchange::Binance, 68_069.0, 68_071.0, 1_000, 1_000);
+        // Bybit ve OKX ise 67,920 seviyesinde bekliyor (68,000 havuzuna hiç ulaşmadı!)
+        lead_lag.on_quote(Exchange::Bybit, 67_919.0, 67_921.0, 1_050, 1_050);
+        lead_lag.on_quote(Exchange::Okx, 67_918.0, 67_922.0, 1_080, 1_080);
+
+        let signal = engine.classify_breakout_vs_sweep_cross_venue(
+            &pool,
+            68_070.0,
+            100_000.0,
+            -0.30,
+            (40.0, 60.0),
+            SpotRegimeKind::TwoSidedConsolidation,
+            10.0,
+            8.0,
+            false,
+            Exchange::Binance,
+            Some(&lead_lag),
+            1_100,
+        );
+
+        assert_eq!(
+            signal.classification,
+            TjrBreakoutClassification::LocalVenueNoiseVeto
+        );
+        assert!(signal.reason.contains("Lokal Borsa Gürültüsü"));
+
+        engine.record_signal(signal);
+        let tl_state = engine.traffic_light_state(1_100);
+        match tl_state {
+            TjrTrafficLightState::TrapVeto { classification, .. } => {
+                assert_eq!(classification, TjrBreakoutClassification::LocalVenueNoiseVeto);
+            }
+            _ => panic!("Lokal gürültü durumunda TrapVeto bekleniyordu!"),
+        }
+    }
+
+    #[test]
+    fn test_cross_venue_leader_impulse_veto() {
+        let mut engine = TjrEngine::new(16);
+        let mut lead_lag = LeadLagRadar::new();
+
+        let pool = LiquidityClusterBand::new(
+            68_000.0,
+            10.0,
+            200_000.0,
+            LiquidityLevelKind::EqualHighs,
+        );
+
+        // Binance ve Bybit seviyeyi deldi
+        lead_lag.on_quote(Exchange::Binance, 68_069.0, 68_071.0, 1_000, 1_000);
+        lead_lag.on_quote(Exchange::Bybit, 68_068.0, 68_070.0, 1_020, 1_020);
+
+        // OKX veya Coinbase fiyatı yukarı taşıyan öncü lider ve yukarı doğru agresif impuls üretiyor
+        lead_lag.on_quote(Exchange::Okx, 68_075.0, 68_078.0, 950, 950);
+        lead_lag.on_quote(Exchange::Okx, 68_085.0, 68_089.0, 1_000, 1_000); // last_impulse_dir = 1 (yukarı)
+
+        let signal = engine.classify_breakout_vs_sweep_cross_venue(
+            &pool,
+            68_070.0,
+            100_000.0,
+            -0.30,
+            (40.0, 60.0),
+            SpotRegimeKind::TwoSidedConsolidation,
+            10.0,
+            8.0,
+            false,
+            Exchange::Binance,
+            Some(&lead_lag),
+            1_050,
+        );
+
+        assert_eq!(
+            signal.classification,
+            TjrBreakoutClassification::LeaderImpulseVeto
+        );
+        assert!(signal.reason.contains("Lider borsa"));
+
+        engine.record_signal(signal);
+        let tl_state = engine.traffic_light_state(1_050);
+        match tl_state {
+            TjrTrafficLightState::TrapVeto { classification, .. } => {
+                assert_eq!(classification, TjrBreakoutClassification::LeaderImpulseVeto);
+            }
+            _ => panic!("Lider impuls durumunda TrapVeto bekleniyordu!"),
+        }
+    }
+
+    #[test]
+    fn test_cross_venue_confirmed_consensus_allows_sweep_trap() {
+        let engine = TjrEngine::new(16);
+        let mut lead_lag = LeadLagRadar::new();
+
+        let pool = LiquidityClusterBand::new(
+            68_000.0,
+            10.0,
+            300_000.0,
+            LiquidityLevelKind::EqualHighs,
+        );
+
+        // Binance, Bybit ve OKX hepsi 68,000 bölgesine ulaştı
+        lead_lag.on_quote(Exchange::Binance, 68_065.0, 68_070.0, 1_000, 1_000);
+        lead_lag.on_quote(Exchange::Bybit, 68_060.0, 68_065.0, 1_020, 1_020);
+        lead_lag.on_quote(Exchange::Okx, 68_062.0, 68_066.0, 1_010, 1_010);
+
+        // Satıcı absorpsiyonu (OBI dönüşü: -0.35)
+        let signal = engine.classify_breakout_vs_sweep_cross_venue(
+            &pool,
+            68_070.0,
+            200_000.0,
+            -0.35,
+            (45.0, 55.0),
+            SpotRegimeKind::InstitutionalAbsorption { side: Side::Ask },
+            10.0,
+            8.0,
+            true, // Iceberg emilimi
+            Exchange::Binance,
+            Some(&lead_lag),
+            1_050,
+        );
+
+        assert_eq!(
+            signal.classification,
+            TjrBreakoutClassification::LiquiditySweepTrap
+        );
+        assert!(signal.confidence_score >= 85);
     }
 }
