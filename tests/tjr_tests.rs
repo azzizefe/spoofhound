@@ -878,3 +878,47 @@ fn test_simulation_cascade_stop_run_and_funding_drag_veto() {
     assert!((hostile.last_realized_slippage_bps - 30.0 / 67_850.0 * 10_000.0).abs() < 1e-6);
     assert!(hostile.tp2_realized_net_usd < normal.tp2_realized_net_usd);
 }
+
+/// Faz 38: Akıllı Rejim Korumalı Dinamik Bileşik Kasa — kilit, rejim sönümlenince
+/// (soğuma + volatilite medyanı + dengeli piyasa) yeni günü beklemeden açılır ve
+/// işlem deneme modunda (yarım risk) yeniden mümkün olur.
+#[test]
+fn test_simulation_regime_decay_auto_unlock_reopens_ticket_launch_in_probation() {
+    use spoofhound::{config::AppConfig, detector::VaultDailyState, ui::AppState};
+
+    let mut app = AppState::new(AppConfig::default());
+
+    // 30 dk sakin piyasa: rejim tiki her saniye (tarihsel volatilite medyanı oluşur)
+    for s in 0..1_800u64 {
+        app.detector.evaluate_spot_regime(&app.orderbook, s * 1_000);
+    }
+
+    // Üst üste 3 stop -> şalter kilitlenir
+    for _ in 0..3 {
+        app.detector.kelly_vault.record_trade_outcome(-0.30);
+    }
+    app.detector.evaluate_spot_regime(&app.orderbook, 1_800_000);
+    app.launch_guided_sniper_ticket(1_800_000);
+    assert!(app.recorder.active_ticket.is_none());
+    assert!(app.status_message.contains("İŞLEM ENGELLENDİ [Günlük Sert Şalter]"));
+    assert!(app.status_message.contains("Akıllı Kilit: ⏳ Soğuma Süresi"));
+
+    // Piyasa dengeli kalır: 30 dk soğuma dolunca kilit kendiliğinden açılır
+    for s in 1_801..3_601u64 {
+        app.detector.evaluate_spot_regime(&app.orderbook, s * 1_000);
+    }
+    assert_eq!(
+        app.detector.kelly_vault.daily_state(),
+        VaultDailyState::ActiveTrading
+    );
+    assert!(app.detector.kelly_vault.probation_active);
+
+    app.refresh_sniper_plan(3_601_000);
+    assert!(app.status_message.contains("AKILLI KİLİT AÇILDI"));
+
+    // Deneme modunda bilet açılabilir; risk normalin yarısı
+    let full_risk = app.detector.kelly_vault.active_risk_pct();
+    assert!(app.detector.kelly_vault.effective_risk_pct() <= full_risk * 0.5 + 1e-9);
+    app.launch_guided_sniper_ticket(3_602_000);
+    assert!(app.recorder.active_ticket.is_some());
+}

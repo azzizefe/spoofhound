@@ -15,7 +15,8 @@ use ratatui::{
 use crate::{
     config::{AppConfig, Exchange},
     detector::{
-        AnomalyDetector, AnomalyKind, CascadeSlippageMultiplier, OrderExecutionMode,
+        AnomalyDetector, AnomalyKind, CascadeSlippageMultiplier, CompoundingPace,
+        KellyCompoundingVault, KellySizingAllocation, OrderExecutionMode, RegimeUnlockStatus,
         ShadowSignalCategory, SniperPlanStatus, SpotRegimeKind, SweepReclaimStage,
         VaultDailyState, CASCADE_DEPTH_LEVELS,
     },
@@ -835,6 +836,15 @@ impl AppState {
         let lead_short = self.lead_lag.confirms_direction(ex, false);
         self.detector
             .evaluate_sniper_confluence(&self.orderbook, lead_long, lead_short, now_ms);
+
+        // Faz 38.1: Rejim sönümlenip kilit otomatik açıldıysa trader'ı bilgilendir
+        if self.detector.kelly_vault.take_unlock_notice() {
+            self.status_message = format!(
+                "🔓 AKILLI KİLİT AÇILDI: Volatilite medyana döndü ve piyasa dengelendi │ Deneme Modu: Risk x0.5, Şalter -%{:.2} / {} Stop",
+                self.detector.kelly_vault.effective_loss_limit_pct(),
+                self.detector.kelly_vault.effective_max_consecutive_losses()
+            );
+        }
     }
 
     /// Faz 25: Mevcut `A+ Sniper Planı` veya anlık emir defteri fiyatı üzerinden
@@ -847,9 +857,11 @@ impl AppState {
                 .kelly_vault
                 .circuit_breaker_reason_tr()
                 .unwrap_or("Sermaye Korumada");
+            // Faz 38.1: Kilidin hangi koşul sağlanınca otomatik açılacağını göster
+            let unlock_status = self.detector.kelly_vault.regime_unlock.status().label_tr();
             self.status_message = format!(
-                "🔒 İŞLEM ENGELLENDİ [Günlük Sert Şalter]: {} │ Kasa Kilitli (Duygusal Çöküş Kalkanı)",
-                reason
+                "🔒 İŞLEM ENGELLENDİ [Günlük Sert Şalter]: {} │ Kasa Kilitli (Duygusal Çöküş Kalkanı) │ Akıllı Kilit: {}",
+                reason, unlock_status
             );
             return;
         }
@@ -884,11 +896,17 @@ impl AppState {
                 is_long,
                 spread_bps,
             );
+            // Faz 38.2: Pozisyon sabit dolar tabanıyla şişirilmez; minimum emrin altındaysa reddedilir
+            if alloc.below_min_notional {
+                self.status_message =
+                    min_notional_veto_message(&alloc, &self.detector.kelly_vault);
+                return;
+            }
             GuidedSniperTicket::from_sniper_plan(
                 ex_str,
                 sym_str.clone(),
                 plan,
-                alloc.position_size_usd.max(25.0),
+                alloc.position_size_usd,
                 7.0,
                 now_ms,
             )
@@ -901,6 +919,11 @@ impl AppState {
                 .detector
                 .kelly_vault
                 .evaluate_position_sizing(20.0, 2.2, entry, true, spread_bps);
+            if alloc.below_min_notional {
+                self.status_message =
+                    min_notional_veto_message(&alloc, &self.detector.kelly_vault);
+                return;
+            }
             GuidedSniperTicket::new(
                 ex_str,
                 sym_str.clone(),
@@ -909,7 +932,7 @@ impl AppState {
                 sl,
                 tp1,
                 tp2,
-                alloc.position_size_usd.max(25.0),
+                alloc.position_size_usd,
                 7.0,
                 now_ms,
             )
@@ -1131,9 +1154,9 @@ impl AppState {
                     self.recorder.active_compounding_day = (self.recorder.active_compounding_day
                         % self.detector.kelly_vault.target_days_2x.max(1))
                         + 1;
-                    self.detector.kelly_vault.active_day = self.recorder.active_compounding_day;
-                    self.detector.kelly_vault.day_start_equity_usd =
-                        self.detector.kelly_vault.current_equity_usd;
+                    self.detector
+                        .kelly_vault
+                        .start_new_day(self.recorder.active_compounding_day);
                     self.status_message = format!(
                         "60 Günlük 2x Bileşik Kasa Takvimi: Gün {}/{} başlatıldı.",
                         self.recorder.active_compounding_day,
@@ -2817,6 +2840,18 @@ fn render_shadow_alpha_modal(frame: &mut Frame, area: Rect, app: &AppState) {
 }
 
 /// `[k]` tuşuna basıldığında açılan 60 Günde 2x Bileşik Kasa, Komisyon Kalkanı ve Anti-Martingale Kelly Penceresi (Faz 22).
+/// Faz 38.2: Bileşik boyutlandırıcının hesapladığı pozisyon borsa minimum emrinin altında kaldığında
+/// sabit dolar tabanıyla şişirmek yerine gösterilen veto mesajı.
+fn min_notional_veto_message(alloc: &KellySizingAllocation, vault: &KellyCompoundingVault) -> String {
+    format!(
+        "⛔ İşlem Veto Edildi [Bileşik Boyutlandırıcı]: Pozisyon ${:.2} < Min. Emir ${:.2} (Kasa ${:.2} × Risk %{:.2}) — Risk şişirilmez",
+        alloc.position_size_usd,
+        vault.compounding_sizer.min_order_notional_usd,
+        vault.current_equity_usd,
+        alloc.risk_pct
+    )
+}
+
 fn render_kelly_vault_modal(frame: &mut Frame, area: Rect, app: &AppState) {
     let popup_width = area.width.min(96).max(60);
     let popup_height = area.height.min(26).max(18);
@@ -3027,6 +3062,80 @@ fn render_kelly_vault_modal(frame: &mut Frame, area: Rect, app: &AppState) {
             .fg(Color::LightGreen)
             .add_modifier(Modifier::BOLD),
     )));
+
+    // Faz 38: Akıllı Rejim Korumalı Dinamik Bileşik Kasa Motoru
+    let pace = vault.compounding_snapshot();
+    let pace_color = match pace.pace {
+        CompoundingPace::AheadOfCurve | CompoundingPace::TargetReached => Color::LightCyan,
+        CompoundingPace::OnTrack => Color::LightGreen,
+        CompoundingPace::BehindCurve => Color::Yellow,
+    };
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        " ── 5. AKILLI KİLİT AÇMA & GERÇEK 2X BİLEŞİK BOYUTLANDIRICI (FAZ 38) ──────────",
+        Style::default().fg(Color::DarkGray),
+    )));
+    lines.push(Line::from(vec![
+        Span::styled("   • Bileşik Yörünge:   ", Style::default().fg(Color::Gray)),
+        Span::styled(
+            format!(
+                "{} │ Eğri: ${:.2} ({:+.2}%)",
+                pace.pace.label_tr(),
+                pace.trajectory_equity_usd,
+                pace.deviation_from_curve_pct,
+            ),
+            Style::default().fg(pace_color).add_modifier(Modifier::BOLD),
+        ),
+    ]));
+    lines.push(Line::from(vec![
+        Span::styled("   • Gereken Tempo:     ", Style::default().fg(Color::Gray)),
+        Span::styled(
+            format!(
+                "+{:.2}%/gün × {} gün ──► 2x Hedef ${:.2}",
+                pace.required_daily_rate_pct, pace.remaining_days, pace.target_equity_usd,
+            ),
+            Style::default().fg(Color::White),
+        ),
+    ]));
+    lines.push(Line::from(vec![
+        Span::styled("   • Dinamik Bütçe:     ", Style::default().fg(Color::Gray)),
+        Span::styled(
+            format!(
+                "Kasa ${:.2} × Risk %{:.2} = ${:.2} (Yörünge x{:.2}{})",
+                vault.current_equity_usd,
+                alloc.risk_pct,
+                alloc.risk_budget_usd,
+                alloc.pace_risk_multiplier,
+                if vault.probation_active {
+                    ", Deneme Modu x0.50"
+                } else {
+                    ""
+                },
+            ),
+            Style::default().fg(Color::White),
+        ),
+    ]));
+    let unlock = &vault.regime_unlock;
+    let unlock_status = unlock.status();
+    let unlock_color = match unlock_status {
+        RegimeUnlockStatus::NotLocked | RegimeUnlockStatus::Unlocked => Color::LightGreen,
+        RegimeUnlockStatus::DailyUnlockQuotaUsed => Color::LightRed,
+        _ => Color::Yellow,
+    };
+    lines.push(Line::from(vec![
+        Span::styled("   • Akıllı Kilit:      ", Style::default().fg(Color::Gray)),
+        Span::styled(
+            format!(
+                "{} │ σ {:.1}/{:.1} bps │ Açma {}/{}",
+                unlock_status.label_tr(),
+                unlock.recent_volatility_bps().unwrap_or(0.0),
+                unlock.median_volatility_bps().unwrap_or(0.0),
+                unlock.auto_unlocks_today,
+                unlock.max_auto_unlocks_per_day,
+            ),
+            Style::default().fg(unlock_color),
+        ),
+    ]));
 
     let paragraph = Paragraph::new(lines).alignment(Alignment::Left);
     frame.render_widget(paragraph, inner);

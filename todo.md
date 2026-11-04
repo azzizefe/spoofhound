@@ -632,9 +632,9 @@ Sübjektif ve 1m/5m mum kapanışını bekleyen gecikmeli grafik çizimleri yeri
 
 ## 📈 Faz 38: Akıllı Rejim Korumalı Dinamik Bileşik Kasa Motoru (`DynamicCompoundingKellyVault`)
 > **⚠️ Kuant Kusuru:** *Sabit saat kilidinin kârlı trendleri kaçırması ve $100'dan $200'a giderken pozisyon boyutunun sabit dolar kalması yüzünden 2x bileşik büyümenin imkansızlaşması.*
-- [ ] **38.1. Volatilite Sönümlenmesiyle Akıllı Kilit Açma (`RegimeDecayAutoUnlock`):**
+- [x] **38.1. Volatilite Sönümlenmesiyle Akıllı Kilit Açma (`RegimeDecayAutoUnlock`):**
   - 24 saat beklemek yerine; mikro yapı volatilitesi tarihsel medyana döndüğünde ve iki yönlü dengeli piyasa (`TwoSidedConsolidation`) rejimine geçtiğinde kilidi otomatik açma.
-- [ ] **38.2. Gerçek 2x Bileşik Büyüme Boyutlandırıcısı (`TrueCompoundingSizer`):**
+- [x] **38.2. Gerçek 2x Bileşik Büyüme Boyutlandırıcısı (`TrueCompoundingSizer`):**
   - Her başarılı işlem sonrası büyüyen güncel net kasaya (`current_equity_usd`) göre pozisyon büyüklüğünü dinamik olarak yeniden hesaplayan, 60 günlük 2x hedefini matematiksel olarak garantiye alan boyutlandırıcı.
 
 ---
