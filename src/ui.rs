@@ -498,6 +498,37 @@ impl AppState {
                             self.tjr.sync_orderbook_fortresses(&clusters);
                             self.tjr.check_fvg_replenishment(&self.orderbook, now_ms);
                             self.refresh_sniper_plan(now_ms);
+
+                            // Faz 35.1: Aktif bilet kuyrukta bekliyorsa hayalet likidite iptallerini (Phantom Liquidity Spoof Pull) denetle
+                            let pending_info = self.recorder.active_ticket.as_ref().and_then(|t| {
+                                if t.stage == SniperTicketStage::PendingLimitQueue {
+                                    Some((t.direction, t.entry_price))
+                                } else {
+                                    None
+                                }
+                            });
+                            if let Some((dir, entry_price)) = pending_info {
+                                let resting_side = match dir {
+                                    crate::detector::Side::Bid => BookSide::Bid,
+                                    crate::detector::Side::Ask => BookSide::Ask,
+                                };
+                                let current_depth_usd =
+                                    self.orderbook.visible_quantity(resting_side, entry_price) * entry_price;
+                                if let Some(entry) = self.recorder.on_depth_tick_ticket(
+                                    &sym_str,
+                                    current_depth_usd,
+                                    now_ms,
+                                    &mut self.detector.kelly_vault,
+                                    timestamp_label,
+                                ) {
+                                    self.status_message = format!(
+                                        "👻 {} [{}]: {}",
+                                        entry.close_reason.label_tr(),
+                                        entry.symbol,
+                                        entry.close_reason.as_str()
+                                    );
+                                }
+                            }
                         }
                     }
                     Err(err) => {
@@ -3164,6 +3195,8 @@ fn render_sniper_ticket_modal(frame: &mut Frame, area: Rect, app: &AppState) {
                 QueueOrderStatus::Filled => Color::LightGreen,
                 QueueOrderStatus::UnfilledMissedMove => Color::LightRed,
                 QueueOrderStatus::EvacuatedAdverseSelection => Color::LightYellow,
+                QueueOrderStatus::PhantomCancellationVeto => Color::Magenta,
+                QueueOrderStatus::PanicBleedIoc => Color::Red,
             };
             lines.push(Line::from(vec![
                 Span::styled("   • L2 Kuyruk / ALK:   ", Style::default().fg(Color::Gray)),

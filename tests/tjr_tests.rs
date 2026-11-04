@@ -557,3 +557,141 @@ fn test_simulation_monte_carlo_circuit_breaker_and_tilt_shield_blocks_ticket_lau
     assert!(app.status_message.contains("İŞLEM ENGELLENDİ [Günlük Sert Şalter]"));
     assert!(app.status_message.contains("Günlük Sert Zarar Şalteri (-%2.5 Net Zarar)"));
 }
+
+/// Faz 35: HFT İptal & Hayalet Derinlik Takipçisi (`PhantomLiquidityFilter`) ve Mikro-Envanter Acil Boşaltma Simülasyonu
+#[test]
+fn test_simulation_phantom_liquidity_cancel_veto_and_panic_bleed() {
+    use spoofhound::{
+        config::AppConfig,
+        network::MarketEvent,
+        orderbook::PriceLevel,
+        recorder::{GuidedSniperTicket, TicketCloseReason},
+        ui::AppState,
+    };
+
+    let mut app = AppState::new(AppConfig::default());
+    app.config.symbol = "BTCUSDT".to_string();
+
+    // 0. Başlangıç tahtası: 68,000 seviyesinde 60.000$ destek derinliği
+    app.handle_market_event(
+        MarketEvent::DepthSnapshot {
+            symbol: "BTCUSDT".to_string(),
+            last_update_id: 99,
+            bids: vec![(68_000.0, 60_000.0 / 68_000.0)],
+            asks: vec![(68_010.0, 10_000.0 / 68_010.0)],
+        },
+        1_000,
+        "12:00:00",
+    );
+
+    // 1. Senaryo: Kuyrukta beklerken HFT sahte duvarı çeker (%70+ iptal buharlaşması)
+    let ticket = GuidedSniperTicket::new(
+        "BINANCE",
+        "BTCUSDT",
+        Side::Bid,
+        68_000.0,
+        67_800.0,
+        68_400.0,
+        68_800.0,
+        250.0,
+        7.0,
+        1_000,
+    )
+    .with_queue_ahead(10_000.0, 60_000.0, 1_000);
+
+    app.recorder.active_ticket = Some(ticket);
+
+    // Kademede sadece 1.000$ trade olur
+    app.handle_market_event(
+        MarketEvent::Trade {
+            symbol: "BTCUSDT".to_string(),
+            price: 68_000.0,
+            quantity: 1_000.0 / 68_000.0,
+            is_buyer_maker: true,
+            timestamp_ms: 1_050,
+        },
+        1_050,
+        "12:00:00",
+    );
+    assert!(app.recorder.active_ticket.is_some());
+
+    // Derinlik delta güncellemesi gelir: Kademedeki derinlik 60.000$'dan 10.000$'a düşer (50.000$ erime, %98 iptal)
+    app.handle_market_event(
+        MarketEvent::DepthDelta {
+            symbol: "BTCUSDT".to_string(),
+            first_update_id: 100,
+            final_update_id: 101,
+            bids: vec![(68_000.0, 10_000.0 / 68_000.0)],
+            asks: vec![],
+        },
+        1_100,
+        "12:00:01",
+    );
+
+    // Hayalet likidite vetosu tetiklenmeli ve bilet iptal edilmelidir!
+    assert!(app.recorder.active_ticket.is_none());
+    assert!(app.status_message.contains("HAYALET LİKİDİTE VETOSU"));
+
+    // 2. Senaryo: Mikro-Envanter Acil Boşaltma (Micro-Inventory Panic Bleed)
+    let mut app2 = AppState::new(AppConfig::default());
+    let ticket2 = GuidedSniperTicket::new(
+        "BINANCE",
+        "BTCUSDT",
+        Side::Bid,
+        68_000.0,
+        67_800.0,
+        68_400.0,
+        68_800.0,
+        300.0,
+        7.0,
+        1_000,
+    )
+    .with_queue_ahead(5_000.0, 100_000.0, 1_000);
+
+    app2.recorder.active_ticket = Some(ticket2);
+
+    // 5.000$ trade ile emir dolar
+    let _ = app2.recorder.on_trade_tick_ticket(
+        "BTCUSDT",
+        68_000.0,
+        5_000.0,
+        100_000.0,
+        1_050,
+        &mut app2.detector.kelly_vault,
+        "12:00:00",
+    );
+    assert!(app2.recorder.active_ticket.is_some());
+
+    // 200ms sonra (<500ms) tahta çöker (100k -> 20k)
+    let exit_bids = vec![
+        PriceLevel {
+            price: 67_985.0,
+            notional_usd: 150.0,
+            quantity: 150.0 / 67_985.0,
+            is_whale_wall: false,
+        },
+        PriceLevel {
+            price: 67_970.0,
+            notional_usd: 150.0,
+            quantity: 150.0 / 67_970.0,
+            is_whale_wall: false,
+        },
+    ];
+
+    let panic_entry = app2.recorder.on_trade_tick_ticket_with_depth(
+        "BTCUSDT",
+        68_000.0,
+        100.0,
+        20_000.0,
+        1_250,
+        &exit_bids,
+        &mut app2.detector.kelly_vault,
+        "12:00:01",
+    );
+
+    assert!(panic_entry.is_some());
+    let closed = panic_entry.unwrap();
+    assert_eq!(closed.close_reason, TicketCloseReason::MicroInventoryPanicBleed);
+    assert!(closed.total_net_pnl_usd < 0.0);
+    assert_eq!(app2.detector.kelly_vault.total_trades, 1);
+}
