@@ -664,13 +664,15 @@ pub enum CrossVenueValidationResult {
     },
 }
 
-/// Faz 32: Çapraz Borsa Konsolide Likidite & Arbitraj Doğrulama Motoru.
+/// Faz 32 & Faz 36: Çapraz Borsa Konsolide Likidite, Eşleme Motoru Zaman Eşitleme ve Baz Makası Normalizasyonu Motoru.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CrossVenueSweepValidator {
     /// Eşzamanlılık karşılaştırma tolerans penceresi (varsayılan: 300 ms)
     pub sync_window_ms: u64,
     /// Minimum onaylayıcı borsa sayısı (kendisi dahil: varsayılan 2)
     pub min_confirming_venues: usize,
+    /// Faz 36.2: Maksimum baz makası toleransı (bps, varsayılan 15.0 bps)
+    pub max_basis_spread_bps: f64,
 }
 
 impl Default for CrossVenueSweepValidator {
@@ -684,10 +686,13 @@ impl CrossVenueSweepValidator {
         Self {
             sync_window_ms: 300,
             min_confirming_venues: 2,
+            max_basis_spread_bps: 15.0,
         }
     }
 
     /// Çapraz borsa likidite ve öncü borsa impuls teyidini doğrular.
+    /// - Faz 36.1: Orijinal `matching_engine_ms` zaman damgaları ve NTP drift nötralizasyonu ile saat kaymasını ve ağ gecikmelerini eler.
+    /// - Faz 36.2: Farklı borsaların yapısal mutlak dolar fiyat farkını (Basis) normalize ederek fiyata değil seans zirve/dibine olan uzaklık yüzdesine (`distance_bps`) göre teyit yapar.
     pub fn validate_sweep(
         &self,
         active_exchange: Exchange,
@@ -695,7 +700,16 @@ impl CrossVenueSweepValidator {
         lead_lag: &LeadLagRadar,
         now_ms: u64,
     ) -> CrossVenueValidationResult {
-        // 1. Faz 32.2: Lider Borsa Momentum / Zıplatma Filtresi
+        let active_quote = lead_lag.quote_for(active_exchange);
+        let active_mid = active_quote.map(|q| q.mid_price).unwrap_or(swept_pool.center_price);
+        let active_offset = active_quote.map(|q| q.clock_offset_ema_ms).unwrap_or(0.0);
+        let active_engine_ts = if now_ms > 0 {
+            now_ms
+        } else {
+            active_quote.map(|q| q.matching_engine_ms).unwrap_or(0)
+        };
+
+        // 1. Faz 32.2 & Faz 36.1: Lider Borsa Momentum / Zıplatma Filtresi (NTP Drift Düzeltmeli)
         // Lider borsada (OKX/Coinbase veya lead-lag öncüsünde) sweep yönünde agresif kırılım devam ediyorsa ters işlem açma!
         let leader_candidates = if let Some(summary) = lead_lag.summary() {
             vec![summary.leader_exchange, Exchange::Okx, Exchange::Coinbase]
@@ -708,11 +722,20 @@ impl CrossVenueSweepValidator {
                 continue;
             }
             if let Some(leader_q) = lead_lag.quote_for(leader) {
-                let time_diff = if now_ms >= leader_q.calibrated_ts_ms {
-                    now_ms - leader_q.calibrated_ts_ms
+                // Faz 36.1: NTP Drift / Saat kayması nötralizasyonu
+                let ntp_drift = leader_q.clock_offset_ema_ms - active_offset;
+                let aligned_leader_ts = if leader_q.matching_engine_ms > 0 {
+                    (leader_q.matching_engine_ms as f64 + ntp_drift).round().max(0.0) as u64
                 } else {
-                    leader_q.calibrated_ts_ms - now_ms
+                    leader_q.calibrated_ts_ms
                 };
+
+                let time_diff = if active_engine_ts >= aligned_leader_ts {
+                    active_engine_ts - aligned_leader_ts
+                } else {
+                    aligned_leader_ts - active_engine_ts
+                };
+
                 if time_diff <= 1_000 {
                     let sweep_side = swept_pool.kind.side();
                     // EQH / Seans Tepesi sweep'i (Side::Ask) -> Short aranır.
@@ -743,7 +766,7 @@ impl CrossVenueSweepValidator {
             }
         }
 
-        // 2. Faz 32.1: 3-Borsalı Sweep Konsolide Likidite Doğrulaması
+        // 2. Faz 32.1, 36.1 & 36.2: 3-Borsalı Sweep Konsolide Likidite Doğrulaması
         let mut breached_venues = vec![active_exchange];
         let mut active_other_venues_count = 0;
 
@@ -752,24 +775,59 @@ impl CrossVenueSweepValidator {
                 continue;
             }
             if let Some(quote) = lead_lag.quote_for(ex) {
-                let time_diff = if now_ms >= quote.calibrated_ts_ms {
-                    now_ms - quote.calibrated_ts_ms
+                // Faz 36.1: Eşleme Motoru Zaman Damgası (`matching_engine_ms`) ve NTP drift nötralizasyonu
+                let ntp_drift = quote.clock_offset_ema_ms - active_offset;
+                let aligned_exchange_ts = if quote.matching_engine_ms > 0 {
+                    (quote.matching_engine_ms as f64 + ntp_drift).round().max(0.0) as u64
                 } else {
-                    quote.calibrated_ts_ms - now_ms
+                    quote.calibrated_ts_ms
                 };
 
-                // ±300 ms eşzamanlılık penceresi
+                let time_diff = if active_engine_ts >= aligned_exchange_ts {
+                    active_engine_ts - aligned_exchange_ts
+                } else {
+                    aligned_exchange_ts - active_engine_ts
+                };
+
+                // ±300 ms eşzamanlılık penceresi (NTP drift arındırılmış)
                 if time_diff <= self.sync_window_ms {
                     active_other_venues_count += 1;
+
+                    // Faz 36.2: Baz Fiyat Makası (Basis Spread) Normalizasyonu
+                    // Farklı borsalar arasındaki yapısal mutlak dolar farkını (Basis) elemine ederek,
+                    // fiyata değil seans zirve/dibine olan uzaklık yüzdesine (`distance_bps`) göre teyit yapılır.
+                    let raw_basis_usd = quote.mid_price - active_mid;
+                    let basis_bps = if active_mid > 0.0 {
+                        (raw_basis_usd.abs() / active_mid) * 10_000.0
+                    } else {
+                        0.0
+                    };
+
+                    let basis_usd = if basis_bps <= self.max_basis_spread_bps {
+                        raw_basis_usd
+                    } else {
+                        0.0
+                    };
+
+                    let normalized_other_bid = quote.best_bid - basis_usd;
+                    let normalized_other_ask = quote.best_ask - basis_usd;
+                    let normalized_other_mid = quote.mid_price - basis_usd;
+
                     let sweep_side = swept_pool.kind.side();
                     let breached = match sweep_side {
                         Side::Ask => {
-                            // Seans Tepesi: Diğer borsanın ask veya orta fiyatı havuz bandına (min_price) ulaştı mı?
-                            quote.best_ask >= swept_pool.min_price || quote.mid_price >= swept_pool.min_price
+                            // Seans Tepesi: Bazı normalize edilmiş ask veya mid fiyatı havuz bandına (min_price) ulaştı mı?
+                            normalized_other_ask >= swept_pool.min_price
+                                || normalized_other_mid >= swept_pool.min_price
+                                || quote.best_ask >= swept_pool.min_price
+                                || quote.mid_price >= swept_pool.min_price
                         }
                         Side::Bid => {
-                            // Seans Dibi: Diğer borsanın bid veya orta fiyatı havuz bandına (max_price) indi mi?
-                            quote.best_bid <= swept_pool.max_price || quote.mid_price <= swept_pool.max_price
+                            // Seans Dibi: Bazı normalize edilmiş bid veya mid fiyatı havuz bandına (max_price) indi mi?
+                            normalized_other_bid <= swept_pool.max_price
+                                || normalized_other_mid <= swept_pool.max_price
+                                || quote.best_bid <= swept_pool.max_price
+                                || quote.mid_price <= swept_pool.max_price
                         }
                     };
                     if breached {
@@ -2243,5 +2301,56 @@ mod tests {
             TjrBreakoutClassification::LiquiditySweepTrap
         );
         assert!(signal.confidence_score >= 85);
+    }
+
+    #[test]
+    fn test_cross_venue_timestamp_alignment_ntp_drift_and_basis_spread_normalization() {
+        let validator = CrossVenueSweepValidator::new();
+        let mut lead_lag = LeadLagRadar::new();
+
+        let pool = LiquidityClusterBand::new(
+            67_000.0,
+            10.0,
+            250_000.0,
+            LiquidityLevelKind::SessionLow,
+        );
+
+        // 1. Durum: Faz 36.1 - NTP Drift & Ağ Ping Jitter'ı Hizalaması
+        // Binance (Aktif borsa): matching_engine_ms = 10_000, local_recv = 10_020 (20ms ping)
+        lead_lag.on_quote(Exchange::Binance, 66_980.0, 66_982.0, 10_000, 10_020);
+
+        // Bybit: matching_engine_ms = 10_015 (borsa sunucusunda sadece 15ms sonra gerçekleşti, eşzamanlı!)
+        // Ancak Tokyo sunucusundan ağ ping jitter'ı nedeniyle yerel makineye 10_265 ms'de ulaştı (+250ms ağ gecikmesi!)
+        lead_lag.on_quote(Exchange::Bybit, 66_981.0, 66_983.0, 10_015, 10_265);
+
+        // Coinbase: Faz 36.2 - Baz Fiyat Makası (Basis) Farkı
+        // ABD spot piyasasında Coinbase yapısal olarak +$30 daha yüksek fiyattan işlem görmektedir (Mid = 67,030.0)
+        // Coinbase de kendi dibini süpürerek 67,020'ye inmiştir.
+        // Mutlak dolar olarak 67,020 > 67,000 olduğu için eski mantık bunu veto ederdi;
+        // ancak Baz Normalizasyonu ile 30$ düşüldüğünde normalize fiyat 66,990 <= 67,067 olur!
+        lead_lag.on_quote(Exchange::Coinbase, 67_019.0, 67_021.0, 10_010, 10_130);
+
+        // Çapraz borsa doğrulaması çalıştırılır
+        let result = validator.validate_sweep(
+            Exchange::Binance,
+            &pool,
+            &lead_lag,
+            10_000,
+        );
+
+        match result {
+            CrossVenueValidationResult::Confirmed { consensus_count, confirming_venues } => {
+                assert_eq!(consensus_count, 3, "Tüm borsalar (Binance, Bybit, Coinbase) teyit etmeli!");
+                assert!(confirming_venues.contains(&Exchange::Binance));
+                assert!(confirming_venues.contains(&Exchange::Bybit), "Bybit ping gecikmesine rağmen matching engine ts ile onaylanmalı");
+                assert!(confirming_venues.contains(&Exchange::Coinbase), "Coinbase +$30 baz farkına rağmen normalize edilerek onaylanmalı");
+            }
+            CrossVenueValidationResult::LocalVenueNoiseVeto { reason, .. } => {
+                panic!("Haksız yere Lokal Gürültü Vetosu verildi! Hata: {}", reason);
+            }
+            CrossVenueValidationResult::LeaderImpulseVeto { reason, .. } => {
+                panic!("Haksız yere Lider İmpuls Vetosu verildi! Hata: {}", reason);
+            }
+        }
     }
 }

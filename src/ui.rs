@@ -560,6 +560,13 @@ impl AppState {
                     .session_vwap
                     .on_trade(price, quantity, effective_ms);
                 self.detector.shadow_alpha.on_price_tick(price, effective_ms);
+                // Faz 36.1: Aktif borsa BBO'sunu borsa eşleme motoru zamanıyla (effective_ms) kalibre et
+                if let (Some((bid, _)), Some((ask, _))) =
+                    (self.orderbook.best_bid(), self.orderbook.best_ask())
+                {
+                    self.lead_lag
+                        .on_quote(self.config.exchange, bid, ask, effective_ms, now_ms);
+                }
                 // Faz 29: Alt-saniyelik mikro delta akışını besle
                 let is_taker_buy = !is_buyer_maker;
                 self.tjr.micro_delta.on_trade(is_taker_buy, trade_notional_usd, effective_ms);
