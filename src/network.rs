@@ -1308,12 +1308,26 @@ pub fn parse_binance_premium_index(json: &Value) -> Option<(f64, Option<u64>)> {
     Some((rate, next_funding_time_ms))
 }
 
+/// Faz 37.2: Fonlama oranı sorgusu için sembolü ayraçlardan (`-`, `/`, `_`) arındırıp normalize eder.
+pub fn normalize_funding_symbol(symbol: &str) -> String {
+    symbol
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect::<String>()
+        .to_ascii_uppercase()
+}
+
 /// Faz 37.2: Aktif sembolün Binance USDⓈ-M vadeli fonlama oranını çeker (API anahtarı gerekmez).
+/// Sembolü Binance FAPI'ye iletmeden önce ayraç karakterlerini (`-`, `/`, `_`) temizler.
 /// Sembolün vadeli kontratı yoksa `None` döner.
 async fn fetch_binance_funding_rate(client: &Client, symbol: &str) -> Option<(f64, Option<u64>)> {
+    let clean_symbol = normalize_funding_symbol(symbol);
+    if clean_symbol.is_empty() {
+        return None;
+    }
     let resp = client
         .get("https://fapi.binance.com/fapi/v1/premiumIndex")
-        .query(&[("symbol", symbol.to_ascii_uppercase())])
+        .query(&[("symbol", clean_symbol)])
         .timeout(Duration::from_millis(2_500))
         .send()
         .await
@@ -1761,6 +1775,15 @@ async fn stream_multi_exchange_symbol(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_normalize_funding_symbol_strips_delimiters() {
+        assert_eq!(normalize_funding_symbol("BTC-USDT"), "BTCUSDT");
+        assert_eq!(normalize_funding_symbol("eth/usdt"), "ETHUSDT");
+        assert_eq!(normalize_funding_symbol("sol_usdc"), "SOLUSDC");
+        assert_eq!(normalize_funding_symbol("BTCUSDT"), "BTCUSDT");
+        assert_eq!(normalize_funding_symbol("---"), "");
+    }
 
     #[test]
     fn test_parse_binance_premium_index_funding_rate() {
