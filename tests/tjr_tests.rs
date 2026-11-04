@@ -417,3 +417,98 @@ fn test_simulation_cross_venue_leader_momentum_impulse_veto() {
         _ => panic!("Lider momentumu sürerken kırmızı TrapVeto beklenir!"),
     }
 }
+
+/// Faz 33: Gerçekçi Kayma & Pre-Trade Net R:R Ön-Onay Simülasyonu
+#[test]
+fn test_simulation_pre_trade_net_rr_gate_and_realized_vwap_slippage() {
+    use spoofhound::{
+        config::AppConfig,
+        detector::{ConfluenceBreakdown, SniperPlanStatus, SniperTradePlan},
+        orderbook::PriceLevel,
+        ui::AppState,
+    };
+
+    let mut app = AppState::new(AppConfig::default());
+
+    // 1. Durum: Net R:R = 1.45 (< 2.0) olan düşük getirili kurulum
+    app.detector.active_sniper_plan = Some(SniperTradePlan {
+        direction: Side::Bid,
+        score: 85,
+        breakdown: ConfluenceBreakdown {
+            manipulation_pts: 30,
+            flow_pts: 25,
+            fortress_pts: 20,
+            lead_lag_pts: 0,
+            regime_pts: 10,
+        },
+        status: SniperPlanStatus::VetoedLowRr,
+        entry_price: 68_000.0,
+        stop_loss_price: 67_850.0,
+        stop_distance_bps: 22.0,
+        sigma_micro_bps: 4.0,
+        tp1_price: 68_200.0,
+        tp2_price: 68_300.0,
+        net_rr: 1.45,
+        armor_wall_price: Some(68_000.0),
+        armor_wall_age_ms: 15_000,
+        opposing_wall_price: Some(68_310.0),
+        updated_at_ms: 1_000,
+    });
+
+    // Trader işlem biletini başlatmayı dener ([g])
+    app.launch_guided_sniper_ticket(1_000);
+
+    // Pre-Trade Realized R:R Gate: İşlem tahtaya gönderilmeden veto edilmeli!
+    assert!(app.recorder.active_ticket.is_none());
+    assert!(app.status_message.contains("İşlem Veto Edildi [Pre-Trade Net R:R Gate]"));
+    assert!(app.status_message.contains("< 2.00"));
+
+    // 2. Durum: Net R:R = 2.45 (>= 2.0) olan A+ kurulum
+    if let Some(plan) = app.detector.active_sniper_plan.as_mut() {
+        plan.status = SniperPlanStatus::ActiveAPlus;
+        plan.net_rr = 2.45;
+        plan.tp2_price = 68_700.0;
+    }
+
+    app.launch_guided_sniper_ticket(1_100);
+    assert!(app.recorder.active_ticket.is_some());
+    assert!(app.status_message.contains("Parçalı Kâr Bilet Başlatıldı"));
+
+    // 3. Durum: Stop-Loss tetiklendiğinde derinlik kademeleriyle VWAP kayma testi
+    let exit_bids = vec![
+        PriceLevel {
+            price: 67_850.0,
+            quantity: 10.0 / 67_850.0,
+            notional_usd: 10.0,
+            is_whale_wall: false,
+        },
+        PriceLevel {
+            price: 67_830.0,
+            quantity: 10.0 / 67_830.0,
+            notional_usd: 10.0,
+            is_whale_wall: false,
+        },
+        PriceLevel {
+            price: 67_810.0,
+            quantity: 10.0 / 67_810.0,
+            notional_usd: 10.0,
+            is_whale_wall: false,
+        },
+    ];
+
+    let entry = app.recorder.on_trade_tick_ticket_with_depth(
+        "BTCUSDT",
+        67_850.0,
+        15.0,
+        50_000.0,
+        1_200,
+        &exit_bids,
+        &mut app.detector.kelly_vault,
+        "12:00:01",
+    );
+
+    assert!(entry.is_some());
+    let journal = entry.unwrap();
+    assert_eq!(journal.close_reason, spoofhound::recorder::TicketCloseReason::InitialStopLossHit);
+    assert!(journal.total_net_pnl_usd < 0.0);
+}

@@ -586,9 +586,9 @@ Sübjektif ve 1m/5m mum kapanışını bekleyen gecikmeli grafik çizimleri yeri
 
 ## 💸 Faz 33: Gerçekçi Kayma (Slippage) & Taker Komisyon Stres Testi
 > **⚠️ Kuant Kusuru:** *Stop-Loss'un tam fitil arkasındaki fiyattan kaymasız çıkacağını varsaymak. Panik anında market stop 15-30 bps aşağıdan dolar.*
-- [ ] **33.1. Çok Kademeli Defter Kayma Hesaplayıcısı (`RealizedSlippageEngine`):**
+- [x] **33.1. Çok Kademeli Defter Kayma Hesaplayıcısı (`RealizedSlippageEngine`):**
   - Stop ve TP tetiklendiğinde tek sabit fiyat yerine, defterdeki ilk 3 derinlik kademesinin ağırlıklı ortalama fiyatını (`VWAP Execution`) baz alarak reel PnL hesaplama.
-- [ ] **33.2. Komisyon & Kayma Sonrası Net R:R Ön-Onayı (Pre-Trade Realized R:R Gate):**
+- [x] **33.2. Komisyon & Kayma Sonrası Net R:R Ön-Onayı (Pre-Trade Realized R:R Gate):**
   - Giriş Taker Komisyonu (%0.05) + Stop Taker Komisyonu (%0.05) + Beklenen Kayma ($\sigma \times 1.5$) düşüldükten sonra net $R:R < 1:2.0$ ise işlemi emir defterine iletmeden önce **veto etme**.
 
 ---
