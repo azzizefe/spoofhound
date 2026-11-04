@@ -901,6 +901,8 @@ pub struct ExchangeQuoteState {
     pub spread_usd: f64,
     /// Borsanın resmi WebSocket/REST paket zaman damgası (ms)
     pub exchange_ts_ms: u64,
+    /// Faz 36.1: Borsa eşleme motoru (matching engine) orijinal olay zaman damgası (`E` / `ts`)
+    pub matching_engine_ms: u64,
     /// Paketin yerel makineye ulaştığı an (ms)
     pub local_recv_ms: u64,
     /// Asimetrik ağ gecikmesi (RTT/2) + saat farkı üstel hareketli ortalaması (ms)
@@ -1007,6 +1009,41 @@ impl LeadLagRadar {
         &self.quotes
     }
 
+    /// Faz 36.2: İki borsa arasındaki baz fiyat makasını (`target.mid_price - reference.mid_price`, USD) hesaplar.
+    pub fn basis_spread_usd(
+        &self,
+        reference: crate::config::Exchange,
+        target: crate::config::Exchange,
+    ) -> Option<f64> {
+        let ref_quote = self.quote_for(reference)?;
+        let target_quote = self.quote_for(target)?;
+        Some(target_quote.mid_price - ref_quote.mid_price)
+    }
+
+    /// Faz 36.1: NTP drift / saat kayması nötralize edilmiş eşleme motoru zaman farkını (ms) hesaplar.
+    pub fn aligned_timestamp_diff_ms(
+        &self,
+        reference_ex: crate::config::Exchange,
+        target_ex: crate::config::Exchange,
+        reference_engine_ms: u64,
+    ) -> Option<u64> {
+        let target_quote = self.quote_for(target_ex)?;
+        let ref_offset = self
+            .quote_for(reference_ex)
+            .map(|q| q.clock_offset_ema_ms)
+            .unwrap_or(0.0);
+        let ntp_drift = target_quote.clock_offset_ema_ms - ref_offset;
+        let aligned_target_ts = (target_quote.matching_engine_ms as f64 + ntp_drift)
+            .round()
+            .max(0.0) as u64;
+
+        Some(if reference_engine_ms >= aligned_target_ts {
+            reference_engine_ms - aligned_target_ts
+        } else {
+            aligned_target_ts - reference_engine_ms
+        })
+    }
+
     /// Bir borsadan gelen yeni En İyi Alış (Best Bid) ve En İyi Satış (Best Ask) verisini işler,
     /// asimetrik ping / saat farkını kalibre eder ve öncü borsayı (Price Leader) günceller.
     pub fn on_quote(
@@ -1096,6 +1133,7 @@ impl LeadLagRadar {
             mid_price,
             spread_usd,
             exchange_ts_ms,
+            matching_engine_ms: exchange_ts_ms,
             local_recv_ms,
             clock_offset_ema_ms,
             calibrated_ts_ms,

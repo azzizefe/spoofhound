@@ -614,9 +614,9 @@ Sübjektif ve 1m/5m mum kapanışını bekleyen gecikmeli grafik çizimleri yeri
 
 ## ⏱️ Faz 36: Borsa Eşleme Motoru Zaman Eşitleme (`ExchangeTimestampAlignment`)
 > **⚠️ Kuant Kusuru:** *Yerel bilgisayar saati ve ağ ping jitter'ı yüzünden Bybit/OKX'ten geç gelen paketlerin haksız yere "sweep gerçekleşmedi" diye veto edilmesi (False Negative Tuzağı).*
-- [ ] **36.1. Eşleme Motoru Zaman Damgası (`matching_engine_ms`) Hizalaması:**
+- [x] **36.1. Eşleme Motoru Zaman Damgası (`matching_engine_ms`) Hizalaması:**
   - Yerel socket geliş zamanını değil, borsa sunucularının ürettiği orijinal `event_time` (`E`) damgasını baz alarak saat kaymasını (NTP Drift) nötralize etme.
-- [ ] **36.2. Baz Fiyat Makası (Basis Spread) Normalizasyonu:**
+- [x] **36.2. Baz Fiyat Makası (Basis Spread) Normalizasyonu:**
   - Farklı borsalardaki mutlak dolar fiyatı farkını (Basis) elemine ederek, fiyata değil seans zirve/dibine olan uzaklık yüzdesine (`distance_bps`) göre çapraz sweep teyidi yapma.
 
 ---

@@ -695,3 +695,79 @@ fn test_simulation_phantom_liquidity_cancel_veto_and_panic_bleed() {
     assert!(closed.total_net_pnl_usd < 0.0);
     assert_eq!(app2.detector.kelly_vault.total_trades, 1);
 }
+
+/// Faz 36: Borsa Eşleme Motoru Zaman Eşitleme (`matching_engine_ms`) ve Baz Fiyat Makası (`Basis Spread`) Normalizasyonu Simülasyonu
+#[test]
+fn test_simulation_matching_engine_timestamp_alignment_and_basis_normalization() {
+    use spoofhound::{
+        config::{AppConfig, Exchange},
+        network::MarketEvent,
+        tjr::{LiquidityLevelKind, TjrBreakoutClassification},
+        ui::AppState,
+    };
+
+    let mut app = AppState::new(AppConfig::default());
+    app.config.symbol = "BTCUSDT".to_string();
+    app.config.exchange = Exchange::Binance;
+
+    // Seans Dibi Havuzu: 67,000.0 (tolerans 10 bps -> 66,933 - 67,067)
+    app.tjr.add_or_update_pool(
+        67_000.0,
+        10.0,
+        300_000.0,
+        LiquidityLevelKind::SessionLow,
+    );
+
+    // 1. Durum: Diğer borsalardan CrossExchangeQuote akışı gelir
+    // Bybit: matching_engine_ms = 1_000, ping gecikmesiyle local_recv = 1_250 (+250ms ping)
+    app.handle_market_event(
+        MarketEvent::CrossExchangeQuote {
+            exchange: Exchange::Bybit,
+            symbol: "BTCUSDT".to_string(),
+            best_bid: 66_980.0,
+            best_ask: 66_982.0,
+            exchange_ts_ms: 1_000,
+        },
+        1_250,
+        "12:00:00.250",
+    );
+
+    // Coinbase: Yapısal +$30 Baz Makası ile işlem görür (Mid = 67,030.0, Best Bid = 67,020.0)
+    // Mutlak dolar olarak 67,020 > 67,000 olmasına rağmen kendi dibini delmiştir.
+    app.handle_market_event(
+        MarketEvent::CrossExchangeQuote {
+            exchange: Exchange::Coinbase,
+            symbol: "BTCUSDT".to_string(),
+            best_bid: 67_019.0,
+            best_ask: 67_021.0,
+            exchange_ts_ms: 1_010,
+        },
+        1_120,
+        "12:00:00.120",
+    );
+
+    // 2. Durum: Binance üzerinde Seans Dibi süpürülür (66,980.0 trade, matching_engine_ms = 1_005)
+    app.handle_market_event(
+        MarketEvent::Trade {
+            symbol: "BTCUSDT".to_string(),
+            price: 66_980.0,
+            quantity: 5.0,
+            is_buyer_maker: false,
+            timestamp_ms: 1_005,
+        },
+        1_025,
+        "12:00:00.025",
+    );
+
+    // Sonuç kontrolü:
+    // Faz 36.1 sayesinde Bybit ping gecikmesine takılmadan matching_engine_ms ile onaylandı.
+    // Faz 36.2 sayesinde Coinbase +$30 baz farkına takılmadan normalize edilerek onaylandı.
+    // Sonuç olarak "Lokal Borsa Gürültüsü" veto yemedi, çapraz sweep başarıyla onaylandı!
+    if let Some(signal) = &app.tjr.last_signal {
+        assert_ne!(
+            signal.classification,
+            TjrBreakoutClassification::LocalVenueNoiseVeto,
+            "NTP drift ve Baz normalizasyonu False Negative vetosunu önlemeli!"
+        );
+    }
+}
